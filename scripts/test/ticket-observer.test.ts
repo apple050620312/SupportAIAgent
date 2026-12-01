@@ -1,0 +1,284 @@
+import { EventEmitter } from "node:events";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MockLanguageModelV4 } from "ai/test";
+import { ChannelType, Events, PermissionFlagsBits } from "discord.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { MarkdownKnowledgeProvider } from "../../apps/support-core/dist/src/adapters/markdown-knowledge-provider.js";
+import { SupportKnowledgeService } from "../../apps/support-core/dist/src/services/support-knowledge-service.js";
+import { attachTicketObserverEvents, createTicketObserver, type TicketObserverEvents } from "../lib/ticket-observer.js";
+import { OBSERVER_BOT_ID, TICKET_BOT_ID, prepareTicketObserver } from "../lib/ticket-support-setup.js";
+import { mockCall, mockText } from "../lib/vercel-agent-demo.js";
+
+const guildId = "100000000000000001";
+const categoryId = "100000000000000002";
+const channelId = "100000000000000003";
+const threadId = "100000000000000004";
+const customerId = "100000000000000005";
+const staffId = "100000000000000006";
+const roleId = "100000000000000007";
+const guestId = "100000000000000008";
+const uuid = "00000000-0000-4000-8000-000000000001";
+const question = "What is my server status?";
+const documentation = "Check the server status in the panel and refresh the status display.";
+const draft = `The server is running. ${documentation} [P1]`;
+const environment = {
+  TEST_TICKET_GUILD_ID: guildId, SHADOW_AUTO_ADMIT_CATEGORY_IDS: categoryId, TICKET_STAFF_ROLE_IDS: roleId,
+  TICKET_SUPPORT_ACK: "I_HAVE_AUTHORIZATION", GETCLIENTID_REVIEW_ACK: "I_HAVE_REVIEWED_IDENTITY_CONTRACT",
+  PTERODACTYL_EXTERNAL_ID_ACK: "WHMCS_SERVICE_ID", TICKET_CONTEXT_KEY: "synthetic-offline-observer-context-key",
+  WHMCS_BASE_URL: "https://whmcs.example.invalid", WHMCS_API_IDENTIFIER: "synthetic-identifier", WHMCS_API_SECRET: "synthetic-secret",
+  PTERODACTYL_BASE_URL: "https://panel.example.invalid", PTERODACTYL_APPLICATION_API_KEY: "synthetic-application",
+  PTERODACTYL_CLIENT_API_KEY: "synthetic-client"
+};
+
+const cleanup: (() => unknown)[] = [];
+afterEach(async () => {
+  vi.useRealTimers();
+  for (const close of cleanup.splice(0).reverse()) await close();
+});
+
+function member(id: string, staff = false) {
+  return { id, user: { bot: false }, roles: { cache: new Map(staff ? [[roleId, true]] : []) } };
+}
+
+function requestUrl(input: Parameters<typeof fetch>[0]) {
+  return new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+}
+
+function json(body: unknown) { return Promise.resolve(Response.json(body)); }
+
+async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean; allowlist?: boolean } = {}) {
+  const root = await mkdtemp(join(tmpdir(), "ticket-observer-"));
+  cleanup.push(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, "server-status.md"), `# Server status\n\n${documentation}\n`);
+  const providerFetch = vi.fn<typeof fetch>((input, init) => {
+    const url = requestUrl(input);
+    if (url.origin === environment.WHMCS_BASE_URL) {
+      expect(url.pathname).toBe("/includes/api.php");
+      expect(init?.method).toBe("POST");
+      const body = init?.body as URLSearchParams;
+      switch (body.get("action")) {
+        case "GetClientID":
+          expect(body.get("discordid")).toBe(customerId);
+          return json(options.linked === false ? { result: "error" } : { result: "success", clientid: 91 });
+        case "GetClientsDetails":
+          expect(body.get("clientid")).toBe("91");
+          return json({ result: "success", client: { id: 91, status: "Active" } });
+        case "GetClientsProducts": {
+          expect(body.get("clientid")).toBe("91");
+          const products = [
+            { id: 41, clientid: 91, status: "Active", servername: "Pterodactyl", name: "Test server" },
+            { id: 42, clientid: 91, status: "Active", servername: "Pterodactyl", name: "Other server" }
+          ];
+          return json({ result: "success", clientid: 91, startnumber: 0,
+            totalresults: products.length, numreturned: products.length, products: { product: products } });
+        }
+      }
+    }
+    expect(url.origin).toBe(environment.PTERODACTYL_BASE_URL);
+    expect(init?.method).toBe("GET");
+    if (url.pathname === "/api/application/servers/external/41") {
+      return json({ object: "server", attributes: { id: 1, uuid, external_id: 41,
+        name: "Test server", suspended: false, status: null, limits: { memory: 512, disk: 1024 } } });
+    }
+    if (url.pathname === `/api/client/servers/${uuid}/resources`) {
+      return json({ object: "stats", attributes: { current_state: "running", is_suspended: false,
+        resources: { memory_bytes: 1024, cpu_absolute: 1, disk_bytes: 2048 } } });
+    }
+    return Promise.reject(new Error("Unexpected mock provider read"));
+  });
+  const invited = new Set([OBSERVER_BOT_ID]);
+  const deleteMessage = vi.fn().mockResolvedValue(undefined);
+  const thread = {
+    id: threadId, guildId, type: ChannelType.PrivateThread, parentId: channelId, invitable: false, ownerId: OBSERVER_BOT_ID,
+    members: {
+      add: vi.fn((id: string) => { invited.add(id); return Promise.resolve(); }),
+      fetch: vi.fn(() => Promise.resolve(invited))
+    },
+    send: vi.fn<(message: { content: string }) => Promise<{ delete: typeof deleteMessage }>>().mockResolvedValue({ delete: deleteMessage }),
+    delete: vi.fn()
+  };
+  let reviewer = member(staffId, true);
+  const directory = {
+    list: vi.fn(() => Promise.resolve(new Map([[staffId, reviewer], [customerId, member(customerId)]]))),
+    fetch: vi.fn(({ user }: { user: string }) => Promise.resolve(user === staffId ? reviewer : member(user)))
+  };
+  const parent = {
+    id: channelId, guildId, type: ChannelType.GuildText, parentId: categoryId,
+    guild: { members: directory }, permissionsFor: () => ({ has: () => false }),
+    permissionOverwrites: { cache: new Map([[customerId, { allow: {
+      has: (permission: bigint) => [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages].includes(permission)
+    } }]]) },
+    threads: { create: vi.fn(() => Promise.resolve(thread)) },
+    send: vi.fn()
+  };
+  const model = options.model ?? new MockLanguageModelV4({ doGenerate: [
+    mockCall("get_my_server_status"),
+    mockCall("search_support_knowledge", { query: "server status" }),
+    mockText(draft)
+  ] });
+  const reportFailure = vi.fn();
+  const setup = prepareTicketObserver(options.allowlist
+    ? { ...environment, SHADOW_AUTO_ADMIT: "false", SHADOW_TICKET_CHANNEL_IDS: channelId }
+    : environment, providerFetch);
+  const observer = createTicketObserver(setup, {
+    root, model,
+    verifyDraft: ({ draft, passages, accountReads }) => {
+      const status = accountReads.get_my_server_status;
+      const claimsSupported = !draft.includes("The server is running.") ||
+        (typeof status === "object" && status !== null && "status" in status && status.status === "running");
+      return Promise.resolve({ claimsSupported, complete: claimsSupported, references: passages.map(passage => passage.label) });
+    },
+    knowledge: new SupportKnowledgeService(new MarkdownKnowledgeProvider(root)),
+    fetchChannel: id => Promise.resolve(id === channelId ? parent : id === threadId ? thread : null),
+    guildMembers: directory,
+    coreFetch: async (input, init) => {
+      const response = await observer.app.inject({
+        url: requestUrl(input).pathname, method: init?.method === "POST" ? "POST" : "GET",
+        headers: Object.fromEntries(new Headers(init?.headers)),
+        ...(typeof init?.body === "string" ? { payload: init.body } : {})
+      });
+      return Response.json(response.json(), { status: response.statusCode });
+    }
+  });
+  const gateway = new EventEmitter<TicketObserverEvents>();
+  const detach = attachTicketObserverEvents(gateway, observer, reportFailure);
+  cleanup.push(() => observer.app.close(), detach);
+  const message = (user: { id: string; bot: boolean }, content: string, channel: typeof parent | typeof thread = parent) => ({
+    id: "100000000000000009", guildId: channel.guildId, channelId: channel.id, channel, author: user, content,
+    embeds: [], mentions: { users: new Set<string>() }, webhookId: null
+  });
+  const opener = (serviceId = "41") => ({
+    ...message({ id: TICKET_BOT_ID, bot: true }, `<@&${roleId}> <@${customerId}>`),
+    embeds: [
+      { title: "🔔．售後服務 - 伺服器問題", url: null },
+      { title: `#${serviceId} - Test server`, url: `${environment.WHMCS_BASE_URL}/admin/clientsservices.php?id=${serviceId}` }
+    ],
+    mentions: { users: new Set([customerId]) }
+  });
+  return { observer, setup, providerFetch, model, gateway, parent, thread, message, opener, reportFailure,
+    deleteMessage, setReviewer: (staff: boolean) => { reviewer = member(staffId, staff); },
+    verdicts: () => readFile(join(root, "verdicts.jsonl"), "utf8"),
+    panelCalls: () => providerFetch.mock.calls.filter(([url]) => requestUrl(url).origin === environment.PTERODACTYL_BASE_URL) };
+}
+
+describe("standalone ticket shadow observer", () => {
+  it("reads the opening embed, resolves the customer's selected service through Core and logs one private verdict", async () => {
+    const f = await fixture();
+    f.gateway.emit(Events.ChannelCreate, f.parent);
+    f.gateway.emit(Events.MessageCreate, f.opener());
+    await expect(f.observer.receive(f.message({ id: guestId, bot: false }, question))).resolves.toBe("ignored");
+    expect(f.providerFetch).not.toHaveBeenCalled();
+
+    f.gateway.emit(Events.MessageCreate, f.message({ id: customerId, bot: false }, question));
+    await vi.waitFor(() => expect(f.thread.send).toHaveBeenCalledOnce());
+    expect(f.providerFetch.mock.calls.some(([, init]) => (init?.body as URLSearchParams | undefined)?.get("action") === "GetClientsProducts")).toBe(true);
+    expect(f.providerFetch.mock.calls.map(([url]) => requestUrl(url).href)).toContain(`${environment.PTERODACTYL_BASE_URL}/api/application/servers/external/41`);
+    expect(f.parent.send).not.toHaveBeenCalled();
+    expect(f.parent.threads.create).toHaveBeenCalledExactlyOnceWith({ name: "Support draft review", type: ChannelType.PrivateThread, invitable: false });
+    expect(f.thread.members.add).toHaveBeenCalledExactlyOnceWith(staffId);
+    const payload = f.thread.send.mock.calls[0]![0];
+    expect(payload).toMatchObject({ allowedMentions: { parse: [], repliedUser: false } });
+    expect(payload.content).toContain(documentation);
+    expect(payload.content).toContain("running");
+    const id = /^Draft ([0-9a-f-]+)/.exec(payload.content)![1]!;
+    f.gateway.emit(Events.MessageCreate, f.message({ id: staffId, bot: false }, `!draft ${id} accept`, f.thread));
+    await vi.waitFor(async () => expect(await f.verdicts()).toContain('"verdict":"accepted-as-is"'));
+    expect(f.reportFailure).not.toHaveBeenCalled();
+  });
+
+  it("rechecks the staff role and stores only verdict metadata for concurrent reviews", async () => {
+    const f = await fixture();
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener());
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    const id = /^Draft ([0-9a-f-]+)/.exec(f.thread.send.mock.calls[0]![0].content)![1]!;
+    const review = f.message({ id: staffId, bot: false }, `!draft ${id} edit Staff replacement`, f.thread);
+    f.setReviewer(false);
+    await expect(f.observer.receive(review)).resolves.toBe("ignored");
+    f.setReviewer(true);
+    await expect(Promise.all([f.observer.receive(review), f.observer.receive(review)])).resolves.toEqual(["reviewed", "ignored"]);
+    const rows = (await f.verdicts()).trim().split("\n");
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0]!) as unknown).toMatchObject({ channelId, verdict: "accepted-with-edits", staffId });
+    expect(rows[0]).not.toContain("Staff replacement");
+    expect(f.parent.send).not.toHaveBeenCalled();
+  });
+
+  it("rejects openings after 30 seconds and ignores other bots, webhooks and messages outside the configured category", async () => {
+    const f = await fixture();
+    vi.useFakeTimers();
+    const ownerMessage = f.message({ id: customerId, bot: false }, question);
+    f.observer.channelCreated({ ...f.parent, parentId: guestId });
+    await f.observer.receive(f.opener());
+    await expect(f.observer.receive(ownerMessage)).resolves.toBe("ignored");
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive({ ...f.opener(), author: { id: guestId, bot: true } });
+    await f.observer.receive({ ...f.opener(), webhookId: guestId });
+    await f.observer.receive({ ...f.opener(), mentions: { users: new Set([customerId, guestId]) } });
+    await expect(f.observer.receive(ownerMessage)).resolves.toBe("ignored");
+    await vi.advanceTimersByTimeAsync(30_001);
+    await f.observer.receive(f.opener());
+    await expect(f.observer.receive(ownerMessage)).resolves.toBe("ignored");
+    expect(f.providerFetch).not.toHaveBeenCalled();
+  });
+
+  it("rejects an embed's unowned service, and denies customer delivery and mutations through Core", async () => {
+    const f = await fixture();
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener("99"));
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    const headers = { authorization: "Bearer " + f.setup.tokens.issue({ guildId, channelId, discordUserId: customerId }) };
+    const app = f.observer.app;
+    expect((await app.inject({ headers, url: "/v1/me/servers/whmcs-service:99/status" })).statusCode).toBe(404);
+    expect((await app.inject({ headers, method: "POST", url: "/v1/me/servers/whmcs-service:41/restart", payload: {} })).statusCode).toBe(403);
+    expect((await app.inject({ headers, method: "POST", url: "/v1/me/handoff", payload: {
+      summary: "Synthetic handoff", reason: "Test", attemptedSteps: []
+    } })).statusCode).toBe(403);
+    expect(f.panelCalls()).toEqual([]);
+    expect(f.thread.send.mock.calls[0]![0].content).not.toContain("running");
+    expect(f.parent.send).not.toHaveBeenCalled();
+  });
+
+  it("can draft from shared KB when WHMCS cannot link the customer", async () => {
+    const model = new MockLanguageModelV4({ doGenerate: [
+      mockCall("search_support_knowledge", { query: "server status" }), mockText(documentation + " [P1]")
+    ] });
+    const f = await fixture({ model, linked: false });
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener());
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, "How do I check server status in the panel?"))).resolves.toBe("drafted");
+    expect(f.thread.send.mock.calls[0]![0].content).toContain(documentation);
+    expect(f.panelCalls()).toEqual([]);
+    expect(f.providerFetch).toHaveBeenCalledOnce();
+  });
+
+  it("admits a listed existing channel from a pinned opener and discards pending drafts on closure", async () => {
+    const f = await fixture({ allowlist: true });
+    await expect(f.observer.admitExisting(f.parent, [f.opener()])).resolves.toBe(true);
+    const message = f.message({ id: customerId, bot: false }, question);
+    await expect(f.observer.receive(message)).resolves.toBe("drafted");
+    const id = /^Draft ([0-9a-f-]+)/.exec(f.thread.send.mock.calls[0]![0].content)![1]!;
+    f.parent.permissionOverwrites.cache.clear();
+    await f.observer.channelUpdated(f.parent);
+    expect(f.deleteMessage).toHaveBeenCalledOnce();
+    await expect(f.observer.receive(f.message({ id: staffId, bot: false }, `!draft ${id} reject`, f.thread))).resolves.toBe("ignored");
+    await expect(f.observer.receive(message)).resolves.toBe("ignored");
+    await expect(f.verdicts()).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("withholds publication if the 60-second context expires during thread setup", async () => {
+    const f = await fixture();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener());
+    f.parent.threads.create.mockImplementationOnce(() => {
+      vi.setSystemTime(Date.now() + 60_000);
+      return Promise.resolve(f.thread);
+    });
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow(/expired trusted ticket context/);
+    expect(f.thread.send).not.toHaveBeenCalled();
+    expect(f.parent.send).not.toHaveBeenCalled();
+  });
+});

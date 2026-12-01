@@ -333,7 +333,7 @@ export interface AgentRunnerOptions {
   core: SupportCoreClient;
   history: FileHistoryStore;
   /** Must authenticate capsule, bind sessionId to channelId, and resolve selection from authoritative host data. */
-  authenticate(request: { sessionId: string; ticketToken: string }): Promise<TrustedAgentSession>;
+  authenticate(request: { sessionId: string; ticketToken: string }, signal: AbortSignal): Promise<TrustedAgentSession>;
 }
 
 /** Shared read-only runner for evaluations and Discord shadow mode. */
@@ -342,7 +342,7 @@ export function createVercelTicketRunner(options: AgentRunnerOptions): { run(...
   return { async run(request, outerSignal) {
     const answerDeadline = Date.now() + ANSWER_LIMIT_MS;
     const session = await runUntil(answerDeadline, "authorization", outerSignal,
-      () => options.authenticate({ sessionId: request.sessionId, ticketToken: request.ticketToken }));
+      signal => options.authenticate({ sessionId: request.sessionId, ticketToken: request.ticketToken }, signal));
     if (request.sessionId !== session.scope.channelId || !request.prompt.trim() || request.prompt.length > 6000) throw new Error("Invalid agent session");
     if (!Number.isSafeInteger(session.expiresAtMs)) throw new Error("Missing trusted capsule expiry");
     const deadline = Math.min(answerDeadline, session.expiresAtMs);

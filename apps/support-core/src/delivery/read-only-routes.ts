@@ -33,6 +33,8 @@ export interface ReadOnlyDelivery {
   /** A separate trusted staff channel must call approve; models never receive this value. */
   readonly staffApprovalToken?: string;
   readonly knowledge?: SupportKnowledgeService;
+  /** Serve the shared KB to authenticated, admitted pre-sales tickets with a knowledge grant. */
+  readonly publicKnowledgeWithoutCustomer?: boolean;
 }
 const publicService = PublicHostingServiceSchema;
 const publicServer = PublicGameServerSchema;
@@ -132,8 +134,12 @@ export function registerReadOnlyRoutes(app: FastifyInstance, delivery: ReadOnlyD
       throw Object.assign(new Error("Invalid tool input"), { validation: true });
     }
     if (entry.tool === "execute_approved_mutation") entry.approvalReference = (request.body as ExecuteMutationRequest).approvalId;
-    const customer = await delivery.support.resolveCustomer(established.actor);
-    entry.customerRef = customer.customerRef;
+    const publicKnowledge = delivery.publicKnowledgeWithoutCustomer === true &&
+      (entry.tool === "search_support_knowledge" || entry.tool === "read_support_article");
+    if (!publicKnowledge) {
+      const customer = await delivery.support.resolveCustomer(established.actor);
+      entry.customerRef = customer.customerRef;
+    }
     const grants = delivery.permissions ? await delivery.permissions.grants(established.actor, established.scope) :
       ["customer:read", "server:read", "invoice:read", "knowledge:read", "ticket:handoff"];
     if (!grants.includes(permissionMatrix[entry.tool].scope)) throw new MutationNotAllowedError();

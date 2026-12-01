@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isCanonicalDiscordSnowflake, type TicketScope, type TicketSnapshot, type SupportAuditEvent } from "@support-ai-agent/contracts";
 import type { AuditRecorder } from "./audit.js";
-import { TicketBridgeError, type LegacyTicketAdapter, type TicketBridge, type LegacyTicketReader } from "./index.js";
+import { TicketBridgeError, type TicketBridge } from "./index.js";
 
 export interface TicketCustomerMessage {
   readonly guildId: string | null; readonly channelId: string;
@@ -27,8 +27,16 @@ export interface ShadowMode {
   readonly autoAdmitGuildId?: string;
   readonly autoAdmitCategoryIds?: ReadonlySet<string>;
   readonly excludedChannelId?: string;
+  assertDeliveryCurrent?(ticketToken: string): void;
   openThread(scope: TicketScope): Promise<ShadowThread>;
   recordVerdict(entry: ShadowVerdictEntry): Promise<void>;
+}
+interface TicketOwnerReader {
+  readByChannel(channelId: string): Promise<unknown>;
+}
+interface TicketAdmission {
+  enable(scope: TicketScope): Promise<TicketSnapshot>;
+  onRetirement?(listener: (channelId: string) => void): () => void;
 }
 export interface DiscordTicketSupportOptions {
   readonly shadow?: ShadowMode;
@@ -42,15 +50,15 @@ type Lease = { scope: TicketScope; sessionId: string; abort: AbortController; qu
   thread?: ShadowThread; drafts: Map<string, { snapshot: TicketSnapshot; discard: () => Promise<void> }> };
 type ReceiveResult = "ignored" | "sent" | "silenced" | "staff-takeover" | "drafted" | "reviewed";
 
-/** Bind to the unchanged bot's authenticated messageCreate stream. No fake actor headers. */
+/** Drive ticket sessions from an authenticated Discord stream and a host-owned admission source. */
 export class DiscordTicketSupport {
   #leases = new Map<string, Lease>();
   #newChannels = new Map<string, { pending?: Promise<void> }>();
-  #unsubscribe: () => void;
+  #unsubscribe: (() => void) | undefined;
   #humanIdleMs: number;
   #shadow: ShadowMode | undefined;
   #hasStaffRole: DiscordTicketSupportOptions["hasStaffRole"];
-  constructor(private readonly tickets: LegacyTicketReader, private readonly adapter: LegacyTicketAdapter,
+  constructor(private readonly tickets: TicketOwnerReader, private readonly adapter: TicketAdmission,
     private readonly bridge: TicketBridge, private readonly agent: TicketAgentRunner,
     private readonly staffUserIds: ReadonlySet<string>, private readonly audit?: AuditRecorder,
     options: DiscordTicketSupportOptions = {}) {
@@ -61,7 +69,7 @@ export class DiscordTicketSupport {
     this.#humanIdleMs = humanIdleMs;
     this.#shadow = options.shadow;
     this.#hasStaffRole = options.hasStaffRole;
-    this.#unsubscribe = adapter.onRetirement((channelId) => {
+    this.#unsubscribe = adapter.onRetirement?.((channelId) => {
       const lease = this.#leases.get(channelId);
       if (lease) { lease.retired = true; this.invalidate(lease); }
       this.record("ticket_retired", "success");
@@ -147,7 +155,7 @@ export class DiscordTicketSupport {
     await candidate.pending;
   }
 
-  /** Owner comes from the legacy row. Automatic callers must first observe a new channel. */
+  /** Owner comes from the host's admission source. Auto-admission requires an observed channel. */
   async enableChannel(guildId: string, channelId: string): Promise<void> {
     if (this.#shadow && (channelId === this.#shadow.excludedChannelId ||
         (this.#shadow.channelIds.size ? !this.#shadow.channelIds.has(channelId)
@@ -227,7 +235,10 @@ export class DiscordTicketSupport {
       this.record("agent_turn", lease.abort.signal.aborted ? "denied" : "success");
       if (this.#shadow) {
         const draftSnapshot = snapshot;
-        const assertCurrent = () => this.assertDraftCurrent(lease, draftSnapshot);
+        const assertCurrent = async () => {
+          await this.assertDraftCurrent(lease, draftSnapshot);
+          this.#shadow?.assertDeliveryCurrent?.(ticketToken);
+        };
         const id = randomUUID();
         try {
           await assertCurrent();
@@ -270,7 +281,7 @@ export class DiscordTicketSupport {
     await this.bridge.close(lease.scope);
   }
 
-  dispose(): void { this.#newChannels.clear(); this.#unsubscribe(); for (const lease of this.#leases.values()) { lease.retired = true; this.invalidate(lease); } }
+  dispose(): void { this.#newChannels.clear(); this.#unsubscribe?.(); for (const lease of this.#leases.values()) { lease.retired = true; this.invalidate(lease); } }
 }
 
 /** Existing Discord client, no second login or bot token. Errors are static, never raw causes. */
