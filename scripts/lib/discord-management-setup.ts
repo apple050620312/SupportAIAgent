@@ -95,13 +95,18 @@ export function prepareDiscordManagement(environment: NodeJS.ProcessEnv, model?:
     ...(articleBase ? { article: articleBase + "/" + proposal.article.split("/").map(encodeURIComponent).join("/") } : {}),
     ...(diffTemplate?.includes("{proposalId}") ? { diff: diffTemplate.replace("{proposalId}", proposal.id) } : {})
   }));
+  async function fetchChannel(client: Client, force = false) {
+    const channel = await client.channels.fetch(config.channelId, { force });
+    if (channel?.type !== ChannelType.GuildText || channel.guildId !== config.guildId) throw new Error("Management channel is unavailable");
+    return channel;
+  }
+
   return {
     botToken,
+    fetchChannel,
     attach: (client: Client, reportFailure?: () => void) => adapter.attach(client, reportFailure),
     async escalate(client: Client, ticket: Pick<TicketScope, "guildId" | "channelId">, question: string) {
-      const channel = await client.channels.fetch(config.channelId);
-      if (channel?.type !== ChannelType.GuildText || channel.guildId !== config.guildId) throw new Error("Management channel is unavailable");
-      return adapter.postEscalation(channel, ticket, question);
+      return adapter.postEscalation(await fetchChannel(client), ticket, question);
     }
   };
 }

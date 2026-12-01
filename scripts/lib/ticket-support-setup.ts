@@ -42,7 +42,7 @@ function knowledgePath(environment: Environment): string {
   catch { throw new TicketSupportSetupError("SUPPORT_KNOWLEDGE_ROOT must be an absolute folder path"); }
 }
 
-/** Both shadow launchers read the same published knowledge used by the review workflow. */
+/** Ticket support reads the same published knowledge used by the review workflow. */
 export async function loadTicketKnowledge(root: string, environment: Environment): Promise<SupportKnowledgeService> {
   const corpus = new FileTeachingCorpus(root, resolve(environment.KB_INDEX_PATH || ".kb-index/passages.json"),
     environment.EMBEDDING_PROVIDER === "openai" ? new OpenAIEmbeddings(environment) : undefined);

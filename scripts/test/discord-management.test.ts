@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ButtonStyle, ChannelType, Client, ComponentType, Events, GatewayIntentBits, IntentsBitField, MessageFlags, MessageType, TextInputStyle,
+import { ButtonStyle, ChannelType, Client, ComponentType, Events, GatewayIntentBits, IntentsBitField, MessageFlags, MessageType, Partials, TextInputStyle,
   type APIContainerComponent, type ClientEvents, type Interaction, type Message, type TextChannel
 } from "discord.js";
 import { afterEach, expect, it, vi } from "vitest";
@@ -17,6 +17,8 @@ import {
   ADMIN_ANSWER_INPUT_ID, adminAnswerModal, escalationPayload, proposalPayload, relayDraftPayload, type ManagementPayload
 } from "../lib/discord-management-payloads.js";
 import { startDiscordManagement } from "../run-discord-management.js";
+import * as observerRuntime from "../lib/ticket-observer-runtime.js";
+import { TicketSupportSetupError } from "../lib/ticket-support-setup.js";
 
 let sequence = 0n;
 const snowflake = () => String((BigInt(Date.now()) << 22n) | ++sequence);
@@ -82,6 +84,75 @@ it("detaches and destroys the client after a rejected login", async () => {
   const login = vi.spyOn(Client.prototype, "login").mockRejectedValue(new Error("Internal Discord error details"));
   const destroy = vi.spyOn(Client.prototype, "destroy");
   await expect(startDiscordManagement(launcherDeployment())).rejects.toThrow(/^Discord management gateway startup failed$/u);
+  expect(destroy).toHaveBeenCalledOnce();
+  const client = login.mock.contexts[0] as Client;
+  expect(client.listenerCount(Events.MessageCreate)).toBe(0);
+  expect(client.listenerCount(Events.InteractionCreate)).toBe(0);
+});
+
+function observerDeployment() {
+  return {
+    ...launcherDeployment(), TICKET_OBSERVER_ENABLED: "true", TEST_TICKET_GUILD_ID: snowflake(),
+    SHADOW_AUTO_ADMIT: "false", SHADOW_AUTO_ADMIT_CATEGORY_IDS: [snowflake(), snowflake(), snowflake()].join(","),
+    TICKET_STAFF_ROLE_IDS: snowflake(), TICKET_CONTEXT_KEY: randomUUID(),
+    TICKET_SUPPORT_ACK: "I_HAVE_AUTHORIZATION", GETCLIENTID_REVIEW_ACK: "I_HAVE_REVIEWED_IDENTITY_CONTRACT",
+    PTERODACTYL_EXTERNAL_ID_ACK: "WHMCS_SERVICE_ID",
+    WHMCS_BASE_URL: "https://whmcs.example.invalid", WHMCS_API_IDENTIFIER: "mock-whmcs-id", WHMCS_API_SECRET: "mock-whmcs-secret",
+    PTERODACTYL_BASE_URL: "https://panel.example.invalid", PTERODACTYL_APPLICATION_API_KEY: "mock-panel-app", PTERODACTYL_CLIENT_API_KEY: "mock-panel-client"
+  };
+}
+
+function mockGatewayReady(env: ReturnType<typeof observerDeployment>) {
+  const channel = { id: env.TEACHING_DISCORD_CHANNEL_ID, guildId: env.TEACHING_DISCORD_GUILD_ID, type: ChannelType.GuildText } as TextChannel;
+  const fetchChannel = vi.fn().mockResolvedValue(channel);
+  vi.spyOn(Client.prototype, "isReady").mockReturnValue(true);
+  const login = vi.spyOn(Client.prototype, "login").mockImplementation(function (this: Client<true>) {
+    this.channels.fetch = fetchChannel;
+    this.emit(Events.ClientReady, this);
+    return Promise.resolve("mock login");
+  });
+  return { login, fetchChannel };
+}
+
+it("attaches both adapters to one login with the combined intents", async () => {
+  const env = observerDeployment();
+  const { login, fetchChannel } = mockGatewayReady(env);
+  const logger = vi.spyOn(console, "log").mockImplementation(() => undefined);
+  const closeObserver = vi.fn().mockResolvedValue(undefined);
+  const attachObserver = vi.spyOn(observerRuntime, "attachTicketObserver").mockResolvedValue(closeObserver);
+
+  const close = await startDiscordManagement(env);
+  const client = login.mock.contexts[0] as Client;
+  try {
+    expect(login).toHaveBeenCalledExactlyOnceWith(env.TEACHING_DISCORD_BOT_TOKEN);
+    expect(new IntentsBitField(client.options.intents).bitfield).toBe(
+      GatewayIntentBits.Guilds | GatewayIntentBits.GuildMessages | GatewayIntentBits.MessageContent | GatewayIntentBits.GuildMembers
+    );
+    expect(client.options.partials).toContain(Partials.Message);
+    expect(client.listenerCount(Events.InteractionCreate)).toBe(1);
+    expect(fetchChannel).toHaveBeenCalledExactlyOnceWith(env.TEACHING_DISCORD_CHANNEL_ID, { force: true });
+    expect(attachObserver).toHaveBeenCalledExactlyOnceWith(client, expect.objectContaining({
+      guildId: env.TEST_TICKET_GUILD_ID, categoryIds: new Set(env.SHADOW_AUTO_ADMIT_CATEGORY_IDS.split(",")),
+      autoAdmit: false, channelIds: new Set()
+    }), env);
+    expect(logger).toHaveBeenCalledWith(expect.stringContaining(`Channel ${env.TEACHING_DISCORD_CHANNEL_ID} reachable`));
+  } finally {
+    await close();
+  }
+  expect(closeObserver).toHaveBeenCalledOnce();
+  expect(client.listenerCount(Events.InteractionCreate)).toBe(0);
+});
+
+it("closes the common gateway if the observer fails to attach", async () => {
+  const env = observerDeployment();
+  const { login } = mockGatewayReady(env);
+  vi.spyOn(console, "log").mockImplementation(() => undefined);
+  const destroy = vi.spyOn(Client.prototype, "destroy");
+  const failure = new TicketSupportSetupError("A configured ticket category is unavailable to 超大 GPT");
+  vi.spyOn(observerRuntime, "attachTicketObserver").mockRejectedValue(failure);
+
+  await expect(startDiscordManagement(env)).rejects.toBe(failure);
+  expect(login).toHaveBeenCalledOnce();
   expect(destroy).toHaveBeenCalledOnce();
   const client = login.mock.contexts[0] as Client;
   expect(client.listenerCount(Events.MessageCreate)).toBe(0);

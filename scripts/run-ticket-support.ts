@@ -14,7 +14,7 @@ import { buildApp } from "../apps/support-core/dist/src/app.js";
 import { loadTicketKnowledge, prepareTicketSupport, shadowAutoAdmissionEnabled, TicketSupportSetupError } from "./lib/ticket-support-setup.js";
 import { privateDiscordAudit } from "./lib/discord-support-audit.js";
 
-/** Deprecated baseline launcher. The independent observer uses run-ticket-observer.ts. */
+/** Deprecated baseline launcher. The observer attaches to the management bot in run-discord-management.ts. */
 async function main() {
   // Capture before baseline src/index.js replaces process.env with its own config.
   const environment = { ...process.env };

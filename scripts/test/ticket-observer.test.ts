@@ -48,7 +48,7 @@ function requestUrl(input: Parameters<typeof fetch>[0]) {
 
 function json(body: unknown) { return Promise.resolve(Response.json(body)); }
 
-async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean; allowlist?: boolean } = {}) {
+async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean; allowlist?: boolean; paused?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), "ticket-observer-"));
   cleanup.push(() => rm(root, { recursive: true, force: true }));
   await writeFile(join(root, "server-status.md"), `# Server status\n\n${documentation}\n`);
@@ -119,9 +119,10 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
     mockText(draft)
   ] });
   const reportFailure = vi.fn();
-  const setup = prepareTicketObserver(options.allowlist
-    ? { ...environment, SHADOW_AUTO_ADMIT: "false", SHADOW_TICKET_CHANNEL_IDS: channelId }
-    : environment, providerFetch);
+  const setup = prepareTicketObserver({
+    ...environment, SHADOW_AUTO_ADMIT: options.allowlist || options.paused ? "false" : undefined,
+    SHADOW_TICKET_CHANNEL_IDS: options.allowlist ? channelId : undefined
+  }, providerFetch);
   const observer = createTicketObserver(setup, {
     root, model,
     verifyDraft: ({ draft, passages, accountReads }) => {
@@ -163,7 +164,17 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
     panelCalls: () => providerFetch.mock.calls.filter(([url]) => requestUrl(url).origin === environment.PTERODACTYL_BASE_URL) };
 }
 
-describe("standalone ticket shadow observer", () => {
+describe("ticket shadow observer", () => {
+  it("leaves tickets unadmitted while auto-admission is off and the allowlist is empty", async () => {
+    const f = await fixture({ paused: true });
+    f.gateway.emit(Events.ChannelCreate, f.parent);
+    await expect(f.observer.receive(f.opener())).resolves.toBe("ignored");
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("ignored");
+    expect(f.providerFetch).not.toHaveBeenCalled();
+    expect(f.parent.threads.create).not.toHaveBeenCalled();
+    expect(f.parent.send).not.toHaveBeenCalled();
+  });
+
   it("reads the opening embed, resolves the customer's selected service through Core and logs one private verdict", async () => {
     const f = await fixture();
     f.gateway.emit(Events.ChannelCreate, f.parent);
@@ -171,8 +182,10 @@ describe("standalone ticket shadow observer", () => {
     await expect(f.observer.receive(f.message({ id: guestId, bot: false }, question))).resolves.toBe("ignored");
     expect(f.providerFetch).not.toHaveBeenCalled();
 
+    const receive = vi.spyOn(f.observer, "receive");
     f.gateway.emit(Events.MessageCreate, f.message({ id: customerId, bot: false }, question));
-    await vi.waitFor(() => expect(f.thread.send).toHaveBeenCalledOnce());
+    await expect(receive.mock.results[0]?.value).resolves.toBe("drafted");
+    expect(f.thread.send).toHaveBeenCalledOnce();
     expect(f.providerFetch.mock.calls.some(([, init]) => (init?.body as URLSearchParams | undefined)?.get("action") === "GetClientsProducts")).toBe(true);
     expect(f.providerFetch.mock.calls.map(([url]) => requestUrl(url).href)).toContain(`${environment.PTERODACTYL_BASE_URL}/api/application/servers/external/41`);
     expect(f.parent.send).not.toHaveBeenCalled();
@@ -184,7 +197,8 @@ describe("standalone ticket shadow observer", () => {
     expect(payload.content).toContain("running");
     const id = /^Draft ([0-9a-f-]+)/.exec(payload.content)![1]!;
     f.gateway.emit(Events.MessageCreate, f.message({ id: staffId, bot: false }, `!draft ${id} accept`, f.thread));
-    await vi.waitFor(async () => expect(await f.verdicts()).toContain('"verdict":"accepted-as-is"'));
+    await expect(receive.mock.results[1]?.value).resolves.toBe("reviewed");
+    expect(await f.verdicts()).toContain('"verdict":"accepted-as-is"');
     expect(f.reportFailure).not.toHaveBeenCalled();
   });
 
