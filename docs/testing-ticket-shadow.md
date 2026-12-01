@@ -53,6 +53,9 @@ wrapper and Discord REST preload. The standalone `pnpm start:ticket-observer`
 command and `scripts/run-ticket-observer.ts` launcher were removed. Reserve
 this bot token for the systemd process.
 
+Rebuild recovery, including the scheduler job and verification steps, is
+documented in the [service recovery runbook](discord-management-recovery.md).
+
 The saved unit is `~/.config/support-ai-agent/support-ai-discord-management.service`.
 Set these entries in its `[Service]` section for a live health check.
 
