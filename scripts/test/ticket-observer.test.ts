@@ -254,14 +254,18 @@ describe("standalone ticket shadow observer", () => {
     expect(f.providerFetch).toHaveBeenCalledOnce();
   });
 
-  it("admits a listed existing channel from a pinned opener and discards pending drafts on closure", async () => {
+  it.each(["closure", "gateway loss"])("admits a listed existing channel and discards pending drafts on %s", async cause => {
     const f = await fixture({ allowlist: true });
     await expect(f.observer.admitExisting(f.parent, [f.opener()])).resolves.toBe(true);
     const message = f.message({ id: customerId, bot: false }, question);
     await expect(f.observer.receive(message)).resolves.toBe("drafted");
     const id = /^Draft ([0-9a-f-]+)/.exec(f.thread.send.mock.calls[0]![0].content)![1]!;
-    f.parent.permissionOverwrites.cache.clear();
-    await f.observer.channelUpdated(f.parent);
+    if (cause === "closure") {
+      f.parent.permissionOverwrites.cache.clear();
+      await f.observer.channelUpdated(f.parent);
+    } else {
+      await f.observer.revokeAdmissions();
+    }
     expect(f.deleteMessage).toHaveBeenCalledOnce();
     await expect(f.observer.receive(f.message({ id: staffId, bot: false }, `!draft ${id} reject`, f.thread))).resolves.toBe("ignored");
     await expect(f.observer.receive(message)).resolves.toBe("ignored");

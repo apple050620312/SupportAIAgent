@@ -11,15 +11,10 @@ import { createLiveDraftVerifier, createLiveModel, createVercelTicketRunner, Fil
 import { createShadowVerdictRecorder } from "./lib/shadow-verdict-log.js";
 import { discordStaffRoleMembers, openDiscordShadowThread } from "./lib/discord-shadow.js";
 import { buildApp } from "../apps/support-core/dist/src/app.js";
-import { prepareTicketSupport, shadowAutoAdmissionEnabled, TicketSupportSetupError } from "./lib/ticket-support-setup.js";
+import { loadTicketKnowledge, prepareTicketSupport, shadowAutoAdmissionEnabled, TicketSupportSetupError } from "./lib/ticket-support-setup.js";
 import { privateDiscordAudit } from "./lib/discord-support-audit.js";
-import { FileTeachingCorpus, PublishedKnowledgeProvider } from "../apps/support-core/dist/src/adapters/file-teaching-corpus.js";
-import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
-import { FileWorkflowJournal } from "../apps/support-core/dist/src/adapters/teaching-files.js";
-import type { ProposalRecord } from "../apps/support-core/dist/src/services/teaching-service.js";
-import { SupportKnowledgeService } from "../apps/support-core/dist/src/services/support-knowledge-service.js";
 
-/** Manual launcher. Never imported by tests or default dev/start. */
+/** Deprecated baseline launcher. The independent observer uses run-ticket-observer.ts. */
 async function main() {
   // Capture before baseline src/index.js replaces process.env with its own config.
   const environment = { ...process.env };
@@ -35,13 +30,7 @@ async function main() {
     appendFile(resolve(shadowRoot, file), JSON.stringify(entry) + "\n", { mode: 0o600 });
   const runnerModel = createLiveModel(environment);
   // Load only reviewed local documentation before importing the live baseline.
-  const corpus = new FileTeachingCorpus(setup.knowledgeRoot, resolve(environment.KB_INDEX_PATH || ".kb-index/passages.json"),
-    environment.EMBEDDING_PROVIDER === "openai" ? new OpenAIEmbeddings(environment) : undefined);
-  const knowledgeProvider = new PublishedKnowledgeProvider(corpus, new FileWorkflowJournal<ProposalRecord>(setup.knowledgeRoot, "teaching"));
-  try {
-    if (!(await (await knowledgeProvider.current()).lexical.stats()).articles) throw new Error();
-  } catch { throw new TicketSupportSetupError("Support knowledge is unavailable; run knowledge:check before starting the bot"); }
-  const knowledge = new SupportKnowledgeService(knowledgeProvider);
+  const knowledge = await loadTicketKnowledge(setup.knowledgeRoot, environment);
   if (!isAbsolute(setup.root)) throw new TicketSupportSetupError("TICKET_BOT_ROOT must be an absolute extracted baseline directory");
   const root = resolve(setup.root);
   const metadata: unknown = JSON.parse(await readFile(resolve(root, "package.json"), "utf8"));

@@ -60,6 +60,7 @@ interface TicketObserver {
   channelDeleted(channelId: string): Promise<void>;
   messageDeleted(message: Pick<ObservedMessage, "id" | "channelId">): Promise<void>;
   receive(message: ObservedMessage): ReturnType<DiscordTicketSupport["receive"]>;
+  revokeAdmissions(): Promise<void>;
   dispose(): void;
 }
 
@@ -274,6 +275,9 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       await ticket.admission;
       if (ticket.retired) return "ignored";
       return tickets.receive(message);
+    },
+    async revokeAdmissions() {
+      await Promise.all([...observed.keys()].map(retire));
     },
     dispose() {
       for (const ticket of observed.values()) clearTimeout(ticket.timer);

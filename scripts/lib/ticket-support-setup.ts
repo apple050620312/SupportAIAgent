@@ -1,9 +1,15 @@
+import { resolve } from "node:path";
 import { isCanonicalDiscordSnowflake } from "@support-ai-agent/contracts";
 import { TicketContextTokens } from "@support-ai-agent/trusted-context";
 import { WhmcsCustomerIdentityResolver, VerifiedWhmcsCustomerResolver, WhmcsHostingServiceProvider } from "@support-ai-agent/whmcs";
 import { PterodactylGameServerProvider } from "@support-ai-agent/pterodactyl";
 import { createOpenClawTicketRunner, DEFAULT_HUMAN_IDLE_MS } from "@support-ai-agent/ticket-bridge";
 import { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
+import { FileTeachingCorpus, PublishedKnowledgeProvider } from "../../apps/support-core/dist/src/adapters/file-teaching-corpus.js";
+import { OpenAIEmbeddings } from "../../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
+import { FileWorkflowJournal } from "../../apps/support-core/dist/src/adapters/teaching-files.js";
+import type { ProposalRecord } from "../../apps/support-core/dist/src/services/teaching-service.js";
+import { SupportKnowledgeService } from "../../apps/support-core/dist/src/services/support-knowledge-service.js";
 import { supportKnowledgeRoot } from "./knowledge-setup.js";
 
 export const OBSERVER_BOT_ID = "1527630462590128128";
@@ -34,6 +40,19 @@ function corePort(environment: Environment): number {
 function knowledgePath(environment: Environment): string {
   try { return supportKnowledgeRoot(environment); }
   catch { throw new TicketSupportSetupError("SUPPORT_KNOWLEDGE_ROOT must be an absolute folder path"); }
+}
+
+/** Both shadow launchers read the same published knowledge used by the review workflow. */
+export async function loadTicketKnowledge(root: string, environment: Environment): Promise<SupportKnowledgeService> {
+  const corpus = new FileTeachingCorpus(root, resolve(environment.KB_INDEX_PATH || ".kb-index/passages.json"),
+    environment.EMBEDDING_PROVIDER === "openai" ? new OpenAIEmbeddings(environment) : undefined);
+  const provider = new PublishedKnowledgeProvider(corpus, new FileWorkflowJournal<ProposalRecord>(root, "teaching"));
+  try {
+    if (!(await (await provider.current()).lexical.stats()).articles) throw new Error();
+  } catch {
+    throw new TicketSupportSetupError("Support knowledge is unavailable; run knowledge:check before starting the bot");
+  }
+  return new SupportKnowledgeService(provider);
 }
 
 function prepareProviders(environment: Environment, fetchImpl: typeof fetch, shadow: boolean) {
