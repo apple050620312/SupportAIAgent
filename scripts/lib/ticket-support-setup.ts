@@ -39,14 +39,16 @@ export function prepareTicketSupport(environment: Readonly<Record<string, string
   const allowlist = environment.SHADOW_TICKET_CHANNEL_IDS?.trim();
   const channelIds = shadow ? (allowlist ? allowlist.split(",").map(id => id.trim()) : [])
     : [value(environment, "TEST_TICKET_CHANNEL_ID")];
+  const categoryList = shadow ? environment.SHADOW_AUTO_ADMIT_CATEGORY_IDS?.trim() : undefined;
+  const autoAdmitCategoryIds = categoryList ? categoryList.split(",").map(id => id.trim()) : [];
   const staff = value(environment, "TICKET_STAFF_USER_IDS").split(",");
   const auditChannelId = environment.TICKET_AUDIT_CHANNEL_ID;
   if (auditChannelId && (!isCanonicalDiscordSnowflake(auditChannelId) ||
       channelIds.includes(auditChannelId) || environment.TICKET_AUDIT_REVIEW_ACK !== "I_HAVE_REVIEWED_STAFF_ONLY_CHANNEL")) {
     throw new TicketSupportSetupError("Audit requires a separate canonical channel ID and staff-only review acknowledgement");
   }
-  if (![guildId, ...channelIds, ...staff].every(isCanonicalDiscordSnowflake)) {
-    throw new TicketSupportSetupError("Ticket and staff IDs must be canonical snowflake strings");
+  if (![guildId, ...channelIds, ...autoAdmitCategoryIds, ...staff].every(isCanonicalDiscordSnowflake)) {
+    throw new TicketSupportSetupError("Ticket, category and staff IDs must be canonical snowflake strings");
   }
   const port = environment.SUPPORT_CORE_PORT ?? "3001";
   if (!/^[0-9]{4,5}$/.test(port) || Number(port) < 1024 || Number(port) > 65535) {
@@ -69,7 +71,10 @@ export function prepareTicketSupport(environment: Readonly<Record<string, string
       gameServers: pterodactyl, ...(!shadow ? { gameServerFiles: pterodactyl, gameServerMutations: pterodactyl } : {}) });
     const tokens = new TicketContextTokens(value(environment, "TICKET_CONTEXT_KEY"));
     const runner = shadow ? undefined : createOpenClawTicketRunner(value(environment, "OPENCLAW_BASE_URL"), value(environment, "OPENCLAW_GATEWAY_TOKEN"), fetchImpl);
-    return { root, knowledgeRoot, guildId, channelIds: new Set(channelIds), auditChannelId, staff: new Set(staff), port: Number(port), humanIdleMs: Number(humanIdleMs), support, tokens, runner };
+    return {
+      root, knowledgeRoot, guildId, channelIds: new Set(channelIds), autoAdmitCategoryIds: new Set(autoAdmitCategoryIds),
+      auditChannelId, staff: new Set(staff), port: Number(port), humanIdleMs: Number(humanIdleMs), support, tokens, runner
+    };
   } catch (error: unknown) {
     if (error instanceof TicketSupportSetupError) throw error;
     throw new TicketSupportSetupError("Invalid provider, context key or OpenClaw configuration");

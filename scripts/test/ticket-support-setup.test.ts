@@ -30,6 +30,15 @@ describe("manual baseline launcher setup", () => {
     const setup = prepareTicketSupport({ ...environment(), TICKET_HUMAN_IDLE_MS: "5000" }, vi.fn<typeof fetch>());
     expect(setup.humanIdleMs).toBe(5000);
   });
+  it("validates comma-separated shadow category IDs before starting the baseline", () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    const first = "18446744073709551611";
+    const second = "18446744073709551612";
+    const env = { ...environment(), SHADOW_AUTO_ADMIT_CATEGORY_IDS: `${first}, ${second}` };
+    expect(prepareTicketSupport(env, fetchMock, true).autoAdmitCategoryIds).toEqual(new Set([first, second]));
+    expect(() => prepareTicketSupport({ ...env, SHADOW_AUTO_ADMIT_CATEGORY_IDS: `${first},` }, fetchMock, true)).toThrow(/category/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
   it("captures an absolute knowledge folder without reading files or contacting providers", () => {
     const fetchMock = vi.fn<typeof fetch>();
     const defaultSetup = prepareTicketSupport(environment(), fetchMock);

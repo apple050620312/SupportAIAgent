@@ -16,6 +16,9 @@ thread under each ticket. Staff handle customer replies separately.
    - Leave `SHADOW_TICKET_CHANNEL_IDS` empty to admit new tickets without copying
      IDs. Set it to a comma-separated list to restrict shadow mode to those
      channels. Listed open tickets are also admitted at startup.
+   - Set `SHADOW_AUTO_ADMIT_CATEGORY_IDS` to comma-separated parent category IDs
+     to scope automatic admission. The channel must belong to a listed category
+     at creation and when the first eligible message triggers admission.
    - Set `SHADOW_AUTO_ADMIT=false` in `.env.ticket-support` and restart to use
      only the explicit list. With auto-admission off and the list empty, the
      launcher exits before loading the bot.
