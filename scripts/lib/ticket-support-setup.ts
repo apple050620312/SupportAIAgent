@@ -13,7 +13,7 @@ import { SupportKnowledgeService } from "../../apps/support-core/dist/src/servic
 import { supportKnowledgeRoot } from "./knowledge-setup.js";
 
 export const OBSERVER_BOT_ID = "1527630462590128128";
-export const TICKET_BOT_ID = "1265674106771083407";
+export const TICKET_BOT_ID = "1484835764184547368";
 
 export class TicketSupportSetupError extends Error {
   constructor(message: string) { super(message); this.name = "TicketSupportSetupError"; }

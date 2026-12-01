@@ -110,7 +110,7 @@ specific tickets.
 ## Ticket and account reads
 
 On channel creation the observer waits up to 30 seconds for a CoffeeBot
-(`1265674106771083407`) opening embed and a single customer mention. Only
+(`1484835764184547368`) opening embed and a single customer mention. Only
 messages from that customer can trigger a draft. The observer checks the
 customer's direct channel permissions and the parent category again before
 starting a turn and publishing the draft. A staff reply in the parent retires
