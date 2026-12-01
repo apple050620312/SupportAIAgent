@@ -1,16 +1,17 @@
 # Discord observer shadow pilot
 
-超大 GPT (`1527630462590128128`) runs a standalone Discord observer in the main
-guild (`1209854332741222490`). It drafts only in a private, non-invitable review
-thread inside each admitted ticket. Staff send approved replies themselves.
-The production ticket bot continues to operate alongside the observer. The
-observer uses its own Discord session for the same bot user as the management
-service in the admin guild.
+超大 GPT (`1527630462590128128`) uses one Discord client and one gateway
+login for management in the admin guild (`1369659107375841340`) and ticket
+observation in the main guild (`1209854332741222490`). The observer drafts
+only in a private, non-invitable review thread inside each admitted ticket.
+Staff send approved replies themselves. CoffeeBot still handles production
+tickets.
 
 ## Before the first live run
 
-1. Invite 超大 GPT into the main guild with the Discord OAuth2 `bot` scope.
-2. Enable **Message Content Intent** and **Server Members Intent** for the
+1. Confirm 超大 GPT is in the main guild. The owner confirmed membership on
+   2026-12-01.
+2. Check **Message Content Intent** and **Server Members Intent** for the
    application in the Discord Developer Portal. Message Content exposes the
    ticket text, embeds and review commands. Server Members supports staff-role
    enumeration and private thread membership verification. The launcher also
@@ -38,17 +39,63 @@ service in the admin guild.
    for trusted staff and the observer. Guild ownership and these permissions
    can bypass private thread membership. Give reviewers parent access through
    the staff role so losing it also removes access to earlier drafts.
+5. Have the owner check and rotate the hard-coded Pterodactyl key in the
+   CoffeeBot baseline and confirm the observer's configured Panel credentials
+   are current.
 
-## Launch
+## Start and verify the service
 
-The observer uses the existing mode-600 `.env.ticket-support` and reads its
-Discord token at runtime from the mode-600 file
-`~/.config/support-ai-agent/discord-bot-token`.
+Run the observer through `support-ai-discord-management.service`. Its existing
+wrapper runs `pnpm start:discord-management`, the unified launcher, from the
+repository root. The wrapper reads the mode-600 Discord token at runtime from
+`~/.config/support-ai-agent/discord-bot-token` and uses the existing sub2api key
+wrapper and Discord REST preload. The standalone `pnpm start:ticket-observer`
+command and `scripts/run-ticket-observer.ts` launcher were removed. Reserve
+this bot token for the systemd process.
+
+The saved unit is `~/.config/support-ai-agent/support-ai-discord-management.service`.
+Set these entries in its `[Service]` section for a live health check.
+
+```ini
+Environment=TICKET_OBSERVER_ENABLED=true
+Environment=SHADOW_AUTO_ADMIT=false
+Environment=SHADOW_TICKET_CHANNEL_IDS=
+```
+
+With `TICKET_OBSERVER_ENABLED=true`, the launcher loads the existing mode-600
+`.env.ticket-support`. The unit's admission settings override that file. The
+health check starts both adapters, checks the management text channel and all
+three ticket categories, and leaves ticket admission paused.
+
+```bash
+# Restore registration if the /etc overlay was rebuilt.
+systemctl enable ~/.config/support-ai-agent/support-ai-discord-management.service
+systemctl daemon-reload
+systemctl restart support-ai-discord-management.service
+systemctl status support-ai-discord-management.service --no-pager
+invocation_id=$(systemctl show support-ai-discord-management.service -p InvocationID --value)
+journalctl --utc "_SYSTEMD_INVOCATION_ID=$invocation_id" \
+  --grep='^Discord management ready|^Ticket observer ready' --no-pager
+```
+
+Expect `Discord management ready` with reachable channel `1577250837955350628`
+and `Ticket observer ready` with the three category IDs and `Ticket admission paused`.
+Those checks read channel metadata. Permissions on generated tickets and the
+real opening event still need verification. To restore management-only
+operation, remove `TICKET_OBSERVER_ENABLED` from the unit, reload and restart.
+
+Once the owner clears the checklist and authorizes the first live run, set the
+desired admission policy in `.env.ticket-support`, remove the unit's two
+admission overrides, and reload and restart the same service. Use
+`SHADOW_AUTO_ADMIT=false` and `SHADOW_TICKET_CHANNEL_IDS` for a pilot limited to
+specific tickets.
+
+## Observer settings
 
 | Existing setting | Observer use |
 | --- | --- |
 | `TEST_TICKET_GUILD_ID` | Main guild ID `1209854332741222490`. |
-| `SHADOW_AUTO_ADMIT` | Defaults to `true` and watches new text channels. Use `false` for an explicit list only. |
+| `SHADOW_AUTO_ADMIT` | Defaults to `true` and watches new text channels. `false` with an empty allowlist pauses all admission. |
 | `SHADOW_AUTO_ADMIT_CATEGORY_IDS` | Required comma-separated category IDs from the table above. |
 | `SHADOW_TICKET_CHANNEL_IDS` | Optional comma-separated list. When set, it limits admission to those channels. Existing listed tickets must have an identifiable pinned opening message and still grant the customer access to write. |
 | `TICKET_STAFF_ROLE_IDS` | Required comma-separated reviewer role IDs. The pilot role is `1211252450066169948`. |
@@ -59,26 +106,6 @@ Discord token at runtime from the mode-600 file
 | `AGENT_LIVE_MODEL`, `MODEL_PROVIDER`, `MODEL_ID` | Enable the live model with `AGENT_LIVE_MODEL=1`. The pilot uses `MODEL_PROVIDER=sub2api`. `MODEL_ID` selects the model when set. |
 | `SUPPORT_CORE_PORT` | Optional loopback port, default `3001`. |
 | `SUPPORT_KNOWLEDGE_ROOT`, `KB_INDEX_PATH`, `EMBEDDING_PROVIDER` | Existing shared knowledge settings. Local Markdown is available without embeddings. Semantic retrieval, when configured, uses official OpenAI embeddings. |
-
-With Discord setup complete, run from the repository root. The wrapper
-injects `SUB2API_API_KEY` for the process. On this VM, the workspace bin
-directory supplies `pnpm` and `corepack`.
-
-```bash
-export PATH="$HOME/workspace/bin:$PATH"
-~/workspace/run-with-sub2api-key.sh pnpm start:ticket-observer
-```
-
-On the management VM, use the existing Discord REST preload if that network
-requires it. [Management activation notes](evals/teachable-loop-activation-2026-12-01.md)
-
-```bash
-NODE_OPTIONS="--import=$HOME/.config/support-ai-agent/discord-management-proxy.mjs" \
-  ~/workspace/run-with-sub2api-key.sh pnpm start:ticket-observer
-```
-
-Stop the observer process to stop drafting. With auto-admission off and an
-empty allowlist, the launcher exits without opening a Discord session.
 
 ## Ticket and account reads
 
@@ -135,7 +162,7 @@ verification.
 ## Deprecated loader
 
 `pnpm start:ticket-support` and `scripts/run-ticket-support.ts` retain the
-superseded loader that imports the ticket bot's baseline and shares its
-token and Mongoose model. Start the observer with `pnpm start:ticket-observer`
-for the current pilot. The observer requires no baseline checkout, ticket
-bot token, ticket bot database, or test guild. [Deprecated loader](../scripts/run-ticket-support.ts)
+superseded loader that imports CoffeeBot's baseline and uses its token and
+Mongoose model. Use the unified systemd service for the current pilot. Its
+observer takes ticket context from Discord events and account data from
+Support Core. [Deprecated loader](../scripts/run-ticket-support.ts)
