@@ -84,11 +84,16 @@ Those checks read channel metadata. Permissions on generated tickets and the
 real opening event still need verification. To restore management-only
 operation, remove `TICKET_OBSERVER_ENABLED` from the unit, reload and restart.
 
-Once the owner clears the checklist and authorizes the first live run, set the
-desired admission policy in `.env.ticket-support`, remove the unit's two
-admission overrides, and reload and restart the same service. Use
-`SHADOW_AUTO_ADMIT=false` and `SHADOW_TICKET_CHANNEL_IDS` for a pilot limited to
-specific tickets.
+Once the owner clears the checklist and authorizes the live run, set
+`SHADOW_AUTO_ADMIT=true` and leave `SHADOW_TICKET_CHANNEL_IDS` empty in
+`.env.ticket-support` to admit new tickets in all three configured categories.
+Remove both admission overrides from the unit, then repeat the reload, restart
+and verification above. The observer's readiness line should end with
+`Ticket admission enabled.` To pause admission again, restore both overrides
+and repeat the reload and restart.
+
+Use `SHADOW_AUTO_ADMIT=false` and `SHADOW_TICKET_CHANNEL_IDS` in
+`.env.ticket-support` for a pilot limited to specific tickets.
 
 ## Observer settings
 
