@@ -1,10 +1,10 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
-import { LegacyTicketAdapter, TicketBridge, installLegacyMutationGuard, DiscordTicketSupport, attachTicketSupportEvents, createOpenClawTicketRunner, type TicketAgentRunner, type ShadowMode } from "@support-ai-agent/ticket-bridge";
+import { LegacyTicketAdapter, TicketBridge, installLegacyMutationGuard, DiscordTicketSupport, attachTicketSupportEvents, createOpenClawTicketRunner, type DiscordTicketSupportOptions, type TicketAgentRunner, type ShadowMode } from "@support-ai-agent/ticket-bridge";
 import { TicketContextTokens } from "@support-ai-agent/trusted-context";
 import { MOCK_SCOPE, MOCK_OTHER_SCOPE } from "../lib/mock-support.js";
 
-function fixture(shadow?: ShadowMode) {
+function fixture(options?: DiscordTicketSupportOptions) {
   const row = { guildId: MOCK_SCOPE.guildId, channelId: MOCK_SCOPE.channelId, userId: MOCK_SCOPE.discordUserId,
     closed: false, deleted: false, claimedBy: null };
   const reader = { readByChannel: () => Promise.resolve(row) };
@@ -13,7 +13,7 @@ function fixture(shadow?: ShadowMode) {
   installLegacyMutationGuard({ findOneAndUpdate: () => ({ exec: () => Promise.resolve(undefined) }) }, adapter);
   const bridge = new TicketBridge(adapter, adapter, new TicketContextTokens("synthetic-discord-context-signing-key"));
   const run = vi.fn<TicketAgentRunner["run"]>().mockResolvedValue({ reply: "Synthetic support reply" });
-  const controller = new DiscordTicketSupport(reader, adapter, bridge, { run }, new Set([MOCK_OTHER_SCOPE.discordUserId]), undefined, shadow ? { shadow } : {});
+  const controller = new DiscordTicketSupport(reader, adapter, bridge, { run }, new Set([MOCK_OTHER_SCOPE.discordUserId]), undefined, options);
   const message = { guildId: MOCK_SCOPE.guildId, channelId: MOCK_SCOPE.channelId,
     author: { id: MOCK_SCOPE.discordUserId, bot: false }, content: "Synthetic question" };
   return { row, reader, send, adapter, bridge, run, controller, message };
@@ -129,17 +129,19 @@ describe("Discord ticket-main message ingress", () => {
 });
 
 describe("Discord shadow drafts", () => {
-  function shadowFixture(channelIds = [MOCK_SCOPE.channelId], autoAdmitGuildId?: string, categoryIds?: ReadonlySet<string>) {
+  function shadowFixture(channelIds = [MOCK_SCOPE.channelId], autoAdmitGuildId?: string, categoryIds?: ReadonlySet<string>,
+    hasStaffRole?: DiscordTicketSupportOptions["hasStaffRole"]) {
     const threadId = "18446744073709551610";
     const discard = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
     const publish = vi.fn<Awaited<ReturnType<ShadowMode["openThread"]>>["publish"]>()
       .mockImplementation(async (_id, _text, assertCurrent) => { await assertCurrent(); return discard; });
     const openThread = vi.fn<ShadowMode["openThread"]>().mockResolvedValue({ id: threadId, publish });
     const recordVerdict = vi.fn<ShadowMode["recordVerdict"]>().mockResolvedValue(undefined);
-    const f = fixture({
+    const shadow: ShadowMode = {
       channelIds: new Set(channelIds), ...(autoAdmitGuildId ? { autoAdmitGuildId } : {}),
       ...(categoryIds ? { autoAdmitCategoryIds: categoryIds } : {}), openThread, recordVerdict
-    });
+    };
+    const f = fixture({ shadow, ...(hasStaffRole ? { hasStaffRole } : {}) });
     const staff = { ...f.message, author: { id: MOCK_OTHER_SCOPE.discordUserId, bot: false } };
     return { ...f, staff, threadId, discard, publish, openThread, recordVerdict };
   }
@@ -224,6 +226,32 @@ describe("Discord shadow drafts", () => {
       timestamp: f.recordVerdict.mock.calls[0]?.[0].timestamp,
       verdict, channelId: MOCK_SCOPE.channelId, staffId: f.staff.author.id
     });
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it("gates verdicts and takeover on the reviewer's current role in the ticket guild", async () => {
+    const reviewerId = "18446744073709551609";
+    let assigned = true;
+    const hasStaffRole = vi.fn((guildId: string, userId: string) => Promise.resolve(
+      assigned && guildId === MOCK_SCOPE.guildId && userId === reviewerId));
+    const f = shadowFixture(undefined, undefined, undefined, hasStaffRole);
+    await f.controller.enableChannel(MOCK_SCOPE.guildId, MOCK_SCOPE.channelId);
+    expect(await f.controller.receive(f.message)).toBe("drafted");
+    const id = f.publish.mock.calls[0]?.[0];
+    const staff = { ...f.message, author: { id: reviewerId, bot: false } };
+    const review = { ...staff, channelId: f.threadId, content: `!draft ${id} accept` };
+
+    expect(await f.controller.receive({ ...review, guildId: MOCK_OTHER_SCOPE.channelId })).toBe("ignored");
+    assigned = false;
+    expect(await f.controller.receive(review)).toBe("ignored");
+    expect(await f.controller.receive(staff)).toBe("ignored");
+    expect(f.recordVerdict).not.toHaveBeenCalled();
+
+    assigned = true;
+    expect(await f.controller.receive(review)).toBe("reviewed");
+    expect(f.recordVerdict).toHaveBeenCalledWith(expect.objectContaining({ staffId: reviewerId }));
+    expect(await f.controller.receive(staff)).toBe("staff-takeover");
+    expect(await f.bridge.read(MOCK_SCOPE)).toMatchObject({ state: "HUMAN_ACTIVE" });
     expect(f.send).not.toHaveBeenCalled();
   });
 

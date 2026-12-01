@@ -4,9 +4,12 @@ Shadow mode runs the Vercel agent for admitted test tickets. It uses
 the T0 tools through Support Core and posts drafts only in a private review
 thread under each ticket. Staff handle customer replies separately.
 
-1. Keep the same `TICKET_STAFF_USER_IDS` in the test launcher configuration.
-   Those accounts are the reviewers and their messages in the ticket channel
-   trigger human takeover.
+1. Configure `TICKET_STAFF_ROLE_IDS`, `TICKET_STAFF_USER_IDS`, or both as
+   comma-separated IDs. Members of a configured role in `TEST_TICKET_GUILD_ID`
+   and explicitly listed users can review drafts. Their messages in the ticket
+   channel trigger human takeover. Role-based invitations use Discord's member
+   list, which requires Server Members Intent enabled for the test bot in the
+   Discord Developer Portal.
 2. Auto-admission is on by default. A new ticket text channel created in
    `TEST_TICKET_GUILD_ID` while the launcher is listening is eligible. On a
    non-bot message, the bot checks the baseline ticket record before admitting

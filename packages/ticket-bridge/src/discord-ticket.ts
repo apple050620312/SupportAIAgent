@@ -32,6 +32,7 @@ export interface ShadowMode {
 }
 export interface DiscordTicketSupportOptions {
   readonly shadow?: ShadowMode;
+  readonly hasStaffRole?: (guildId: string, userId: string) => Promise<boolean>;
   /** How long a customer follow-up waits after the latest staff activity. */
   readonly humanIdleMs?: number;
 }
@@ -48,6 +49,7 @@ export class DiscordTicketSupport {
   #unsubscribe: () => void;
   #humanIdleMs: number;
   #shadow: ShadowMode | undefined;
+  #hasStaffRole: DiscordTicketSupportOptions["hasStaffRole"];
   constructor(private readonly tickets: LegacyTicketReader, private readonly adapter: LegacyTicketAdapter,
     private readonly bridge: TicketBridge, private readonly agent: TicketAgentRunner,
     private readonly staffUserIds: ReadonlySet<string>, private readonly audit?: AuditRecorder,
@@ -58,6 +60,7 @@ export class DiscordTicketSupport {
     }
     this.#humanIdleMs = humanIdleMs;
     this.#shadow = options.shadow;
+    this.#hasStaffRole = options.hasStaffRole;
     this.#unsubscribe = adapter.onRetirement((channelId) => {
       const lease = this.#leases.get(channelId);
       if (lease) { lease.retired = true; this.invalidate(lease); }
@@ -81,7 +84,8 @@ export class DiscordTicketSupport {
 
   private review(message: TicketCustomerMessage): Promise<ReceiveResult> {
     const shadow = this.#shadow;
-    if (!shadow || !this.staffUserIds.has(message.author.id)) return Promise.resolve("ignored");
+    const listedStaff = this.staffUserIds.has(message.author.id);
+    if (!shadow || (!listedStaff && !this.#hasStaffRole)) return Promise.resolve("ignored");
     const lease = [...this.#leases.values()].find(candidate => candidate.thread?.id === message.channelId &&
       candidate.scope.guildId === message.guildId && candidate.scope.discordUserId !== message.author.id);
     const command = /^!draft ([0-9a-f-]{36}) (accept|edit|reject)(?:\s+([\s\S]+))?$/.exec(message.content.trim());
@@ -92,6 +96,7 @@ export class DiscordTicketSupport {
     const next = lease.tail.then(async () => {
       const draft = lease.drafts.get(command[1]!);
       if (!draft) return "ignored" as const;
+      if (!listedStaff && !await this.#hasStaffRole?.(lease.scope.guildId, message.author.id)) return "ignored" as const;
       try { await this.assertDraftCurrent(lease, draft.snapshot); }
       catch { return "silenced" as const; }
       const verdict = command[2] === "accept" ? "accepted-as-is" : command[2] === "edit" ? "accepted-with-edits" : "rejected";
@@ -170,8 +175,12 @@ export class DiscordTicketSupport {
     const lease = this.#leases.get(message.channelId);
     if (!lease) return this.review(message);
     if (message.guildId !== lease.scope.guildId || lease.retired) return "ignored";
-    if (this.staffUserIds.has(message.author.id) && (this.#shadow || message.author.id !== lease.scope.discordUserId)) {
-      // Abort before awaiting any state read. Customer generation does not hold the send gate.
+    const staff = (this.#shadow || message.author.id !== lease.scope.discordUserId) &&
+        (this.staffUserIds.has(message.author.id) ||
+          (this.#hasStaffRole && await this.#hasStaffRole(lease.scope.guildId, message.author.id)));
+    if (lease.retired || this.#leases.get(message.channelId) !== lease) return "ignored";
+    if (staff) {
+      // Abort before reading ticket state. Customer generation does not hold the send gate.
       this.invalidate(lease);
       lease.lastStaffActivity = Date.now();
       await this.bridge.humanTakeover(lease.scope);

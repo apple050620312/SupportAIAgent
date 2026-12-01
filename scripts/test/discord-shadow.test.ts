@@ -1,0 +1,62 @@
+import { describe, expect, it, vi } from "vitest";
+import { discordStaffRoleMembers, openDiscordShadowThread } from "../lib/discord-shadow.js";
+import { MOCK_SCOPE } from "../lib/mock-support.js";
+
+const roleId = "18446744073709551611";
+const reviewerId = "18446744073709551610";
+const botId = "18446744073709551609";
+
+function member(id: string, hasRole = false, bot = false) {
+  return { id, user: { bot }, roles: { cache: new Map(hasRole ? [[roleId, true]] : []) } };
+}
+
+describe("Discord shadow reviewer roles", () => {
+  it("lists human role members across pages", async () => {
+    const firstPage = new Map(Array.from({ length: 1000 }, (_, index) => {
+      const id = (1_000_000_000_000_000_000n + BigInt(index)).toString();
+      return [id, member(id, index === 0)];
+    }));
+    const list = vi.fn().mockResolvedValueOnce(firstPage)
+      .mockResolvedValueOnce(new Map([[reviewerId, member(reviewerId, true)], [botId, member(botId, true, true)]]));
+    const roles = discordStaffRoleMembers({ list, fetch: vi.fn() }, new Set([roleId]));
+
+    expect(await roles.list()).toEqual(new Set(["1000000000000000000", reviewerId]));
+    expect(list.mock.calls).toEqual([[{ limit: 1000, cache: false }],
+      [{ limit: 1000, cache: false, after: "1000000000000000999" }]]);
+  });
+
+  it("invites the reviewer and suppresses further drafts when their role is revoked", async () => {
+    const directory = {
+      list: vi.fn().mockResolvedValue(new Map([[reviewerId, member(reviewerId, true)]])),
+      fetch: vi.fn().mockResolvedValue(member(reviewerId, true))
+    };
+    const roles = discordStaffRoleMembers(directory, new Set([roleId]));
+    const invited = new Set([botId]);
+    const thread = {
+      id: "18446744073709551608", guildId: MOCK_SCOPE.guildId, parentId: MOCK_SCOPE.channelId,
+      type: 12, invitable: false, ownerId: botId,
+      members: {
+        add: vi.fn((id: string) => { invited.add(id); return Promise.resolve(); }),
+        fetch: vi.fn(() => Promise.resolve({ keys: () => invited.keys() }))
+      },
+      send: vi.fn().mockResolvedValue({ delete: vi.fn() })
+    };
+    const parent = {
+      id: MOCK_SCOPE.channelId, guildId: MOCK_SCOPE.guildId, type: 0,
+      guild: { members: { fetch: vi.fn().mockResolvedValue(member(MOCK_SCOPE.discordUserId)) } },
+      permissionsFor: () => ({ has: () => false }),
+      threads: { create: vi.fn().mockResolvedValue(thread) }
+    };
+    const fetchChannel = (id: string) => Promise.resolve(id === parent.id ? parent : thread);
+    const assertCurrent = () => Promise.resolve();
+    const review = await openDiscordShadowThread(fetchChannel, MOCK_SCOPE, new Set(), botId, roles);
+    expect(thread.members.add).toHaveBeenCalledExactlyOnceWith(reviewerId);
+    await review.publish("draft-id", "Synthetic draft", assertCurrent);
+    expect(thread.send).toHaveBeenCalledOnce();
+    expect(directory.fetch).toHaveBeenCalledWith({ user: reviewerId, force: true, cache: false });
+
+    directory.fetch.mockResolvedValue(member(reviewerId));
+    await expect(review.publish("next-id", "Next draft", assertCurrent)).rejects.toThrow("Private draft thread unavailable");
+    expect(thread.send).toHaveBeenCalledOnce();
+  });
+});

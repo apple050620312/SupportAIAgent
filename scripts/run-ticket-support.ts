@@ -2,13 +2,14 @@ import { createRequire } from "node:module";
 import { resolve, isAbsolute } from "node:path";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { once } from "node:events";
+import type { Client } from "discord.js";
 import {
   LegacyTicketAdapter, legacyMongooseReader, installLegacyMutationGuard, TicketBridge,
   DiscordTicketSupport, attachTicketSupportEvents, TicketBridgeError
 } from "@support-ai-agent/ticket-bridge";
 import { createLiveDraftVerifier, createLiveModel, createVercelTicketRunner, FileHistoryStore, SupportCoreClient } from "@support-ai-agent/agent-loop";
 import { createShadowVerdictRecorder } from "./lib/shadow-verdict-log.js";
-import { openDiscordShadowThread } from "./lib/discord-shadow.js";
+import { discordStaffRoleMembers, openDiscordShadowThread } from "./lib/discord-shadow.js";
 import { buildApp } from "../apps/support-core/dist/src/app.js";
 import { prepareTicketSupport, shadowAutoAdmissionEnabled, TicketSupportSetupError } from "./lib/ticket-support-setup.js";
 import { privateDiscordAudit } from "./lib/discord-support-audit.js";
@@ -55,6 +56,7 @@ async function main() {
     user: { id: string } | null;
     isReady(): boolean;
     channels: { fetch(channelId: string, options?: { force: boolean }): Promise<unknown> };
+    guilds: Pick<Client["guilds"], "fetch">;
     on(event: string, listener: (...args: never[]) => void): unknown;
     off(event: string, listener: (...args: never[]) => void): unknown;
     once(event: string, listener: (...args: never[]) => void): unknown;
@@ -69,6 +71,8 @@ async function main() {
   let app: ReturnType<typeof buildApp> | undefined;
   try {
     if (!client.isReady()) await once(client as never, "ready", { signal: AbortSignal.timeout(30_000) });
+    const guild = setup.staffRoleIds.size ? await client.guilds.fetch(setup.guildId) : undefined;
+    const roleMembers = guild && discordStaffRoleMembers(guild.members, setup.staffRoleIds);
     const audit = setup.auditChannelId ? privateDiscordAudit(await client.channels.fetch(setup.auditChannelId),
       setup.guildId, setup.auditChannelId, setup.staff, client.user?.id ?? "", (code) => console.error(code)) : undefined;
     const runner = createVercelTicketRunner({
@@ -90,13 +94,15 @@ async function main() {
       }
     });
     const tickets = new DiscordTicketSupport(reader, adapter, bridge, runner, setup.staff, audit, {
+      ...(roleMembers && { hasStaffRole: (guildId, userId) =>
+        guildId === setup.guildId ? roleMembers.has(userId) : Promise.resolve(false) }),
       shadow: {
         channelIds: setup.channelIds,
         ...(autoAdmit ? { autoAdmitGuildId: setup.guildId } : {}),
         ...(setup.autoAdmitCategoryIds.size ? { autoAdmitCategoryIds: setup.autoAdmitCategoryIds } : {}),
         ...(setup.auditChannelId ? { excludedChannelId: setup.auditChannelId } : {}),
         openThread: (scope) => openDiscordShadowThread(id => client.channels.fetch(id, { force: true }),
-          scope, setup.staff, client.user?.id ?? ""),
+          scope, setup.staff, client.user?.id ?? "", roleMembers),
         recordVerdict: createShadowVerdictRecorder(shadowRoot)
       }
     });

@@ -58,7 +58,7 @@ Gateway 使用認證，bot 另從環境取得其 token，不把 token 放入插�
 | `PTERODACTYL_EXTERNAL_ID_ACK` | 確認 mapping 後填 `WHMCS_SERVICE_ID` |
 | `TICKET_BOT_ROOT` | 解壓後、內含 package.json 的 bot 絕對路徑 |
 | `TEST_TICKET_GUILD_ID` / `TEST_TICKET_CHANNEL_ID` | 唯一要啟用 AI 的測試客服單 |
-| `TICKET_STAFF_USER_IDS` | 有權接手的 staff user ID，以逗號分隔、不加空白 |
+| `TICKET_STAFF_USER_IDS` / `TICKET_STAFF_ROLE_IDS` | 至少設定一項。用逗號分隔審核人員的 Discord user ID 或主伺服器 role ID |
 | `TICKET_AUDIT_CHANNEL_ID` | 可選的 staff-only 稽核頻道，必須與客服單不同 |
 | `TICKET_AUDIT_REVIEW_ACK` | 設定稽核頻道時必須填 `I_HAVE_REVIEWED_STAFF_ONLY_CHANNEL` |
 | `TICKET_CONTEXT_KEY` | 至少 32 bytes 的隨機 key，僅留在 bot/Core |

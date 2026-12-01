@@ -41,13 +41,22 @@ export function prepareTicketSupport(environment: Readonly<Record<string, string
     : [value(environment, "TEST_TICKET_CHANNEL_ID")];
   const categoryList = shadow ? environment.SHADOW_AUTO_ADMIT_CATEGORY_IDS?.trim() : undefined;
   const autoAdmitCategoryIds = categoryList ? categoryList.split(",").map(id => id.trim()) : [];
-  const staff = value(environment, "TICKET_STAFF_USER_IDS").split(",");
+  const staffList = environment.TICKET_STAFF_USER_IDS?.trim();
+  const staffRoleList = environment.TICKET_STAFF_ROLE_IDS?.trim();
+  const staff = staffList ? staffList.split(",").map(id => id.trim()) : [];
+  const staffRoleIds = staffRoleList ? staffRoleList.split(",").map(id => id.trim()) : [];
+  if (!staff.length && !staffRoleIds.length) {
+    throw new TicketSupportSetupError("Set TICKET_STAFF_USER_IDS or TICKET_STAFF_ROLE_IDS");
+  }
+  if (staffRoleIds.includes(guildId)) {
+    throw new TicketSupportSetupError("TICKET_STAFF_ROLE_IDS must exclude @everyone");
+  }
   const auditChannelId = environment.TICKET_AUDIT_CHANNEL_ID;
   if (auditChannelId && (!isCanonicalDiscordSnowflake(auditChannelId) ||
       channelIds.includes(auditChannelId) || environment.TICKET_AUDIT_REVIEW_ACK !== "I_HAVE_REVIEWED_STAFF_ONLY_CHANNEL")) {
     throw new TicketSupportSetupError("Audit requires a separate canonical channel ID and staff-only review acknowledgement");
   }
-  if (![guildId, ...channelIds, ...autoAdmitCategoryIds, ...staff].every(isCanonicalDiscordSnowflake)) {
+  if (![guildId, ...channelIds, ...autoAdmitCategoryIds, ...staff, ...staffRoleIds].every(isCanonicalDiscordSnowflake)) {
     throw new TicketSupportSetupError("Ticket, category and staff IDs must be canonical snowflake strings");
   }
   const port = environment.SUPPORT_CORE_PORT ?? "3001";
@@ -73,7 +82,8 @@ export function prepareTicketSupport(environment: Readonly<Record<string, string
     const runner = shadow ? undefined : createOpenClawTicketRunner(value(environment, "OPENCLAW_BASE_URL"), value(environment, "OPENCLAW_GATEWAY_TOKEN"), fetchImpl);
     return {
       root, knowledgeRoot, guildId, channelIds: new Set(channelIds), autoAdmitCategoryIds: new Set(autoAdmitCategoryIds),
-      auditChannelId, staff: new Set(staff), port: Number(port), humanIdleMs: Number(humanIdleMs), support, tokens, runner
+      auditChannelId, staff: new Set(staff), staffRoleIds: new Set(staffRoleIds),
+      port: Number(port), humanIdleMs: Number(humanIdleMs), support, tokens, runner
     };
   } catch (error: unknown) {
     if (error instanceof TicketSupportSetupError) throw error;

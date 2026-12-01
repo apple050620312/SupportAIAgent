@@ -19,6 +19,20 @@ describe("manual baseline launcher setup", () => {
     const fetchMock = vi.fn<typeof fetch>(); const setup = prepareTicketSupport(environment(), fetchMock);
     expect(setup.port).toBe(3001); expect(setup.staff.size).toBe(1); expect(fetchMock).not.toHaveBeenCalled();
   });
+  it("accepts a role-only reviewer list", () => {
+    const env = { ...environment(), TICKET_STAFF_USER_IDS: "", TICKET_STAFF_ROLE_IDS: "18446744073709551612, 18446744073709551611" };
+    const setup = prepareTicketSupport(env, vi.fn<typeof fetch>(), true);
+    expect(setup.staff.size).toBe(0);
+    expect(setup.staffRoleIds).toEqual(new Set(["18446744073709551612", "18446744073709551611"]));
+  });
+  it.each([
+    ["", /Set TICKET_STAFF_USER_IDS or TICKET_STAFF_ROLE_IDS/],
+    ["18446744073709551615", /exclude @everyone/],
+    ["staff-role", /canonical snowflake/]
+  ])("rejects unsupported reviewer role configuration %s", (roleIds, message) => {
+    const env = { ...environment(), TICKET_STAFF_USER_IDS: "", TICKET_STAFF_ROLE_IDS: roleIds };
+    expect(() => prepareTicketSupport(env, vi.fn<typeof fetch>(), true)).toThrow(message);
+  });
   it.each([{ TEST_TICKET_CHANNEL_ID: "not-a-snowflake" }, { SUPPORT_CORE_PORT: "80" }, { OPENCLAW_BASE_URL: "http://remote.example.invalid" },
     { TICKET_HUMAN_IDLE_MS: "4999" }, { TICKET_HUMAN_IDLE_MS: "not-a-duration" },
     { TICKET_AUDIT_CHANNEL_ID: "18446744073709551612" },
