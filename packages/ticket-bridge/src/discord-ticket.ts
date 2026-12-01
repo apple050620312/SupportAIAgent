@@ -6,6 +6,7 @@ import { TicketBridgeError, type LegacyTicketAdapter, type TicketBridge, type Le
 export interface TicketCustomerMessage {
   readonly guildId: string | null; readonly channelId: string;
   readonly author: { id: string; bot: boolean }; readonly content: string;
+  readonly channel?: { readonly parentId?: string | null };
 }
 export interface TicketAgentRunner {
   run(request: { sessionId: string; ticketToken: string; prompt: string }, signal: AbortSignal): Promise<{ reply: string }>;
@@ -24,6 +25,7 @@ export interface ShadowVerdictEntry {
 export interface ShadowMode {
   readonly channelIds: ReadonlySet<string>;
   readonly autoAdmitGuildId?: string;
+  readonly autoAdmitCategoryIds?: ReadonlySet<string>;
   readonly excludedChannelId?: string;
   openThread(scope: TicketScope): Promise<ShadowThread>;
   recordVerdict(entry: ShadowVerdictEntry): Promise<void>;
@@ -107,11 +109,16 @@ export class DiscordTicketSupport {
     catch { /* Audit cannot grant or delay customer authority. */ }
   }
 
-  observeChannelCreated(channel: { id: string; guildId?: string; type: number }): void {
+  private inAutoAdmitCategory(parentId: string | null | undefined): boolean {
+    const categories = this.#shadow?.autoAdmitCategoryIds;
+    return !categories || (!!parentId && categories.has(parentId));
+  }
+
+  observeChannelCreated(channel: { id: string; guildId?: string; type: number; parentId?: string | null }): void {
     const shadow = this.#shadow;
     // Discord GuildText is type 0. A channel event alone does not prove it's a ticket.
     if (!shadow?.autoAdmitGuildId || channel.type !== 0 || channel.guildId !== shadow.autoAdmitGuildId ||
-        !isCanonicalDiscordSnowflake(channel.id) || channel.id === shadow.excludedChannelId ||
+        !isCanonicalDiscordSnowflake(channel.id) || channel.id === shadow.excludedChannelId || !this.inAutoAdmitCategory(channel.parentId) ||
         (shadow.channelIds.size && !shadow.channelIds.has(channel.id)) ||
         this.#leases.has(channel.id) || this.#newChannels.has(channel.id)) return;
     this.#newChannels.set(channel.id, {});
@@ -119,7 +126,8 @@ export class DiscordTicketSupport {
 
   private async admitNewChannel(message: TicketCustomerMessage): Promise<void> {
     const candidate = this.#newChannels.get(message.channelId);
-    if (!candidate || !message.guildId || message.guildId !== this.#shadow?.autoAdmitGuildId) return;
+    if (!candidate || !message.guildId || message.guildId !== this.#shadow?.autoAdmitGuildId ||
+        !this.inAutoAdmitCategory(message.channel?.parentId)) return;
     candidate.pending ??= this.enableChannel(message.guildId, message.channelId).then(async () => {
       if (this.#newChannels.get(message.channelId) !== candidate) {
         await this.retireChannel(message.channelId);

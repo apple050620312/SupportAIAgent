@@ -93,6 +93,7 @@ async function main() {
       shadow: {
         channelIds: setup.channelIds,
         ...(autoAdmit ? { autoAdmitGuildId: setup.guildId } : {}),
+        ...(setup.autoAdmitCategoryIds.size ? { autoAdmitCategoryIds: setup.autoAdmitCategoryIds } : {}),
         ...(setup.auditChannelId ? { excludedChannelId: setup.auditChannelId } : {}),
         openThread: (scope) => openDiscordShadowThread(id => client.channels.fetch(id, { force: true }),
           scope, setup.staff, client.user?.id ?? ""),

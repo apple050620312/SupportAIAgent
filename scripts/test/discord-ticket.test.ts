@@ -129,14 +129,17 @@ describe("Discord ticket-main message ingress", () => {
 });
 
 describe("Discord shadow drafts", () => {
-  function shadowFixture(channelIds = [MOCK_SCOPE.channelId], autoAdmitGuildId?: string) {
+  function shadowFixture(channelIds = [MOCK_SCOPE.channelId], autoAdmitGuildId?: string, categoryIds?: ReadonlySet<string>) {
     const threadId = "18446744073709551610";
     const discard = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
     const publish = vi.fn<Awaited<ReturnType<ShadowMode["openThread"]>>["publish"]>()
       .mockImplementation(async (_id, _text, assertCurrent) => { await assertCurrent(); return discard; });
     const openThread = vi.fn<ShadowMode["openThread"]>().mockResolvedValue({ id: threadId, publish });
     const recordVerdict = vi.fn<ShadowMode["recordVerdict"]>().mockResolvedValue(undefined);
-    const f = fixture({ channelIds: new Set(channelIds), ...(autoAdmitGuildId ? { autoAdmitGuildId } : {}), openThread, recordVerdict });
+    const f = fixture({
+      channelIds: new Set(channelIds), ...(autoAdmitGuildId ? { autoAdmitGuildId } : {}),
+      ...(categoryIds ? { autoAdmitCategoryIds: categoryIds } : {}), openThread, recordVerdict
+    });
     const staff = { ...f.message, author: { id: MOCK_OTHER_SCOPE.discordUserId, bot: false } };
     return { ...f, staff, threadId, discard, publish, openThread, recordVerdict };
   }
@@ -170,6 +173,24 @@ describe("Discord shadow drafts", () => {
       expect(await f.controller.receive(f.staff)).toBe("staff-takeover");
       expect(await f.controller.receive(f.message)).toBe("silenced");
     } finally { detach(); }
+  });
+
+  it("requires a listed category at creation and automatic admission", async () => {
+    const categoryId = "18446744073709551611";
+    const otherCategoryId = "18446744073709551612";
+    const f = shadowFixture([], MOCK_SCOPE.guildId, new Set([categoryId]));
+    const channel = { id: f.message.channelId, guildId: f.message.guildId, type: 0 };
+    const inCategory = { ...f.message, channel: { parentId: categoryId } };
+
+    f.controller.observeChannelCreated({ ...channel, parentId: otherCategoryId });
+    expect(await f.controller.receive(inCategory)).toBe("ignored");
+
+    f.controller.observeChannelCreated({ ...channel, parentId: categoryId });
+    expect(await f.controller.receive({ ...f.message, channel: { parentId: otherCategoryId } })).toBe("ignored");
+    expect(await f.controller.receive(f.message)).toBe("ignored");
+    expect(await f.controller.receive(inCategory)).toBe("drafted");
+    expect(f.publish).toHaveBeenCalledOnce();
+    expect(f.send).not.toHaveBeenCalled();
   });
 
   it.each(["other guild", "thread", "outside allowlist", "disabled", "deleted"])(
