@@ -1,3 +1,4 @@
+import { PermissionFlagsBits } from "discord.js";
 import { describe, expect, it, vi } from "vitest";
 import { discordStaffRoleMembers, openDiscordShadowThread } from "../lib/discord-shadow.js";
 import { MOCK_SCOPE } from "../lib/mock-support.js";
@@ -30,7 +31,9 @@ function shadowFixture() {
   const parent = {
     id: MOCK_SCOPE.channelId, guildId: MOCK_SCOPE.guildId, type: 0,
     guild: { members: { fetch: vi.fn().mockResolvedValue(member(MOCK_SCOPE.discordUserId)) } },
-    permissionsFor: () => ({ has: () => false }),
+    permissionsFor: ({ id }: { id: string }) => ({
+      has: (permission: bigint) => id === reviewerId && permission === PermissionFlagsBits.ViewChannel
+    }),
     threads: { create: vi.fn().mockResolvedValue(thread) }
   };
   const fetchChannel = (id: string) => Promise.resolve(id === parent.id ? parent : thread);
@@ -49,7 +52,7 @@ describe("Discord shadow reviewer roles", () => {
       .mockResolvedValueOnce(new Map([[reviewerId, member(reviewerId, true)], [botId, member(botId, true, true)]]));
     const roles = discordStaffRoleMembers({ list, fetch: vi.fn() }, new Set([roleId]));
 
-    expect(await roles.list()).toEqual(new Set(["1000000000000000000", reviewerId]));
+    expect([...(await roles.list()).keys()]).toEqual(["1000000000000000000", reviewerId]);
     expect(list.mock.calls).toEqual([[{ limit: 1000, cache: false }],
       [{ limit: 1000, cache: false, after: "1000000000000000999" }]]);
   });

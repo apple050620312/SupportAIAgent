@@ -20,6 +20,7 @@ const customerId = "100000000000000005";
 const staffId = "100000000000000006";
 const roleId = "100000000000000007";
 const guestId = "100000000000000008";
+const secondStaffId = "100000000000000010";
 const uuid = "00000000-0000-4000-8000-000000000001";
 const question = "What is my server status?";
 const documentation = "Check the server status in the panel and refresh the status display.";
@@ -106,14 +107,18 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
     send: vi.fn<(message: { content: string }) => Promise<{ delete: typeof deleteMessage }>>().mockResolvedValue({ delete: deleteMessage }),
     delete: vi.fn()
   };
-  let reviewer = member(staffId, true);
+  const reviewers = new Map([[staffId, member(staffId, true)]]);
+  const reviewerPermissions = new Map([[staffId, new Set<bigint>([PermissionFlagsBits.ViewChannel])]]);
   const directory = {
-    list: vi.fn(() => Promise.resolve(new Map([[staffId, reviewer], [customerId, member(customerId)]]))),
-    fetch: vi.fn(({ user }: { user: string }) => Promise.resolve(user === staffId ? reviewer : member(user)))
+    list: vi.fn(() => Promise.resolve(new Map([...reviewers, [customerId, member(customerId)]]))),
+    fetch: vi.fn(({ user }: { user: string }) => Promise.resolve(reviewers.get(user) ?? member(user)))
   };
   const parent = {
     id: channelId, guildId, type: ChannelType.GuildText, parentId: categoryId,
-    guild: { members: directory }, permissionsFor: () => ({ has: () => false }),
+    guild: { members: directory },
+    permissionsFor: ({ id }: { id: string }) => ({
+      has: (permission: bigint) => reviewerPermissions.get(id)?.has(permission) ?? false
+    }),
     permissionOverwrites: { cache: new Map([[customerId, { allow: {
       has: (permission: bigint) => [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages].includes(permission)
     } }]]) },
@@ -166,7 +171,8 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
     mentions: { users: new Set([customerId]) }
   });
   return { observer, setup, providerFetch, model, gateway, parent, thread, directory, message, opener, reportFailure,
-    deleteMessage, setReviewer: (staff: boolean) => { reviewer = member(staffId, staff); },
+    deleteMessage, reviewerPermissions,
+    setReviewer: (staff: boolean, id = staffId) => { reviewers.set(id, member(id, staff)); },
     async history(): Promise<unknown> {
       const key = createHash("sha256").update(JSON.stringify([guildId, channelId, customerId])).digest("hex");
       return JSON.parse(await readFile(join(root, "history", `${key}.json`), "utf8"));
@@ -356,24 +362,86 @@ describe("ticket shadow observer", () => {
     }));
   });
 
-  it("logs the staff reviewer ID when Discord rejects the thread invite with Missing Access", async () => {
-    const log = captureLog("error");
+  it("logs a 50001 reviewer invite and delivers the draft to the remaining reviewer", async () => {
+    const error = captureLog("error");
+    const log = captureLog("log");
     const f = await fixture({ allowlist: true });
     await f.observer.admitExisting(f.parent, [f.opener()]);
+    f.setReviewer(true, secondStaffId);
+    f.reviewerPermissions.set(secondStaffId, new Set([PermissionFlagsBits.ViewChannel]));
     const code = RESTJSONErrorCodes.MissingAccess;
     const failure = new DiscordAPIError({ code, message: `Synthetic error containing ${customerId} and ${question}` }, code, 403,
       "PUT", `https://discord.example.invalid/channels/${threadId}/thread-members/${staffId}`,
       { body: undefined, files: undefined });
     f.thread.members.add.mockRejectedValueOnce(failure);
 
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow("Private draft thread unavailable");
-    expect(f.thread.members.add).toHaveBeenCalledExactlyOnceWith(staffId);
-    expect(f.thread.delete).toHaveBeenCalledOnce();
-    expect(f.thread.send).not.toHaveBeenCalled();
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    expect(f.thread.members.add.mock.calls).toEqual([[staffId], [secondStaffId]]);
+    expect(f.thread.delete).not.toHaveBeenCalled();
+    expect(f.thread.send).toHaveBeenCalledOnce();
     expect(f.parent.send).not.toHaveBeenCalled();
-    expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
+    expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
       event: "shadow_draft", channelId, outcome: "failed", stage: "openThread.addReviewers",
       error: "Discord API error 50001 (MissingAccess)", reviewerId: staffId
+    }));
+    expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
+      event: "shadow_draft", channelId, outcome: "drafted", stage: "publish"
+    }));
+    const payload = f.thread.send.mock.calls[0]![0];
+    expect(payload.content).toContain(documentation);
+    const id = /^Draft ([0-9a-f-]+)/.exec(payload.content)![1]!;
+    await expect(f.observer.receive(f.message({ id: secondStaffId, bot: false }, `!draft ${id} accept`, f.thread))).resolves.toBe("reviewed");
+  });
+
+  it("skips a staff member without parent channel access and invites the eligible reviewer", async () => {
+    const error = captureLog("error");
+    const f = await fixture({ allowlist: true });
+    await f.observer.admitExisting(f.parent, [f.opener()]);
+    f.reviewerPermissions.delete(staffId);
+    f.setReviewer(true, secondStaffId);
+    f.reviewerPermissions.set(secondStaffId, new Set([PermissionFlagsBits.ViewChannel]));
+
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    expect(f.thread.members.add).toHaveBeenCalledExactlyOnceWith(secondStaffId);
+    expect(f.thread.delete).not.toHaveBeenCalled();
+    expect(f.thread.send).toHaveBeenCalledOnce();
+    expect(f.parent.send).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
+      event: "shadow_draft", channelId, outcome: "failed", stage: "openThread.reviewers",
+      error: "Staff reviewer cannot view the ticket channel", reviewerId: staffId
+    }));
+  });
+
+  it("keeps the thread empty when no staff member can see it after the invites", async () => {
+    const error = captureLog("error");
+    const f = await fixture({ allowlist: true });
+    await f.observer.admitExisting(f.parent, [f.opener()]);
+    f.thread.members.add.mockRejectedValueOnce(new Error("Synthetic network failure"));
+
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow("Private draft thread unavailable");
+    expect(f.thread.delete).not.toHaveBeenCalled();
+    expect(f.thread.send).not.toHaveBeenCalled();
+    expect(f.parent.send).not.toHaveBeenCalled();
+    expect(error).toHaveBeenLastCalledWith(JSON.stringify({
+      event: "shadow_draft", channelId, outcome: "failed", stage: "publish.reviewers",
+      error: "No verified staff reviewers can view the private thread"
+    }));
+  });
+
+  it("publishes after an invite failure when a verified staff moderator can view the private thread", async () => {
+    const error = captureLog("error");
+    const f = await fixture({ allowlist: true });
+    await f.observer.admitExisting(f.parent, [f.opener()]);
+    f.reviewerPermissions.get(staffId)!.add(PermissionFlagsBits.ManageThreads);
+    f.thread.members.add.mockRejectedValueOnce(new Error("Synthetic network failure"));
+
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    expect(f.thread.delete).not.toHaveBeenCalled();
+    expect(f.thread.send).toHaveBeenCalledOnce();
+    expect(f.parent.send).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
+      event: "shadow_draft", channelId, outcome: "failed", stage: "openThread.addReviewers",
+      error: "Could not invite staff reviewer", reviewerId: staffId
     }));
   });
 

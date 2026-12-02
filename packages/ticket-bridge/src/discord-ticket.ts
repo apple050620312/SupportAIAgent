@@ -13,7 +13,7 @@ export interface TicketAgentRunner {
   run(request: { sessionId: string; ticketToken: string; prompt: string }, signal: AbortSignal): Promise<{ reply: string }>;
 }
 export type ShadowVerdict = "accepted-as-is" | "accepted-with-edits" | "rejected";
-/** Use a fixed stage, a journal-safe message and, for an invite failure, the staff reviewer's ID. */
+/** Use a fixed stage and a journal-safe message. Include a staff reviewer's ID for failures that apply only to them. */
 export type ReportShadowDraftFailure = (stage: string, error?: string, reviewerId?: string) => void;
 export interface ShadowThread {
   readonly id: string;
@@ -209,22 +209,25 @@ export class DiscordTicketSupport {
     const shadow = this.#shadow;
     let stage = "prepare";
     let errorMessage: string | undefined;
-    let failedReviewerId: string | undefined;
     let agentFailed = false;
-    const reportFailure: ReportShadowDraftFailure = (failedStage, error, reviewerId) => {
-      stage = failedStage;
-      errorMessage = error;
-      failedReviewerId = reviewerId;
-    };
-    const logDraft = (outcome: "drafted" | "silenced" | "failed" | "pending") => {
+    const logDraft = (outcome: "drafted" | "silenced" | "failed" | "pending",
+      details = { stage, error: errorMessage }, reviewerId?: string) => {
       if (!shadow) return;
       const line = JSON.stringify({
-        event: "shadow_draft", channelId: lease.scope.channelId, outcome, stage, error: errorMessage, reviewerId: failedReviewerId
+        event: "shadow_draft", channelId: lease.scope.channelId, outcome, ...details, reviewerId
       });
       try {
         if (outcome === "failed") console.error(line);
         else console.log(line);
       } catch { /* Logging cannot change ticket delivery. */ }
+    };
+    const reportFailure: ReportShadowDraftFailure = (failedStage, error, reviewerId) => {
+      if (reviewerId) {
+        logDraft("failed", { stage: failedStage, error: error ?? `${failedStage} failed` }, reviewerId);
+        return;
+      }
+      stage = failedStage;
+      errorMessage = error;
     };
     lease.queued++;
     const next = lease.tail.then(async () => {
