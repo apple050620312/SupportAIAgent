@@ -356,6 +356,27 @@ describe("ticket shadow observer", () => {
     }));
   });
 
+  it("logs the staff reviewer ID when Discord rejects the thread invite with Missing Access", async () => {
+    const log = captureLog("error");
+    const f = await fixture({ allowlist: true });
+    await f.observer.admitExisting(f.parent, [f.opener()]);
+    const code = RESTJSONErrorCodes.MissingAccess;
+    const failure = new DiscordAPIError({ code, message: `Synthetic error containing ${customerId} and ${question}` }, code, 403,
+      "PUT", `https://discord.example.invalid/channels/${threadId}/thread-members/${staffId}`,
+      { body: undefined, files: undefined });
+    f.thread.members.add.mockRejectedValueOnce(failure);
+
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow("Private draft thread unavailable");
+    expect(f.thread.members.add).toHaveBeenCalledExactlyOnceWith(staffId);
+    expect(f.thread.delete).toHaveBeenCalledOnce();
+    expect(f.thread.send).not.toHaveBeenCalled();
+    expect(f.parent.send).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
+      event: "shadow_draft", channelId, outcome: "failed", stage: "openThread.addReviewers",
+      error: "Discord API error 50001 (MissingAccess)", reviewerId: staffId
+    }));
+  });
+
   it("logs a safe message for Discord publish errors that contain private response and request data", async () => {
     const log = captureLog("error");
     const f = await fixture({ allowlist: true });

@@ -13,8 +13,8 @@ export interface TicketAgentRunner {
   run(request: { sessionId: string; ticketToken: string; prompt: string }, signal: AbortSignal): Promise<{ reply: string }>;
 }
 export type ShadowVerdict = "accepted-as-is" | "accepted-with-edits" | "rejected";
-/** Use a fixed stage name and a message safe to write to the journal. */
-export type ReportShadowDraftFailure = (stage: string, error?: string) => void;
+/** Use a fixed stage, a journal-safe message and, for an invite failure, the staff reviewer's ID. */
+export type ReportShadowDraftFailure = (stage: string, error?: string, reviewerId?: string) => void;
 export interface ShadowThread {
   readonly id: string;
   publish(draftId: string, text: string, assertCurrent: () => Promise<void>,
@@ -209,14 +209,18 @@ export class DiscordTicketSupport {
     const shadow = this.#shadow;
     let stage = "prepare";
     let errorMessage: string | undefined;
+    let failedReviewerId: string | undefined;
     let agentFailed = false;
-    const reportFailure: ReportShadowDraftFailure = (failedStage, error) => {
+    const reportFailure: ReportShadowDraftFailure = (failedStage, error, reviewerId) => {
       stage = failedStage;
       errorMessage = error;
+      failedReviewerId = reviewerId;
     };
     const logDraft = (outcome: "drafted" | "silenced" | "failed" | "pending") => {
       if (!shadow) return;
-      const line = JSON.stringify({ event: "shadow_draft", channelId: lease.scope.channelId, outcome, stage, error: errorMessage });
+      const line = JSON.stringify({
+        event: "shadow_draft", channelId: lease.scope.channelId, outcome, stage, error: errorMessage, reviewerId: failedReviewerId
+      });
       try {
         if (outcome === "failed") console.error(line);
         else console.log(line);

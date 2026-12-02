@@ -120,6 +120,7 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
     return thread;
   }
   let openStage = "openThread.checkParticipants";
+  let addingReviewerId: string | undefined;
   let setupFailure: { error: unknown } | undefined;
   let created: PrivateThread;
   try {
@@ -138,7 +139,11 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
       openStage = "openThread.verifyBeforeAdd";
       await verify(created, created);
       openStage = "openThread.addReviewers";
-      for (const id of reviewers) await created.members.add(id);
+      for (const id of reviewers) {
+        addingReviewerId = id;
+        await created.members.add(id);
+      }
+      addingReviewerId = undefined;
       if (roleMembers) {
         openStage = "openThread.verifyAfterAdd";
         await verify(created, created);
@@ -150,7 +155,9 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
       throw new Error("Private draft thread unavailable");
     }
   } catch (error) {
-    reportFailure?.(openStage, discordDraftErrorMessage(setupFailure ? setupFailure.error : error));
+    const message = discordDraftErrorMessage(setupFailure ? setupFailure.error : error);
+    if (addingReviewerId) reportFailure?.(openStage, message, addingReviewerId);
+    else reportFailure?.(openStage, message);
     throw error;
   }
   return {
