@@ -273,6 +273,25 @@ describe("Discord shadow drafts", () => {
     expect(f.send).not.toHaveBeenCalled();
   });
 
+  it("logs silencing before thread creation when staff takes over during generation", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      const f = shadowFixture();
+      await f.controller.enableChannel(MOCK_SCOPE.guildId, MOCK_SCOPE.channelId);
+      f.run.mockImplementationOnce(async () => {
+        await f.controller.receive(f.staff);
+        return { reply: "Stale synthetic draft" };
+      });
+
+      await expect(f.controller.receive(f.message)).resolves.toBe("silenced");
+      expect(f.openThread).not.toHaveBeenCalled();
+      expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
+        event: "shadow_draft", channelId: MOCK_SCOPE.channelId, outcome: "silenced",
+        stage: "assertCurrent", error: "Draft lease was invalidated"
+      }));
+    } finally { log.mockRestore(); }
+  });
+
   it("discards a draft if staff replies while Discord is publishing it", async () => {
     const f = shadowFixture();
     await f.controller.enableChannel(MOCK_SCOPE.guildId, MOCK_SCOPE.channelId);

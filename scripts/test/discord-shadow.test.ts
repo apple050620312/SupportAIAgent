@@ -34,8 +34,9 @@ function shadowFixture() {
     threads: { create: vi.fn().mockResolvedValue(thread) }
   };
   const fetchChannel = (id: string) => Promise.resolve(id === parent.id ? parent : thread);
-  const open = () => openDiscordShadowThread(fetchChannel, MOCK_SCOPE, new Set(), botId, roles);
-  return { directory, thread, parent, open };
+  const reportFailure = vi.fn();
+  const open = () => openDiscordShadowThread(fetchChannel, MOCK_SCOPE, new Set(), botId, roles, reportFailure);
+  return { directory, thread, parent, open, reportFailure };
 }
 
 describe("Discord shadow reviewer roles", () => {
@@ -54,7 +55,7 @@ describe("Discord shadow reviewer roles", () => {
   });
 
   it("rejects an empty reviewer roster before creating a thread", async () => {
-    const { directory, parent, open } = shadowFixture();
+    const { directory, parent, open, reportFailure } = shadowFixture();
     directory.list.mockResolvedValue(new Map([
       [reviewerId, member(reviewerId)], [botId, member(botId, true, true)]
     ]));
@@ -62,10 +63,11 @@ describe("Discord shadow reviewer roles", () => {
     await expect(open()).rejects.toThrow("Private draft thread unavailable");
     expect(directory.list).toHaveBeenCalledExactlyOnceWith({ limit: 1000, cache: false });
     expect(parent.threads.create).not.toHaveBeenCalled();
+    expect(reportFailure).toHaveBeenCalledExactlyOnceWith("openThread.reviewers", "No eligible staff reviewers found");
   });
 
   it("deletes the thread if a listed reviewer fails verification after being added", async () => {
-    const { directory, thread, parent, open } = shadowFixture();
+    const { directory, thread, parent, open, reportFailure } = shadowFixture();
     directory.fetch.mockResolvedValue(member(reviewerId));
 
     await expect(open()).rejects.toThrow("Private draft thread unavailable");
@@ -75,6 +77,7 @@ describe("Discord shadow reviewer roles", () => {
     expect(directory.fetch).toHaveBeenCalledExactlyOnceWith({ user: reviewerId, force: true, cache: false });
     expect(thread.delete).toHaveBeenCalledOnce();
     expect(thread.send).not.toHaveBeenCalled();
+    expect(reportFailure).toHaveBeenCalledExactlyOnceWith("openThread.verifyAfterAdd", "Thread member is not a verified staff reviewer");
   });
 
   it("invites the reviewer and suppresses further drafts when their role is revoked", async () => {

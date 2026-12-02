@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockLanguageModelV4 } from "ai/test";
-import { ChannelType, Events, PermissionFlagsBits } from "discord.js";
+import { ChannelType, DiscordAPIError, Events, PermissionFlagsBits, RESTJSONErrorCodes } from "discord.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MarkdownKnowledgeProvider } from "../../apps/support-core/dist/src/adapters/markdown-knowledge-provider.js";
 import { SupportKnowledgeService } from "../../apps/support-core/dist/src/services/support-knowledge-service.js";
@@ -37,6 +37,12 @@ afterEach(async () => {
   vi.useRealTimers();
   for (const close of cleanup.splice(0).reverse()) await close();
 });
+
+function captureLog(method: "log" | "error") {
+  const log = vi.spyOn(console, method).mockImplementation(() => undefined);
+  cleanup.push(() => log.mockRestore());
+  return log;
+}
 
 function member(id: string, staff = false) {
   return { id, user: { bot: false }, roles: { cache: new Map(staff ? [[roleId, true]] : []) } };
@@ -176,6 +182,7 @@ describe("ticket shadow observer", () => {
   });
 
   it("reads the opening embed, resolves the customer's selected service through Core and logs one private verdict", async () => {
+    const log = captureLog("log");
     const f = await fixture();
     f.gateway.emit(Events.ChannelCreate, f.parent);
     f.gateway.emit(Events.MessageCreate, f.opener());
@@ -200,6 +207,7 @@ describe("ticket shadow observer", () => {
     await expect(receive.mock.results[1]?.value).resolves.toBe("reviewed");
     expect(await f.verdicts()).toContain('"verdict":"accepted-as-is"');
     expect(f.reportFailure).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ event: "shadow_draft", channelId, outcome: "drafted", stage: "publish" }));
   });
 
   it("rechecks the staff role and stores only verdict metadata for concurrent reviews", async () => {
@@ -286,7 +294,36 @@ describe("ticket shadow observer", () => {
     await expect(f.verdicts()).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("logs when the thread cannot be opened because there are no eligible reviewers", async () => {
+    const log = captureLog("error");
+    const f = await fixture({ allowlist: true });
+    await f.observer.admitExisting(f.parent, [f.opener()]);
+    f.setReviewer(false);
+
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow("Private draft thread unavailable");
+    expect(f.parent.threads.create).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
+      event: "shadow_draft", channelId, outcome: "failed", stage: "openThread.reviewers", error: "No eligible staff reviewers found"
+    }));
+  });
+
+  it("logs a safe message for Discord publish errors that contain private response and request data", async () => {
+    const log = captureLog("error");
+    const f = await fixture({ allowlist: true });
+    await f.observer.admitExisting(f.parent, [f.opener()]);
+    const code = RESTJSONErrorCodes.MissingPermissions;
+    const failure = new DiscordAPIError({ code, message: `Synthetic error containing ${customerId} and ${question}` }, code, 403,
+      "POST", "https://discord.example.invalid/synthetic-token", { body: { content: draft }, files: undefined });
+    f.thread.send.mockRejectedValueOnce(failure);
+
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toBe(failure);
+    expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
+      event: "shadow_draft", channelId, outcome: "failed", stage: "publish.send", error: "Discord API error 50013 (MissingPermissions)"
+    }));
+  });
+
   it("withholds publication if the 60-second context expires during thread setup", async () => {
+    const log = captureLog("error");
     const f = await fixture();
     vi.useFakeTimers({ toFake: ["Date"] });
     f.observer.channelCreated(f.parent);
@@ -298,5 +335,8 @@ describe("ticket shadow observer", () => {
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow(/expired trusted ticket context/);
     expect(f.thread.send).not.toHaveBeenCalled();
     expect(f.parent.send).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
+      event: "shadow_draft", channelId, outcome: "failed", stage: "publish.assertCurrent", error: "Invalid or expired trusted ticket context"
+    }));
   });
 });

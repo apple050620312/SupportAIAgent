@@ -1,5 +1,6 @@
 import type { TicketScope } from "@support-ai-agent/contracts";
-import type { ShadowThread } from "@support-ai-agent/ticket-bridge";
+import type { ReportShadowDraftFailure, ShadowThread } from "@support-ai-agent/ticket-bridge";
+import { DiscordAPIError, HTTPError, RESTJSONErrorCodes } from "discord.js";
 
 type FetchChannel = (id: string) => Promise<unknown>;
 
@@ -71,61 +72,115 @@ interface PrivateThread {
   delete(): Promise<unknown>;
 }
 
+class PrivateDraftThreadError extends Error {
+  constructor(readonly diagnostic: string) { super("Private draft thread unavailable"); }
+}
+
+function discordDraftErrorMessage(error: unknown): string | undefined {
+  if (error instanceof PrivateDraftThreadError) return error.diagnostic;
+  // Discord REST errors can include request bodies and URLs. Use only known codes or an HTTP status.
+  if (error instanceof DiscordAPIError && typeof error.code === "number") {
+    const name = RESTJSONErrorCodes[error.code];
+    if (name) return `Discord API error ${error.code} (${name})`;
+  }
+  if (error instanceof HTTPError && Number.isInteger(error.status) && error.status >= 100 && error.status <= 599) {
+    return `Discord HTTP error ${error.status}`;
+  }
+}
+
 export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope: TicketScope,
-  staff: ReadonlySet<string>, botId: string, roleMembers?: StaffRoleMembers): Promise<ShadowThread> {
-  const unavailable = () => new Error("Private draft thread unavailable");
-  if (!botId || botId === scope.discordUserId || staff.has(scope.discordUserId)) throw unavailable();
+  staff: ReadonlySet<string>, botId: string, roleMembers?: StaffRoleMembers,
+  reportFailure?: ReportShadowDraftFailure): Promise<ShadowThread> {
   async function parent(): Promise<ParentChannel> {
     const channel = await fetchChannel(scope.channelId) as ParentChannel | null;
-    if (channel?.type !== 0 || channel.id !== scope.channelId || channel.guildId !== scope.guildId) throw unavailable();
+    if (channel?.type !== 0 || channel.id !== scope.channelId || channel.guildId !== scope.guildId) {
+      throw new PrivateDraftThreadError("Ticket parent channel could not be verified");
+    }
     const customer = await channel.guild.members.fetch({ user: scope.discordUserId, force: true });
     const permissions = channel.permissionsFor(customer);
     // Manage Threads and Administrator can see private threads without an invitation.
-    if (!permissions || permissions.has(1n << 34n) || permissions.has(1n << 3n)) throw unavailable();
+    if (!permissions) throw new PrivateDraftThreadError("Ticket customer permissions could not be verified");
+    if (permissions.has(1n << 34n) || permissions.has(1n << 3n)) {
+      throw new PrivateDraftThreadError("Ticket customer can access private threads");
+    }
     return channel;
   }
-  const channel = await parent();
-  const reviewers = roleMembers ? new Set([...staff, ...await roleMembers.list()]) : staff;
-  if (!reviewers.size || reviewers.has(scope.discordUserId)) throw unavailable();
-  const created = await channel.threads.create({ name: "Support draft review", type: 12, invitable: false });
-  async function verify(thread: PrivateThread | null): Promise<PrivateThread> {
+  async function verify(thread: PrivateThread | null, created: PrivateThread): Promise<PrivateThread> {
     if (thread?.type !== 12 || thread.id !== created.id || thread.parentId !== scope.channelId ||
-        thread.guildId !== scope.guildId || thread.invitable !== false || thread.ownerId !== botId) throw unavailable();
+        thread.guildId !== scope.guildId || thread.invitable !== false || thread.ownerId !== botId) {
+      throw new PrivateDraftThreadError("Private review thread metadata did not match the ticket");
+    }
     const members = await thread.members.fetch({ cache: false });
     for (const id of members.keys()) {
-      if (id === scope.discordUserId || (id !== botId && !staff.has(id) && !await roleMembers?.has(id))) throw unavailable();
+      if (id === scope.discordUserId) throw new PrivateDraftThreadError("Ticket customer is a private thread member");
+      if (id !== botId && !staff.has(id) && !await roleMembers?.has(id)) {
+        throw new PrivateDraftThreadError("Thread member is not a verified staff reviewer");
+      }
     }
     return thread;
   }
+  let openStage = "openThread.checkParticipants";
+  let setupFailure: { error: unknown } | undefined;
+  let created: PrivateThread;
   try {
-    await verify(created);
-    for (const id of reviewers) await created.members.add(id);
-    if (roleMembers) await verify(created);
-  } catch {
-    await created.delete();
-    throw unavailable();
+    if (!botId || botId === scope.discordUserId || staff.has(scope.discordUserId)) {
+      throw new PrivateDraftThreadError("Bot or reviewer configuration is invalid for this ticket");
+    }
+    openStage = "openThread.parent";
+    const channel = await parent();
+    openStage = "openThread.reviewers";
+    const reviewers = roleMembers ? new Set([...staff, ...await roleMembers.list()]) : staff;
+    if (!reviewers.size) throw new PrivateDraftThreadError("No eligible staff reviewers found");
+    if (reviewers.has(scope.discordUserId)) throw new PrivateDraftThreadError("Ticket customer is in the reviewer roster");
+    openStage = "openThread.create";
+    created = await channel.threads.create({ name: "Support draft review", type: 12, invitable: false });
+    try {
+      openStage = "openThread.verifyBeforeAdd";
+      await verify(created, created);
+      openStage = "openThread.addReviewers";
+      for (const id of reviewers) await created.members.add(id);
+      if (roleMembers) {
+        openStage = "openThread.verifyAfterAdd";
+        await verify(created, created);
+      }
+    } catch (error) {
+      // Preserve the setup failure for the journal while keeping the caller's error generic.
+      setupFailure = { error };
+      await created.delete();
+      throw new Error("Private draft thread unavailable");
+    }
+  } catch (error) {
+    reportFailure?.(openStage, discordDraftErrorMessage(setupFailure ? setupFailure.error : error));
+    throw error;
   }
   return {
     id: created.id,
-    async publish(id, text, assertCurrent) {
+    async publish(id, text, assertCurrent, reportPublishFailure) {
       const sent: Awaited<ReturnType<PrivateThread["send"]>>[] = [];
       const discard = async () => { await Promise.all(sent.map(message => message.delete())); };
       let remaining = `Draft ${id}\nReview here with \`!draft ${id} accept\`, \`!draft ${id} edit <replacement>\`, or \`!draft ${id} reject\`.\n\n${text}`;
+      let stage = "publish";
       try {
         while (remaining) {
+          stage = "publish.parent";
           await parent();
-          const thread = await verify(await fetchChannel(created.id) as PrivateThread | null);
+          stage = "publish.verify";
+          const thread = await verify(await fetchChannel(created.id) as PrivateThread | null, created);
+          stage = "publish.assertCurrent";
           await assertCurrent();
           let end = Math.min(remaining.length, 1800);
           if (end < remaining.length && /[\uD800-\uDBFF]/.test(remaining[end - 1]!)) end--;
+          stage = "publish.send";
           sent.push(await thread.send({ content: remaining.slice(0, end),
             allowedMentions: { parse: [], repliedUser: false }, flags: 4 }));
           remaining = remaining.slice(end);
+          stage = "publish.assertCurrent";
           await assertCurrent();
         }
         return discard;
       } catch (error) {
-        await discard();
+        try { await discard(); }
+        finally { reportPublishFailure?.(stage, discordDraftErrorMessage(error)); }
         throw error;
       }
     }

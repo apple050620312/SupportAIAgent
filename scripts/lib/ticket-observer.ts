@@ -187,8 +187,8 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     shadow: {
       channelIds: setup.channelIds, autoAdmitGuildId: setup.guildId, autoAdmitCategoryIds: setup.categoryIds,
       assertDeliveryCurrent: ticketToken => { tokens.verify(ticketToken); },
-      openThread: scope => openDiscordShadowThread(
-        id => id === scope.channelId ? fetchOpenParent(scope) : deps.fetchChannel(id), scope, staff, OBSERVER_BOT_ID, staffRoles),
+      openThread: (scope, reportFailure) => openDiscordShadowThread(
+        id => id === scope.channelId ? fetchOpenParent(scope) : deps.fetchChannel(id), scope, staff, OBSERVER_BOT_ID, staffRoles, reportFailure),
       recordVerdict: createShadowVerdictRecorder(deps.root)
     }
   });

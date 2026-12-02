@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isCanonicalDiscordSnowflake, type TicketScope, type TicketSnapshot, type SupportAuditEvent } from "@support-ai-agent/contracts";
+import { InvalidTicketContextError } from "@support-ai-agent/trusted-context";
 import type { AuditRecorder } from "./audit.js";
 import { TicketBridgeError, type TicketBridge } from "./index.js";
 
@@ -12,9 +13,12 @@ export interface TicketAgentRunner {
   run(request: { sessionId: string; ticketToken: string; prompt: string }, signal: AbortSignal): Promise<{ reply: string }>;
 }
 export type ShadowVerdict = "accepted-as-is" | "accepted-with-edits" | "rejected";
+/** Use a fixed stage name and a message safe to write to the journal. */
+export type ReportShadowDraftFailure = (stage: string, error?: string) => void;
 export interface ShadowThread {
   readonly id: string;
-  publish(draftId: string, text: string, assertCurrent: () => Promise<void>): Promise<() => Promise<void>>;
+  publish(draftId: string, text: string, assertCurrent: () => Promise<void>,
+    reportFailure?: ReportShadowDraftFailure): Promise<() => Promise<void>>;
 }
 export interface ShadowVerdictEntry {
   timestamp: string;
@@ -28,7 +32,7 @@ export interface ShadowMode {
   readonly autoAdmitCategoryIds?: ReadonlySet<string>;
   readonly excludedChannelId?: string;
   assertDeliveryCurrent?(ticketToken: string): void;
-  openThread(scope: TicketScope): Promise<ShadowThread>;
+  openThread(scope: TicketScope, reportFailure?: ReportShadowDraftFailure): Promise<ShadowThread>;
   recordVerdict(entry: ShadowVerdictEntry): Promise<void>;
 }
 interface TicketOwnerReader {
@@ -49,6 +53,11 @@ type Lease = { scope: TicketScope; sessionId: string; abort: AbortController; qu
   retired: boolean; lastStaffActivity: number;
   thread?: ShadowThread; drafts: Map<string, { snapshot: TicketSnapshot; discard: () => Promise<void> }> };
 type ReceiveResult = "ignored" | "sent" | "silenced" | "staff-takeover" | "drafted" | "reviewed";
+
+function safeTicketError(error: unknown): string | undefined {
+  if (error instanceof InvalidTicketContextError) return "Invalid or expired trusted ticket context";
+  if (error instanceof TicketBridgeError) return "Ticket operation unavailable or unauthorized";
+}
 
 /** Drive ticket sessions from an authenticated Discord stream and a host-owned admission source. */
 export class DiscordTicketSupport {
@@ -196,6 +205,22 @@ export class DiscordTicketSupport {
       return "staff-takeover";
     }
     if (message.author.id !== lease.scope.discordUserId || !message.content.trim() || message.content.length > 4000 || lease.queued >= 16) return "ignored";
+    const shadow = this.#shadow;
+    let stage = "prepare";
+    let errorMessage: string | undefined;
+    let agentFailed = false;
+    const reportFailure: ReportShadowDraftFailure = (failedStage, error) => {
+      stage = failedStage;
+      errorMessage = error;
+    };
+    const logDraft = (outcome: "drafted" | "silenced" | "failed") => {
+      if (!shadow) return;
+      const line = JSON.stringify({ event: "shadow_draft", channelId: lease.scope.channelId, outcome, stage, error: errorMessage });
+      try {
+        if (outcome === "failed") console.error(line);
+        else console.log(line);
+      } catch { /* Logging cannot change ticket delivery. */ }
+    };
     lease.queued++;
     const next = lease.tail.then(async () => {
       if (lease.retired || this.#leases.get(message.channelId) !== lease) return "silenced" as const;
@@ -220,20 +245,26 @@ export class DiscordTicketSupport {
       const ticketToken = await this.bridge.contextForCustomer(lease.scope);
       if (lease.abort.signal.aborted) return "silenced" as const;
       let response: { reply: string };
+      stage = "agent.run";
       try {
         response = await this.agent.run({ sessionId: lease.sessionId, ticketToken, prompt: message.content }, lease.abort.signal);
       } catch {
         this.record("agent_turn", lease.abort.signal.aborted ? "denied" : "failed");
         if (lease.abort.signal.aborted || this.#leases.get(message.channelId) !== lease) return "silenced" as const;
-        if (this.#shadow) return "silenced" as const;
+        if (shadow) {
+          agentFailed = true;
+          errorMessage = "Agent run failed";
+          return "silenced" as const;
+        }
         // No retries after an uncertain model/tool run. Stop proactive access and notify staff.
         await this.bridge.handoff(lease.scope, { summary: "AI 客服流程暫時無法完成", reason: "需要人工核對工具或 Harness 結果", attemptedSteps: [] });
         return "silenced" as const;
       }
+      stage = "checkReply";
       if (typeof response.reply !== "string" || !response.reply.trim() || response.reply.length > 6000 ||
           response.reply.includes(ticketToken)) throw new TicketBridgeError();
       this.record("agent_turn", lease.abort.signal.aborted ? "denied" : "success");
-      if (this.#shadow) {
+      if (shadow) {
         const draftSnapshot = snapshot;
         const assertCurrent = async () => {
           await this.assertDraftCurrent(lease, draftSnapshot);
@@ -241,15 +272,29 @@ export class DiscordTicketSupport {
         };
         const id = randomUUID();
         try {
+          stage = "assertCurrent";
           await assertCurrent();
-          lease.thread ??= await this.#shadow.openThread(lease.scope);
-          const discard = await lease.thread.publish(id, response.reply, assertCurrent);
+          stage = "openThread";
+          lease.thread ??= await shadow.openThread(lease.scope, reportFailure);
+          stage = "publish";
+          const discard = await lease.thread.publish(id, response.reply, assertCurrent, reportFailure);
+          stage = "assertPublished";
           try { await assertCurrent(); }
-          catch { await discard(); return "silenced" as const; }
+          catch (error) {
+            stage = "publish.discard";
+            await discard();
+            stage = "assertPublished";
+            errorMessage = safeTicketError(error) ?? "Draft is no longer current";
+            return "silenced" as const;
+          }
           lease.drafts.set(id, { snapshot, discard });
+          stage = "publish";
           return "drafted" as const;
         } catch (error) {
-          if (lease.abort.signal.aborted) return "silenced" as const;
+          if (lease.abort.signal.aborted) {
+            errorMessage ??= stage === "assertCurrent" ? "Draft lease was invalidated" : safeTicketError(error) ?? `${stage} failed`;
+            return "silenced" as const;
+          }
           throw error;
         }
       }
@@ -269,7 +314,17 @@ export class DiscordTicketSupport {
       return "sent" as const;
     });
     lease.tail = next.catch(() => undefined);
-    try { return await next; } finally { lease.queued--; }
+    try {
+      const result = await next;
+      if (result === "silenced" || result === "drafted") logDraft(agentFailed ? "failed" : result);
+      return result;
+    } catch (error) {
+      if (shadow) {
+        errorMessage ??= safeTicketError(error) ?? `${stage} failed`;
+        logDraft("failed");
+      }
+      throw error;
+    } finally { lease.queued--; }
   }
 
   async retireChannel(channelId: string): Promise<void> {

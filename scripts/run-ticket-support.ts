@@ -90,8 +90,8 @@ async function main() {
         ...(autoAdmit ? { autoAdmitGuildId: setup.guildId } : {}),
         ...(setup.autoAdmitCategoryIds.size ? { autoAdmitCategoryIds: setup.autoAdmitCategoryIds } : {}),
         ...(setup.auditChannelId ? { excludedChannelId: setup.auditChannelId } : {}),
-        openThread: (scope) => openDiscordShadowThread(id => client.channels.fetch(id, { force: true }),
-          scope, setup.staff, client.user?.id ?? "", roleMembers),
+        openThread: (scope, reportFailure) => openDiscordShadowThread(id => client.channels.fetch(id, { force: true }),
+          scope, setup.staff, client.user?.id ?? "", roleMembers, reportFailure),
         recordVerdict: createShadowVerdictRecorder(shadowRoot)
       }
     });
