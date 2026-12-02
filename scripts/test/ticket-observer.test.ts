@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -164,8 +165,12 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
     ],
     mentions: { users: new Set([customerId]) }
   });
-  return { observer, setup, providerFetch, model, gateway, parent, thread, message, opener, reportFailure,
+  return { observer, setup, providerFetch, model, gateway, parent, thread, directory, message, opener, reportFailure,
     deleteMessage, setReviewer: (staff: boolean) => { reviewer = member(staffId, staff); },
+    async history(): Promise<unknown> {
+      const key = createHash("sha256").update(JSON.stringify([guildId, channelId, customerId])).digest("hex");
+      return JSON.parse(await readFile(join(root, "history", `${key}.json`), "utf8"));
+    },
     verdicts: () => readFile(join(root, "verdicts.jsonl"), "utf8"),
     panelCalls: () => providerFetch.mock.calls.filter(([url]) => requestUrl(url).origin === environment.PTERODACTYL_BASE_URL) };
 }
@@ -292,6 +297,47 @@ describe("ticket shadow observer", () => {
     await expect(f.observer.receive(f.message({ id: staffId, bot: false }, `!draft ${id} reject`, f.thread))).resolves.toBe("ignored");
     await expect(f.observer.receive(message)).resolves.toBe("ignored");
     await expect(f.verdicts()).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("reproduces 8206 with saved handoff replies and no journal line during reviewer lookup", async () => {
+    const log = captureLog("log");
+    const error = captureLog("error");
+    const search = mockCall("search_support_knowledge", { query: "VPS network outage" });
+    const handoff = mockText("STAFF_HANDOFF");
+    const model = new MockLanguageModelV4({ doGenerate: [search, handoff, search, handoff] });
+    const f = await fixture({ model });
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener());
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    const prompt = "VPS 外部網路不通，網卡和預設路由正常。";
+    const message = f.message({ id: customerId, bot: false }, prompt);
+    const history = [];
+    for (let turn = 0; turn < 2; turn++) {
+      const listingStarted = Promise.withResolvers<void>();
+      const reviewers = Promise.withResolvers<Awaited<ReturnType<typeof f.directory.list>>>();
+      f.directory.list.mockImplementationOnce(() => {
+        listingStarted.resolve();
+        return reviewers.promise;
+      });
+      const receive = f.observer.receive({ ...message, id: (BigInt(message.id) + BigInt(turn)).toString() });
+      const failed = expect(receive).rejects.toThrow("Private draft thread unavailable");
+      try {
+        await listingStarted.promise;
+        history.push({ role: "user", content: prompt },
+          { role: "assistant", content: "我不知道，現有資料不足以確認答案，需要人工客服協助。" });
+        expect(await f.history()).toEqual(history);
+        expect(f.parent.threads.create).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(log).not.toHaveBeenCalled();
+        expect(error).toHaveBeenCalledTimes(turn);
+      } finally {
+        reviewers.resolve(new Map());
+        await failed;
+      }
+    }
+    expect(error).toHaveBeenCalledTimes(2);
+    expect(f.parent.send).not.toHaveBeenCalled();
   });
 
   it("logs when the thread cannot be opened because there are no eligible reviewers", async () => {
