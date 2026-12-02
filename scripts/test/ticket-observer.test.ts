@@ -299,7 +299,7 @@ describe("ticket shadow observer", () => {
     await expect(f.verdicts()).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it("reproduces 8206 with saved handoff replies and no journal line during reviewer lookup", async () => {
+  it("logs pending delivery for two saved handoff replies like 8206 while reviewer lookup waits", async () => {
     const log = captureLog("log");
     const error = captureLog("error");
     const search = mockCall("search_support_knowledge", { query: "VPS network outage" });
@@ -329,7 +329,10 @@ describe("ticket shadow observer", () => {
         expect(await f.history()).toEqual(history);
         expect(f.parent.threads.create).not.toHaveBeenCalled();
         await vi.advanceTimersByTimeAsync(30_000);
-        expect(log).not.toHaveBeenCalled();
+        expect(log).toHaveBeenCalledTimes(turn + 1);
+        expect(log).toHaveBeenLastCalledWith(JSON.stringify({
+          event: "shadow_draft", channelId, outcome: "pending", stage: "openThread"
+        }));
         expect(error).toHaveBeenCalledTimes(turn);
       } finally {
         reviewers.resolve(new Map());

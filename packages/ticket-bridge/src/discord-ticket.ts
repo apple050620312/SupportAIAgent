@@ -49,6 +49,7 @@ export interface DiscordTicketSupportOptions {
   readonly humanIdleMs?: number;
 }
 export const DEFAULT_HUMAN_IDLE_MS = 120_000;
+const SHADOW_DRAFT_PENDING_LOG_MS = 30_000;
 type Lease = { scope: TicketScope; sessionId: string; abort: AbortController; queued: number; tail: Promise<unknown>;
   retired: boolean; lastStaffActivity: number;
   thread?: ShadowThread; drafts: Map<string, { snapshot: TicketSnapshot; discard: () => Promise<void> }> };
@@ -213,7 +214,7 @@ export class DiscordTicketSupport {
       stage = failedStage;
       errorMessage = error;
     };
-    const logDraft = (outcome: "drafted" | "silenced" | "failed") => {
+    const logDraft = (outcome: "drafted" | "silenced" | "failed" | "pending") => {
       if (!shadow) return;
       const line = JSON.stringify({ event: "shadow_draft", channelId: lease.scope.channelId, outcome, stage, error: errorMessage });
       try {
@@ -271,8 +272,10 @@ export class DiscordTicketSupport {
           this.#shadow?.assertDeliveryCurrent?.(ticketToken);
         };
         const id = randomUUID();
+        stage = "assertCurrent";
+        // Report the current stage even if delivery never settles.
+        const pendingLog = setTimeout(() => logDraft("pending"), SHADOW_DRAFT_PENDING_LOG_MS).unref();
         try {
-          stage = "assertCurrent";
           await assertCurrent();
           stage = "openThread";
           lease.thread ??= await shadow.openThread(lease.scope, reportFailure);
@@ -296,6 +299,8 @@ export class DiscordTicketSupport {
             return "silenced" as const;
           }
           throw error;
+        } finally {
+          clearTimeout(pendingLog);
         }
       }
       let rest = response.reply;
