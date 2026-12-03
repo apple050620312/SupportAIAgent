@@ -31,8 +31,8 @@ const HANDOFF_NOTES_HEADER = "已確認與缺少的資料：";
 const SOCIAL_REPLY_MARKER = "SOCIAL_REPLY";
 /** 模型只回傳標記、未寫致謝正文時的預設回覆。 */
 const DEFAULT_SOCIAL_ACKNOWLEDGMENT = "不客氣，很高興能幫上忙，有問題隨時再找我們。";
-/** 影子草稿的開放式指引：先看懂客人的情況再回，列出的是例子不是分類（見 createVercelTicketRunner）。 */
-export const DRAFT_INTENT_GUIDANCE = `Before drafting a reply, understand the customer's situation from the message and the ticket context, then respond in the way that helps them most. Use your own judgment — that is the point of using a language model, not a decision tree. The situations below are EXAMPLES of what a customer might bring, not an exhaustive list, and not a classification to force the message into. If the situation does not fit any example, still respond helpfully based on what you understand:
+/** 影子和正式共用的開放式指引：先看懂客人的情況再回，列出的是例子不是分類（見 createVercelTicketRunner）。 */
+export const SHARED_INTENT_GUIDANCE = `Before replying, understand the customer's situation from the message and the ticket context, then respond in the way that helps them most. Use your own judgment — that is the point of using a language model, not a decision tree. The situations below are EXAMPLES of what a customer might bring, not an exhaustive list, and not a classification to force the message into. If the situation does not fit any example, still respond helpfully based on what you understand:
 - A question or a request for help: answer it. First use the available read-only tools to gather the relevant facts — search the knowledge base for documented guidance, and read the customer's own server status, logs, or invoice when the request touches their account state — and ground the reply in what the tools returned, citing passage IDs for documented facts. Give the supported answer and a concrete next step.
 - A customer who is confused and needs step-by-step guidance: explain clearly, one step at a time, in the order they should do it.
 - A customer who is frustrated or upset: acknowledge how they feel first, then help — say what you checked and what happens next. Do not get defensive and do not dismiss the frustration.
@@ -716,14 +716,14 @@ export function createVercelTicketRunner(options: AgentRunnerOptions): { run(...
           evidence.some(match => match.teachingDate) && "When the policy's date is relevant, cite the teachingDate supplied with its passage ID."
         ].filter(Boolean).join("\n");
         const baseInstructions = prefetch ? PREFETCH_INSTRUCTIONS + "\n" + guidance : SYSTEM_PROMPT;
-        // 客服單背景（類別、客服最新回覆）只放進影子草稿的提示詞，不放進客戶訊息本身；
-        // 正式回覆的提示詞保持不變。
+        // 影子和正式共用同一套指引：先看懂客人的情況再回，列出的是例子不是分類；
+        // 只有回覆的呈現方式不同（草稿進審閱討論串，正式直接發進客服單頻道）。
+        // 客服單背景（類別、客服最新回覆）只放進提示詞，不放進客戶訊息本身。
         const ticketContext = request.context?.trim();
-        const draftInstructions = `${baseInstructions}\n${DRAFT_INTENT_GUIDANCE}${ticketContext ? `\nTicket context (background only, not the customer's message):\n${ticketContext}` : ""}`;
+        const instructions = `${baseInstructions}\n${SHARED_INTENT_GUIDANCE}${ticketContext ? `\nTicket context (background only, not the customer's message):\n${ticketContext}` : ""}`;
         const agent = new ToolLoopAgent({
           model: options.model,
-          // 影子草稿才需要意圖判讀指引；正式回覆的提示詞保持不變。
-          instructions: options.draftOnly ? draftInstructions : baseInstructions,
+          instructions,
           tools: prefetch ? {} : tools, temperature: 0.2, maxRetries: 0,
           ...(prefetch ? { maxOutputTokens: FIRST_DRAFT_OUTPUT_TOKENS } : {}),
           providerOptions: { openai: { store: false, ...(prefetch ? { textVerbosity: "low" } : {}) } },
