@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MockLanguageModelV4 } from "ai/test";
-import { FileHistoryStore, READ_ONLY_TOOLS, SYSTEM_PROMPT, DRAFT_INTENT_GUIDANCE, answerCompletenessCheck, contentCoverageCheck, evaluateCitationGate, hasAccountBlockerCue, renderPassageIds, retrievalConfidence, repairRequiredTaskDraft, createLiveModel, type DraftVerifier } from "@support-ai-agent/agent-loop";
+import { FileHistoryStore, READ_ONLY_TOOLS, SYSTEM_PROMPT, SHARED_INTENT_GUIDANCE, answerCompletenessCheck, contentCoverageCheck, evaluateCitationGate, hasAccountBlockerCue, renderPassageIds, retrievalConfidence, repairRequiredTaskDraft, createLiveModel, type DraftVerifier } from "@support-ai-agent/agent-loop";
 import { permissionMatrix } from "../../apps/support-core/dist/src/services/permission-matrix.js";
 import { MarkdownKnowledgeProvider } from "../../apps/support-core/dist/src/adapters/markdown-knowledge-provider.js";
 import { OpenAIEmbeddings, SemanticKnowledgeProvider, corpusDigest } from "../../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
@@ -21,36 +21,77 @@ async function setup(knowledge?: Parameters<typeof createMockSupport>[1], reads?
   return { root, harness, request, signal: new AbortController().signal };
 }
 
-describe("draft intent guidance", () => {
+describe("shared intent guidance", () => {
   it("covers intent, tools-first, social replies and never-bare handoff", () => {
-    expect(DRAFT_INTENT_GUIDANCE).toContain("SOCIAL_REPLY");
-    expect(DRAFT_INTENT_GUIDANCE).toContain("需要向客戶確認：");
-    expect(DRAFT_INTENT_GUIDANCE).toContain("已確認與缺少的資料：");
-    expect(DRAFT_INTENT_GUIDANCE).toContain("I don't know");
-    expect(DRAFT_INTENT_GUIDANCE).toMatch(/thank-you/i);
-    expect(DRAFT_INTENT_GUIDANCE).toMatch(/read-only tools/i);
+    expect(SHARED_INTENT_GUIDANCE).toContain("SOCIAL_REPLY");
+    expect(SHARED_INTENT_GUIDANCE).toContain("需要向客戶確認：");
+    expect(SHARED_INTENT_GUIDANCE).toContain("已確認與缺少的資料：");
+    expect(SHARED_INTENT_GUIDANCE).toContain("I don't know");
+    expect(SHARED_INTENT_GUIDANCE).toMatch(/thank-you/i);
+    expect(SHARED_INTENT_GUIDANCE).toMatch(/read-only tools/i);
   });
 
   it("is open-ended: the listed situations are examples, not a fixed classification", () => {
-    expect(DRAFT_INTENT_GUIDANCE).toMatch(/EXAMPLES.*not an exhaustive list/i);
-    expect(DRAFT_INTENT_GUIDANCE).toMatch(/not a classification to force/i);
-    expect(DRAFT_INTENT_GUIDANCE).toMatch(/Use your own judgment/i);
-    expect(DRAFT_INTENT_GUIDANCE).toMatch(/frustrated/i);
-    expect(DRAFT_INTENT_GUIDANCE).toMatch(/several parts/i);
-    expect(DRAFT_INTENT_GUIDANCE).toMatch(/cannot fulfil/i);
-    expect(DRAFT_INTENT_GUIDANCE).toMatch(/testing or joking/i);
-    expect(DRAFT_INTENT_GUIDANCE).toMatch(/changes their request/i);
+    expect(SHARED_INTENT_GUIDANCE).toMatch(/EXAMPLES.*not an exhaustive list/i);
+    expect(SHARED_INTENT_GUIDANCE).toMatch(/not a classification to force/i);
+    expect(SHARED_INTENT_GUIDANCE).toMatch(/Use your own judgment/i);
+    expect(SHARED_INTENT_GUIDANCE).toMatch(/frustrated/i);
+    expect(SHARED_INTENT_GUIDANCE).toMatch(/several parts/i);
+    expect(SHARED_INTENT_GUIDANCE).toMatch(/cannot fulfil/i);
+    expect(SHARED_INTENT_GUIDANCE).toMatch(/testing or joking/i);
+    expect(SHARED_INTENT_GUIDANCE).toMatch(/changes their request/i);
   });
 
-  it("keeps the live prompt free of shadow-only intent guidance and ticket context", async () => {
+  it("gives shadow and live the same guidance: only the presentation differs", async () => {
     const { root, harness, request, signal } = await setup();
-    const model = new MockLanguageModelV4({ doGenerate: [mockCall("search_support_knowledge", { query: "status" }), mockText(DEMO_ANSWER)] });
-    const result = await demoRunner(harness, root, model).run({ ...request, context: "Category: 售後服務 - 伺服器問題" }, signal);
-    expect(result.reply).toBe(DEMO_ANSWER);
-    const firstPrompt = JSON.stringify(model.doGenerateCalls[0]?.prompt);
-    expect(firstPrompt).not.toContain("SOCIAL_REPLY");
-    expect(firstPrompt).not.toContain("需要向客戶確認");
-    expect(firstPrompt).not.toContain("售後服務");
+    const liveRoot = await mkdtemp(join(tmpdir(), "vercel-agent-"));
+    cleanup.push(() => rm(liveRoot, { recursive: true, force: true }));
+    const script = () => [mockCall("search_support_knowledge", { query: "status" }), mockText(DEMO_ANSWER)];
+    const shadowModel = new MockLanguageModelV4({ doGenerate: script() });
+    const liveModel = new MockLanguageModelV4({ doGenerate: script() });
+    const context = "Category: 售後服務 - 伺服器問題";
+    const shadow = await demoRunner(harness, root, shadowModel, undefined, undefined, undefined, false, true)
+      .run({ ...request, context }, signal);
+    const live = await demoRunner(harness, liveRoot, liveModel).run({ ...request, context }, signal);
+    expect(shadow.reply).toBe(DEMO_ANSWER);
+    expect(live.reply).toBe(DEMO_ANSWER);
+    const shadowPrompt = JSON.stringify(shadowModel.doGenerateCalls[0]?.prompt);
+    const livePrompt = JSON.stringify(liveModel.doGenerateCalls[0]?.prompt);
+    expect(shadowPrompt).toBe(livePrompt);
+    expect(shadowPrompt).toContain("SOCIAL_REPLY");
+    expect(shadowPrompt).toContain("需要向客戶確認");
+    expect(shadowPrompt).toContain("售後服務");
+  });
+
+  it("answers a thank-you politely in live mode too: no refusal, no relay", async () => {
+    const { harness, request, signal, root } = await setup();
+    const model = new MockLanguageModelV4({ doGenerate: [
+      mockCall("search_support_knowledge", { query: "謝謝" }),
+      mockText("不客氣，很高興能幫上忙，有問題隨時再找我們。\nSOCIAL_REPLY")
+    ] });
+    const result = await demoRunner(harness, root, model).run({ ...request, prompt: "好的謝謝" }, signal);
+    expect(result.reply).toContain("不客氣");
+    expect(result.reply).not.toContain("我不知道");
+    expect(result.reply).not.toContain("SOCIAL_REPLY");
+    expect(result.handoff).toBeNull();
+    expect(harness.snapshots.get(MOCK_SCOPE.channelId)?.state).toBe("AI_ACTIVE");
+    expect(harness.sent).toHaveLength(0);
+  });
+
+  it("answers a casual joke naturally in live mode too: no refusal, no relay", async () => {
+    const { harness, request, signal, root } = await setup();
+    const model = new MockLanguageModelV4({ doGenerate: [
+      mockCall("get_my_server_status"), mockCall("search_support_knowledge", { query: "server status" }),
+      mockText("哈哈，沒有在睡覺。請查詢伺服器狀態（status），再向客戶確認結果。 [synthetic/recovery.md:1-2] 我剛查了，你的伺服器目前是運行中。")
+    ] });
+    const result = await demoRunner(harness, root, model)
+      .run({ ...request, prompt: "哈哈，伺服器是不是在睡覺？請問 server status 如何？" }, signal);
+    expect(result.reply).toContain("運行中");
+    expect(result.reply).not.toContain("我不知道");
+    expect(result.reply).not.toContain("已轉交人工客服");
+    expect(result.handoff).toBeNull();
+    expect(harness.snapshots.get(MOCK_SCOPE.channelId)?.state).toBe("AI_ACTIVE");
+    expect(harness.sent).toHaveLength(0);
   });
 });
 

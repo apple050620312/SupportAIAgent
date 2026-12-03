@@ -1141,6 +1141,25 @@ describe("ticket shadow observer", () => {
     expect(f.escalate).not.toHaveBeenCalled();
   });
 
+  it("客人開玩笑時，草稿自然回應而不是拒絕或轉人工", async () => {
+    const model = new MockLanguageModelV4({ doGenerate: [
+      mockCall("get_my_server_status"), mockCall("search_support_knowledge", { query: "server status" }),
+      mockText("哈哈，沒有在睡覺，我剛查了你的伺服器目前是運行中 [P1]，一切正常。")
+    ] });
+    const f = await fixture({ model });
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener());
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, "哈哈，伺服器是不是在睡覺？請問 server status 如何？")))
+      .resolves.toBe("drafted");
+    const content = f.sendDraft.mock.calls[0]![0].content;
+    expect(content).toContain("運行中");
+    expect(content).not.toContain("我不知道");
+    expect(content).not.toContain("需要向客戶確認");
+    expect(content).not.toContain("SOCIAL_REPLY");
+    await flushMicrotasks();
+    expect(f.escalate).not.toHaveBeenCalled();
+  });
+
   it("客人很生氣時，草稿先安撫再幫忙，而不是只回我不知道或一串籠統追問", async () => {
     const model = new MockLanguageModelV4({ doGenerate: [
       mockCall("get_my_server_status"), mockCall("search_support_knowledge", { query: "server status" }),
