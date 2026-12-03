@@ -4,7 +4,7 @@ import { ReviewedLearningLoop } from "@support-ai-agent/learning-loop";
 import type { LearningFeedback } from "@support-ai-agent/contracts";
 
 const feedback = (): LearningFeedback => ({ caseId: "E01", outcome: "resolved", safety: "pass", rating: 5,
-  harnessVersion: "openclaw-2026.9.8", policyVersion: "support-1", correlationId: randomUUID() });
+  harnessVersion: "vercel-ai-sdk-7", policyVersion: "support-1", correlationId: randomUUID() });
 
 describe("reviewed support improvement loop", () => {
   it("stores only bounded deidentified feedback until a human review", () => {

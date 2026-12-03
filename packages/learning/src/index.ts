@@ -16,9 +16,8 @@ export interface LearningReview {
 }
 
 /**
- * Bounded review queue for deidentified feedback. The host may discard this
- * process-local queue on restart. It never edits OpenClaw tools, permissions or
- * prompts and has no model-facing approval method.
+ * 供人工審閱去識別化回饋的限量佇列。重啟時可捨棄程序內的資料。
+ * 工具、權限、提示詞及審閱決策均由可信任的主程式管理。
  */
 export class ReviewedLearningLoop {
   #pending = new Map<string, LearningProposal>();

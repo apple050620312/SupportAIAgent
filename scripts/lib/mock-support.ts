@@ -5,7 +5,7 @@ import { TicketContextTokens } from "@support-ai-agent/trusted-context";
 import { TicketBridge, sameTicket, type TicketMessenger, type TicketStore } from "@support-ai-agent/ticket-bridge";
 import { WhmcsCustomerIdentityResolver, VerifiedWhmcsCustomerResolver, WhmcsHostingServiceProvider } from "@support-ai-agent/whmcs";
 import { PterodactylGameServerProvider } from "@support-ai-agent/pterodactyl";
-import { createHostingTools } from "@support-ai-agent/openclaw-plugin";
+import { createHostingTools } from "@support-ai-agent/support-tools";
 import { buildApp } from "../../apps/support-core/dist/src/app.js";
 import { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
 import { MutationApprovalStore } from "../../apps/support-core/dist/src/services/mutation-approval-store.js";

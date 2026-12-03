@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { TicketContextTokens } from "@support-ai-agent/trusted-context";
 import { TicketBridge } from "@support-ai-agent/ticket-bridge";
-import { createHostingTools, hostingToolFactory } from "@support-ai-agent/openclaw-plugin";
+import { createHostingTools } from "@support-ai-agent/support-tools";
 import { createMockSupport, MOCK_SCOPE, MOCK_OTHER_SCOPE } from "../lib/mock-support.js";
 
 const key = "synthetic-context-signing-key-for-unit-tests";
@@ -189,9 +189,6 @@ describe("thin tool wrapper safety", () => {
     }, fetchMock);
     await expect(tools[0]!.execute("synthetic", {})).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
   });
-  it("provides no tools without a host-established trusted context", () => {
-    expect(hostingToolFactory("https://support.example.invalid", null, vi.fn())).toBeNull();
-  });
   it("redacts raw Core errors and provider credentials", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(
       '{"code":"UPSTREAM_UNAVAILABLE","message":"synthetic-secret customer email"}',
@@ -200,7 +197,7 @@ describe("thin tool wrapper safety", () => {
     const tools = createHostingTools("https://support.example.invalid", {
       getTicketToken: async () => Promise.resolve("synthetic-opaque-capsule"), assertCurrent: () => undefined
     }, fetchMock);
-    await expect(tools[0]!.execute("synthetic", {})).rejects.toMatchObject({ message: "Support tool failed (UPSTREAM_UNAVAILABLE)" });
+    await expect(tools[0]!.execute("synthetic", {})).rejects.toMatchObject({ message: "客服工具執行失敗（UPSTREAM_UNAVAILABLE）" });
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
   it("rejects path injection before HTTP", async () => {

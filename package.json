@@ -25,7 +25,7 @@
     "eval:golden": "corepack pnpm build && node --import tsx scripts/eval-golden.ts"
   },
   "devDependencies": {
-    "@support-ai-agent/openclaw-plugin": "workspace:*",
+    "@support-ai-agent/support-tools": "workspace:*",
     "@support-ai-agent/ticket-bridge": "workspace:*",
     "@support-ai-agent/trusted-context": "workspace:*",
     "@support-ai-agent/pterodactyl": "workspace:*",

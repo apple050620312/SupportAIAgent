@@ -14,7 +14,7 @@ beforeEach(async () => {
 });
 afterEach(async () => { vi.unstubAllGlobals(); await rm(root, { recursive: true, force: true }); });
 
-describe("knowledge to Core to OpenClaw workflow", () => {
+describe("知識庫透過 Support Core 提供客服工具的流程", () => {
   it("searches a real local corpus, reads the cited section and diagnoses through owned-service tools", async () => {
     const demo = createMockSupport(undefined, new MarkdownKnowledgeProvider(root));
     try {
@@ -82,7 +82,7 @@ describe("knowledge to Core to OpenClaw workflow", () => {
       expect((await search.execute("unknown", { query: "zzzzzunknown" })).details).toEqual({ trust: "reference_only", matches: [] });
       await expect(tools.find((tool) => tool.name === "read_support_article")!.execute("stale", { articleRef: MOCK_ARTICLE_REF })).rejects.toMatchObject({ code: "KNOWLEDGE_NOT_FOUND" });
       vi.spyOn(provider, "search").mockRejectedValueOnce(new Error("raw-private-path"));
-      await expect(search.execute("failed", { query: "test" })).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE", message: "Support tool failed (UPSTREAM_UNAVAILABLE)" });
+      await expect(search.execute("failed", { query: "test" })).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE", message: "客服工具執行失敗（UPSTREAM_UNAVAILABLE）" });
     } finally { await demo.app.close(); }
   });
 

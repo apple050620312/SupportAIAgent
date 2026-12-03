@@ -20,12 +20,12 @@ importers:
       '@support-ai-agent/learning-loop':
         specifier: workspace:*
         version: link:packages/learning
-      '@support-ai-agent/openclaw-plugin':
-        specifier: workspace:*
-        version: link:packages/openclaw-plugin
       '@support-ai-agent/pterodactyl':
         specifier: workspace:*
         version: link:packages/pterodactyl
+      '@support-ai-agent/support-tools':
+        specifier: workspace:*
+        version: link:packages/support-tools
       '@support-ai-agent/ticket-bridge':
         specifier: workspace:*
         version: link:packages/ticket-bridge
@@ -62,15 +62,15 @@ importers:
 
   apps/support-core:
     dependencies:
+      '@sinclair/typebox':
+        specifier: ^0.34.41
+        version: 0.34.52
       '@support-ai-agent/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
       '@support-ai-agent/trusted-context':
         specifier: workspace:*
         version: link:../../packages/trusted-context
-      '@sinclair/typebox':
-        specifier: ^0.34.41
-        version: 0.34.52
       fastify:
         specifier: ^5.6.1
         version: 5.12.5
@@ -90,15 +90,15 @@ importers:
       '@ai-sdk/openai':
         specifier: 4.0.110
         version: 4.0.110(zod@4.1.12)
+      '@sinclair/typebox':
+        specifier: ^0.34.41
+        version: 0.34.52
       '@support-ai-agent/contracts':
         specifier: workspace:*
         version: link:../contracts
       '@support-ai-agent/ticket-bridge':
         specifier: workspace:*
         version: link:../ticket-bridge
-      '@sinclair/typebox':
-        specifier: ^0.34.41
-        version: 0.34.52
       ai:
         specifier: 7.0.172
         version: 7.0.172(zod@4.1.12)
@@ -111,56 +111,56 @@ importers:
 
   packages/learning:
     dependencies:
-      '@support-ai-agent/contracts':
-        specifier: workspace:*
-        version: link:../contracts
       '@sinclair/typebox':
         specifier: ^0.34.41
         version: 0.34.52
-
-  packages/openclaw-plugin:
-    dependencies:
       '@support-ai-agent/contracts':
         specifier: workspace:*
         version: link:../contracts
-      '@sinclair/typebox':
-        specifier: ^0.34.41
-        version: 0.34.52
 
   packages/provider-http: {}
 
   packages/pterodactyl:
     dependencies:
+      '@sinclair/typebox':
+        specifier: ^0.34.41
+        version: 0.34.52
       '@support-ai-agent/contracts':
         specifier: workspace:*
         version: link:../contracts
       '@support-ai-agent/provider-http':
         specifier: workspace:*
         version: link:../provider-http
+
+  packages/support-tools:
+    dependencies:
       '@sinclair/typebox':
         specifier: ^0.34.41
         version: 0.34.52
+      '@support-ai-agent/contracts':
+        specifier: workspace:*
+        version: link:../contracts
 
   packages/ticket-bridge:
     dependencies:
+      '@sinclair/typebox':
+        specifier: ^0.34.41
+        version: 0.34.52
       '@support-ai-agent/contracts':
         specifier: workspace:*
         version: link:../contracts
       '@support-ai-agent/trusted-context':
         specifier: workspace:*
         version: link:../trusted-context
-      '@sinclair/typebox':
-        specifier: ^0.34.41
-        version: 0.34.52
 
   packages/trusted-context:
     dependencies:
-      '@support-ai-agent/contracts':
-        specifier: workspace:*
-        version: link:../contracts
       '@sinclair/typebox':
         specifier: ^0.34.41
         version: 0.34.52
+      '@support-ai-agent/contracts':
+        specifier: workspace:*
+        version: link:../contracts
 
   packages/whmcs:
     dependencies:
