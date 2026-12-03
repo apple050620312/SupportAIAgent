@@ -2,6 +2,8 @@ import type { TicketScope } from "@support-ai-agent/contracts";
 import type { ReportShadowDraftFailure, ShadowThread } from "@support-ai-agent/ticket-bridge";
 import { DiscordAPIError, HTTPError, PermissionFlagsBits, RESTJSONErrorCodes } from "discord.js";
 
+export const DRAFT_THREAD_NAME = "Support draft review";
+
 type FetchChannel = (id: string) => Promise<unknown>;
 
 interface GuildRoleMember {
@@ -166,7 +168,7 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
     const reviewers = await eligibleReviewers(channel, reportFailure);
     if (!reviewers.size) throw new PrivateDraftThreadError("No eligible staff reviewers found");
     openStage = "openThread.create";
-    created = await channel.threads.create({ name: "Support draft review", type: 12, invitable: false });
+    created = await channel.threads.create({ name: DRAFT_THREAD_NAME, type: 12, invitable: false });
     try {
       openStage = "openThread.verifyBeforeAdd";
       await verify(created, created, channel);

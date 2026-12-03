@@ -1,9 +1,39 @@
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
-import { ChannelType, Events, type Client } from "discord.js";
+import { ChannelType, Events, PermissionFlagsBits, type Client, type Message, type TextChannel } from "discord.js";
 import { createLiveDraftVerifier, createLiveModel } from "@support-ai-agent/agent-loop";
+import { DRAFT_THREAD_NAME } from "./discord-shadow.js";
 import { attachTicketObserverEvents, createTicketObserver } from "./ticket-observer.js";
 import { loadTicketKnowledge, OBSERVER_BOT_ID, TicketSupportSetupError, type prepareTicketObserver } from "./ticket-support-setup.js";
+
+async function readTicketBacklog(channel: TextChannel) {
+  const bot = channel.guild.members.me;
+  if (!bot || !channel.permissionsFor(bot)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory])) {
+    throw new Error("Ticket history is unavailable");
+  }
+  const [active, privateArchive, publicArchive] = await Promise.all([
+    channel.threads.fetchActive(false),
+    channel.threads.fetchArchived({ type: "private", fetchAll: true, limit: 100 }, false),
+    channel.threads.fetchArchived({ type: "public", limit: 100 }, false)
+  ]);
+  const hasDraftThread = [active, privateArchive, publicArchive].some(page => page.threads.some(thread => thread.name === DRAFT_THREAD_NAME));
+  const messages: Message<true>[] = [];
+  if (!hasDraftThread) {
+    // An incomplete archive cannot establish that a review thread is absent.
+    if (privateArchive.hasMore !== false || publicArchive.hasMore !== false) throw new Error("Ticket thread archive is incomplete");
+    const limit = 100;
+    let before: string | undefined;
+    for (;;) {
+      const page = await channel.messages.fetch({ limit, ...(before ? { before } : {}), cache: false });
+      messages.push(...page.values());
+      if (page.size < limit) break;
+      const oldest = page.lastKey();
+      if (!oldest || (before && BigInt(oldest) >= BigInt(before))) throw new Error("Ticket history did not advance");
+      before = oldest;
+    }
+  }
+  return { channel, messages, hasDraftThread };
+}
 
 /** Start the observer on the ready client owned by the Discord launcher. */
 export async function attachTicketObserver(client: Client<true>, setup: ReturnType<typeof prepareTicketObserver>, environment: NodeJS.ProcessEnv) {
@@ -26,7 +56,15 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
   const root = resolve(".ticket-shadow");
   await mkdir(root, { recursive: true, mode: 0o700 });
 
-  const observer = createTicketObserver(setup, { root, model, verifyDraft, knowledge, fetchChannel, guildMembers: guild.members });
+  const observer = createTicketObserver(setup, {
+    root, model, verifyDraft, knowledge, fetchChannel, guildMembers: guild.members,
+    async readBacklog(id) {
+      const channel = await fetchChannel(id);
+      if (channel?.type !== ChannelType.GuildText || channel.guildId !== setup.guildId ||
+          !channel.parentId || !setup.categoryIds.has(channel.parentId)) throw new Error("Ticket channel is unavailable");
+      return readTicketBacklog(channel);
+    }
+  });
   const handlerFailure = () => console.error("Ticket observer handler unavailable");
   const revoke = () => { void observer.revokeAdmissions().catch(handlerFailure); };
   const revokeForGuild = (unavailable: { id: string }) => { if (unavailable.id === setup.guildId) revoke(); };

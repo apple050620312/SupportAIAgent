@@ -21,6 +21,8 @@ const staffId = "100000000000000006";
 const roleId = "100000000000000007";
 const guestId = "100000000000000008";
 const secondStaffId = "100000000000000010";
+const ticketStaffRoleId = "1211252450066169948";
+const customerName = "test_customer";
 const uuid = "00000000-0000-4000-8000-000000000001";
 const question = "What is my server status?";
 const documentation = "Check the server status in the panel and refresh the status display.";
@@ -46,8 +48,8 @@ function captureLog(method: "log" | "error") {
   return log;
 }
 
-function member(id: string, staff = false) {
-  return { id, user: { bot: false }, roles: { cache: new Map(staff ? [[roleId, true]] : []) } };
+function member(id: string, staff = false, username = id === customerId ? customerName : "another_user") {
+  return { id, user: { bot: false, username }, roles: { cache: new Map(staff ? [[roleId, true]] : []) } };
 }
 
 function requestUrl(input: Parameters<typeof fetch>[0]) {
@@ -111,10 +113,11 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
   const reviewerPermissions = new Map([[staffId, new Set<bigint>([PermissionFlagsBits.ViewChannel])]]);
   const directory = {
     list: vi.fn(() => Promise.resolve(new Map([...reviewers, [customerId, member(customerId)]]))),
-    fetch: vi.fn(({ user }: { user: string }) => Promise.resolve(reviewers.get(user) ?? member(user)))
+    fetch: vi.fn(({ user }: { user: string }) => Promise.resolve(reviewers.get(user) ?? member(user))),
+    search: vi.fn(() => Promise.resolve(new Map([[customerId, member(customerId)]])))
   };
   const parent = {
-    id: channelId, guildId, type: ChannelType.GuildText, parentId: categoryId,
+    id: channelId, name: `🎫｜8211．${customerName}`, guildId, type: ChannelType.GuildText, parentId: categoryId,
     guild: { members: directory },
     permissionsFor: ({ id }: { id: string }) => ({
       has: (permission: bigint) => reviewerPermissions.get(id)?.has(permission) ?? false
@@ -135,6 +138,8 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
     ...environment, SHADOW_AUTO_ADMIT: options.allowlist || options.paused ? "false" : undefined,
     SHADOW_TICKET_CHANNEL_IDS: options.allowlist ? channelId : undefined
   }, providerFetch);
+  const readBacklog = vi.fn<Parameters<typeof createTicketObserver>[1]["readBacklog"]>()
+    .mockResolvedValue({ channel: parent, messages: [], hasDraftThread: false });
   const observer = createTicketObserver(setup, {
     root, model,
     verifyDraft: ({ draft, passages, accountReads }) => {
@@ -145,6 +150,7 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
     },
     knowledge: new SupportKnowledgeService(new MarkdownKnowledgeProvider(root)),
     fetchChannel: id => Promise.resolve(id === channelId ? parent : id === threadId ? thread : null),
+    readBacklog,
     guildMembers: directory,
     coreFetch: async (input, init) => {
       const response = await observer.app.inject({
@@ -170,7 +176,7 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
     ],
     mentions: { users: new Set([customerId]) }
   });
-  return { observer, setup, providerFetch, model, gateway, parent, thread, directory, message, opener, reportFailure,
+  return { observer, setup, providerFetch, model, gateway, parent, thread, directory, readBacklog, message, opener, reportFailure,
     deleteMessage, reviewerPermissions,
     setReviewer: (staff: boolean, id = staffId) => { reviewers.set(id, member(id, staff)); },
     async history(): Promise<unknown> {
@@ -203,6 +209,8 @@ describe("ticket shadow observer", () => {
     const receive = vi.spyOn(f.observer, "receive");
     f.gateway.emit(Events.MessageCreate, f.message({ id: customerId, bot: false }, question));
     await expect(receive.mock.results[0]?.value).resolves.toBe("drafted");
+    expect(f.readBacklog).not.toHaveBeenCalled();
+    expect(f.directory.search).not.toHaveBeenCalled();
     expect(f.thread.send).toHaveBeenCalledOnce();
     expect(f.providerFetch.mock.calls.some(([, init]) => (init?.body as URLSearchParams | undefined)?.get("action") === "GetClientsProducts")).toBe(true);
     expect(f.providerFetch.mock.calls.map(([url]) => requestUrl(url).href)).toContain(`${environment.PTERODACTYL_BASE_URL}/api/application/servers/external/41`);
@@ -218,7 +226,74 @@ describe("ticket shadow observer", () => {
     await expect(receive.mock.results[1]?.value).resolves.toBe("reviewed");
     expect(await f.verdicts()).toContain('"verdict":"accepted-as-is"');
     expect(f.reportFailure).not.toHaveBeenCalled();
-    expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ event: "shadow_draft", channelId, outcome: "drafted", stage: "publish" }));
+    expect(log.mock.calls).toEqual([
+      [JSON.stringify({ event: "shadow_admission", channelId, openerId: customerId, source: "embed", outcome: "admitted" })],
+      [JSON.stringify({ event: "shadow_draft", channelId, outcome: "drafted", stage: "publish" })]
+    ]);
+  });
+
+  it("drafts privately for an exact channel-name opener without a service hint", async () => {
+    const log = captureLog("log");
+    const f = await fixture();
+    f.observer.channelCreated(f.parent);
+    f.directory.search.mockResolvedValueOnce(new Map([
+      [guestId, member(guestId, false, `${customerName}_other`)], [customerId, member(customerId)]
+    ]));
+
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    expect(f.directory.search).toHaveBeenCalledExactlyOnceWith({ query: customerName, limit: 1000, cache: false });
+    expect(log).toHaveBeenCalledWith(JSON.stringify({
+      event: "shadow_admission", channelId, openerId: customerId, source: "fallback", outcome: "admitted", username: customerName
+    }));
+    expect(f.panelCalls()).toEqual([]);
+    expect(f.thread.send).toHaveBeenCalledOnce();
+    expect(f.parent.send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no exact match", [member(guestId, false, customerName.toUpperCase())]],
+    ["ambiguous matches", [member(customerId), member(guestId, false, customerName)]]
+  ])("logs and skips an embed-less ticket with %s", async (_reason, members) => {
+    const error = captureLog("error");
+    const f = await fixture();
+    f.directory.search.mockResolvedValueOnce(new Map(members.map(member => [member.id, member])));
+
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("ignored");
+    expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
+      event: "shadow_admission", channelId, openerId: null, source: "fallback", outcome: "skipped",
+      username: customerName, reason: "no unique exact member"
+    }));
+    expect(f.providerFetch).not.toHaveBeenCalled();
+    expect(f.parent.threads.create).not.toHaveBeenCalled();
+  });
+
+  it("treats an embed-less opener with the ticket staff role as a takeover", async () => {
+    const error = captureLog("error");
+    const f = await fixture();
+    const staffOpener = member(customerId);
+    staffOpener.roles.cache.set(ticketStaffRoleId, true);
+    f.directory.search.mockResolvedValueOnce(new Map([[customerId, staffOpener]]));
+    const message = f.message({ id: customerId, bot: false }, question);
+
+    await expect(f.observer.receive(message)).resolves.toBe("staff-takeover");
+    await expect(f.observer.receive(message)).resolves.toBe("ignored");
+    expect(error).toHaveBeenCalledWith(JSON.stringify({
+      event: "shadow_admission", channelId, openerId: customerId, source: "fallback", outcome: "skipped",
+      username: customerName, reason: "staff opener"
+    }));
+    expect(f.model.doGenerateCalls).toEqual([]);
+    expect(f.parent.threads.create).not.toHaveBeenCalled();
+  });
+
+  it("still drafts for an embed-less customer who first messages at 44 seconds", async () => {
+    const f = await fixture();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    f.observer.channelCreated(f.parent);
+    await vi.advanceTimersByTimeAsync(44_000);
+
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    expect(f.thread.send).toHaveBeenCalledOnce();
+    expect(f.parent.send).not.toHaveBeenCalled();
   });
 
   it("rechecks the staff role and stores only verdict metadata for concurrent reviews", async () => {
@@ -242,6 +317,7 @@ describe("ticket shadow observer", () => {
   it("rejects openings after 30 seconds and ignores other bots, webhooks and messages outside the configured category", async () => {
     const f = await fixture();
     vi.useFakeTimers();
+    f.parent.name = "ordinary-channel";
     const ownerMessage = f.message({ id: customerId, bot: false }, question);
     f.observer.channelCreated({ ...f.parent, parentId: guestId });
     await f.observer.receive(f.opener());
@@ -314,6 +390,7 @@ describe("ticket shadow observer", () => {
     const f = await fixture({ model });
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
+    log.mockClear();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 
     const prompt = "VPS 外部網路不通，網卡和預設路由正常。";
@@ -367,6 +444,7 @@ describe("ticket shadow observer", () => {
     const log = captureLog("log");
     const f = await fixture({ allowlist: true });
     await f.observer.admitExisting(f.parent, [f.opener()]);
+    log.mockClear();
     f.setReviewer(true, secondStaffId);
     f.reviewerPermissions.set(secondStaffId, new Set([PermissionFlagsBits.ViewChannel]));
     const code = RESTJSONErrorCodes.MissingAccess;

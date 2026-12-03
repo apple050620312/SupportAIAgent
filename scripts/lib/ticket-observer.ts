@@ -11,11 +11,14 @@ import { createShadowVerdictRecorder } from "./shadow-verdict-log.js";
 import { OBSERVER_BOT_ID, TICKET_BOT_ID, type prepareTicketObserver } from "./ticket-support-setup.js";
 
 const OPENING_WINDOW_MS = 30_000;
+const TICKET_STAFF_ROLE_ID = "1211252450066169948";
+const ticketName = /^(?:🎫｜|💰｜|🔔｜)\d+．(.+)$/u;
 const openerTitle = /^(?:🎫．一般客服|💰．帳務支援|🔔．售後服務) - \S/u;
 const closedTitle = "🔒．客服單已關閉";
 
 interface ObservedChannel {
   readonly id: string;
+  readonly name?: string | null;
   readonly guildId?: string;
   readonly parentId?: string | null;
   readonly type: ChannelType;
@@ -29,16 +32,25 @@ interface ObservedMessage extends TicketCustomerMessage {
   readonly webhookId: string | null;
 }
 interface Opening {
-  readonly messageId: string;
+  readonly messageId?: string;
   readonly scope: TicketScope;
   /** Undefined means there is no service hint. Null means the hint was unusable. */
   readonly serviceHint: string | null | undefined;
+}
+type GuildMemberDirectory = Parameters<typeof discordStaffRoleMembers>[0];
+type GuildRoleMember = Awaited<ReturnType<GuildMemberDirectory["fetch"]>>;
+type InspectionResult = ObservedMessage | "staff-takeover" | undefined;
+interface InspectionMessages {
+  messages: Map<string, ObservedMessage>;
+  live: Set<string>;
+  deleted: Set<string>;
 }
 interface ObservedTicket {
   readonly categoryId: string;
   timer?: NodeJS.Timeout;
   opening?: Opening;
   admission?: Promise<void>;
+  inspection?: InspectionMessages & { result: Promise<InspectionResult> };
   snapshot?: TicketSnapshot;
   selectedServiceRef: string | null;
   retired: boolean;
@@ -49,7 +61,16 @@ interface ObserverDependencies {
   verifyDraft: AgentRunnerOptions["verifyDraft"];
   knowledge: SupportKnowledgeService;
   fetchChannel(id: string): Promise<unknown>;
-  guildMembers: Parameters<typeof discordStaffRoleMembers>[0];
+  readBacklog(id: string): Promise<{
+    channel: ObservedChannel;
+    messages: readonly ObservedMessage[];
+    hasDraftThread: boolean;
+  }>;
+  guildMembers: GuildMemberDirectory & {
+    search(options: { query: string; limit: number; cache: false }): Promise<ReadonlyMap<string, GuildRoleMember & {
+      user: { username: string };
+    }>>;
+  };
   coreFetch?: typeof fetch;
 }
 interface TicketObserver {
@@ -68,6 +89,18 @@ function ticketBotMessage(message: ObservedMessage): boolean {
   return message.author.bot && message.author.id === TICKET_BOT_ID && message.webhookId === null;
 }
 
+function openingEmbed(message: ObservedMessage): boolean {
+  return ticketBotMessage(message) && openerTitle.test(message.embeds[0]?.title ?? "");
+}
+
+function closedEmbed(message: ObservedMessage): boolean {
+  return ticketBotMessage(message) && message.embeds[0]?.title === closedTitle;
+}
+
+function humanMessage(message: ObservedMessage): boolean {
+  return !message.author.bot && message.webhookId === null && isCanonicalDiscordSnowflake(message.author.id);
+}
+
 function ownerCanSend(channel: ObservedChannel, owner: string): boolean {
   const allow = channel.permissionOverwrites?.cache.get(owner)?.allow;
   // The ticket bot grants these directly at open and revokes them at close.
@@ -75,8 +108,7 @@ function ownerCanSend(channel: ObservedChannel, owner: string): boolean {
 }
 
 function openingFrom(message: ObservedMessage, channel: ObservedChannel, guildId: string, servicePage: URL): Opening | null {
-  if (!ticketBotMessage(message) || message.guildId !== guildId || message.channelId !== channel.id ||
-      !openerTitle.test(message.embeds[0]?.title ?? "")) return null;
+  if (!openingEmbed(message) || message.guildId !== guildId || message.channelId !== channel.id) return null;
   const [owner, extra] = message.mentions.users.keys();
   if (!isCanonicalDiscordSnowflake(owner) || extra !== undefined || !ownerCanSend(channel, owner)) return null;
   const scope = { guildId, channelId: channel.id, discordUserId: owner };
@@ -205,16 +237,27 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     invocationAudit: { append: entry => appendFile(join(deps.root, "core-invocations.jsonl"), JSON.stringify(entry) + "\n", { mode: 0o600 }) }
   } });
 
-  function watch(channel: ObservedChannel & { parentId: string }): ObservedTicket | undefined {
+  function track(channel: ObservedChannel & { parentId: string }): ObservedTicket | undefined {
     if (observed.has(channel.id) || observed.size >= 1_000) return;
     const ticket: ObservedTicket = { categoryId: channel.parentId, retired: false, selectedServiceRef: null };
-    ticket.timer = setTimeout(() => { observed.delete(channel.id); }, OPENING_WINDOW_MS).unref();
     observed.set(channel.id, ticket);
     return ticket;
   }
 
-  async function recordOpening(ticket: ObservedTicket, channel: ObservedChannel, opening: Opening) {
+  function stopWatching(ticket: ObservedTicket) {
     clearTimeout(ticket.timer);
+    delete ticket.timer;
+  }
+
+  function logAdmission(channelId: string, openerId: string | null, source: "embed" | "fallback",
+    outcome: "admitted" | "skipped", username?: string, reason?: string) {
+    const line = JSON.stringify({ event: "shadow_admission", channelId, openerId, source, outcome, username, reason });
+    if (outcome === "skipped") console.error(line);
+    else console.log(line);
+  }
+
+  async function recordOpening(ticket: ObservedTicket, channel: ObservedChannel, opening: Opening, username?: string) {
+    stopWatching(ticket);
     ticket.opening = opening;
     if (setup.channelIds.size) {
       ticket.admission = tickets.enableChannel(setup.guildId, channel.id);
@@ -222,27 +265,153 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     } else {
       tickets.observeChannelCreated(channel);
     }
+    logAdmission(channel.id, opening.scope.discordUserId, username === undefined ? "embed" : "fallback", "admitted", username);
   }
 
   async function retire(channelId: string): Promise<void> {
     const ticket = observed.get(channelId);
     if (!ticket || ticket.retired) return;
-    clearTimeout(ticket.timer);
+    stopWatching(ticket);
     ticket.retired = true;
     if (ticket.snapshot) ticket.snapshot = { ...ticket.snapshot, state: "CLOSED", revision: ticket.snapshot.revision + 1 };
     await tickets.retireChannel(channelId);
   }
 
+  function isStaff(member: GuildRoleMember): boolean {
+    return member.roles.cache.has(TICKET_STAFF_ROLE_ID) || [...setup.staffRoleIds].some(id => member.roles.cache.has(id));
+  }
+
+  async function inspect(ticket: ObservedTicket, channelId: string, { messages, live, deleted }: InspectionMessages): Promise<InspectionResult> {
+    const { channel, messages: history, hasDraftThread } = await deps.readBacklog(channelId);
+    const current = () => observed.get(channelId) === ticket && !ticket.retired;
+    if (!current() || channel.id !== channelId || !eligible(channel) || channel.parentId !== ticket.categoryId) return;
+    if (hasDraftThread || history.some(closedEmbed)) {
+      await retire(channelId);
+      return;
+    }
+    for (const message of history) {
+      if (message.guildId === setup.guildId && message.channelId === channelId && !messages.has(message.id)) messages.set(message.id, message);
+    }
+    if (![...messages.values()].some(humanMessage)) return;
+
+    const openers = () => [...messages.values()].filter(openingEmbed);
+    const members = new Map<string, GuildRoleMember>();
+    async function memberFor(user: string) {
+      const member = members.get(user) ?? await deps.guildMembers.fetch({ user, force: true, cache: false });
+      if (member.id !== user || member.user.bot) throw new Error("Ticket participant could not be verified");
+      members.set(user, member);
+      return member;
+    }
+
+    // Gateway events can arrive while REST reads are in flight. Reconsider a newly arrived embed before admitting.
+    for (;;) {
+      const openingMessages = openers();
+      if (openingMessages.length > 1) return;
+      const embed = openingMessages[0];
+      if (embed && deleted.has(embed.id)) {
+        await retire(channelId);
+        return;
+      }
+      const username = embed ? undefined : ticketName.exec(channel.name ?? "")?.[1];
+      let opening = embed ? openingFrom(embed, channel, setup.guildId, servicePage) : null;
+      if (username !== undefined) {
+        const limit = 1000;
+        const results = await deps.guildMembers.search({ query: username, limit, cache: false }).catch(() => null);
+        const exact = [...(results?.values() ?? [])].filter(member => member.user.username === username);
+        const member = exact.length === 1 ? exact[0] : undefined;
+        const skip = (reason: string) => logAdmission(channelId, member?.id ?? null, "fallback", "skipped", username, reason);
+        if (openers().length) {
+          skip("opening embed found");
+          continue;
+        }
+        if (!results || results.size >= limit || !member || !isCanonicalDiscordSnowflake(member.id) || member.user.bot) {
+          skip(!results || results.size >= limit ? "member search incomplete" : "no unique exact member");
+          return;
+        }
+        if (isStaff(member)) {
+          skip("staff opener");
+          await retire(channelId);
+          return "staff-takeover";
+        }
+        if (!ownerCanSend(channel, member.id)) {
+          skip("opener cannot write to ticket");
+          return;
+        }
+        members.set(member.id, member);
+        opening = { scope: { guildId: setup.guildId, channelId, discordUserId: member.id }, serviceHint: undefined };
+      }
+      if (!current() || !opening) return;
+      const owner = opening.scope.discordUserId;
+      let staffReply: boolean;
+      try {
+        staffReply = isStaff(await memberFor(owner));
+        for (const message of messages.values()) {
+          if (staffReply) break;
+          if (humanMessage(message) && message.author.id !== owner) staffReply = isStaff(await memberFor(message.author.id));
+        }
+      } catch (error) {
+        if (username === undefined) throw error;
+        logAdmission(channelId, owner, "fallback", "skipped", username, "ticket participant could not be verified");
+        return;
+      }
+      if (openers().length !== openingMessages.length) {
+        if (username !== undefined) logAdmission(channelId, owner, "fallback", "skipped", username, "opening embed found");
+        continue;
+      }
+      if (embed && deleted.has(embed.id)) {
+        await retire(channelId);
+        return;
+      }
+      const customer = [...messages.values()].find(message => live.has(message.id) && !deleted.has(message.id) &&
+        message.author.id === owner && humanMessage(message) && message.content.trim() && message.content.length <= 4000);
+      if (!current() || staffReply || !customer) {
+        if (username !== undefined) logAdmission(channelId, owner, "fallback", "skipped", username,
+          staffReply ? "staff reply" : !current() ? "ticket retired" : "no customer message");
+        if (staffReply) {
+          await retire(channelId);
+          return "staff-takeover";
+        }
+        return;
+      }
+      await recordOpening(ticket, channel, opening, username);
+      return customer;
+    }
+  }
+
+  function inspectOnce(ticket: ObservedTicket, channelId: string, message: ObservedMessage) {
+    if (ticket.inspection) {
+      ticket.inspection.messages.set(message.id, message);
+      ticket.inspection.live.add(message.id);
+      return ticket.inspection.result;
+    }
+    const inspection = { messages: new Map([[message.id, message]]), live: new Set([message.id]), deleted: new Set<string>() };
+    const result = inspect(ticket, channelId, inspection).catch(() => {
+      console.error(JSON.stringify({ event: "shadow_admission", channelId, outcome: "skipped", reason: "ticket history could not be verified" }));
+      return undefined;
+    }).finally(() => {
+      delete ticket.inspection;
+      if (!ticket.timer && !ticket.opening && !ticket.retired && observed.get(channelId) === ticket) observed.delete(channelId);
+    });
+    ticket.inspection = { ...inspection, result };
+    return result;
+  }
+
   return {
     app,
     channelCreated(channel: ObservedChannel) {
-      if ((setup.autoAdmit || setup.channelIds.size) && eligible(channel)) watch(channel);
+      if (!(setup.autoAdmit || setup.channelIds.size) || !eligible(channel)) return;
+      const ticket = track(channel);
+      if (!ticket) return;
+      ticket.timer = setTimeout(() => {
+        delete ticket.timer;
+        if (!ticket.inspection) observed.delete(channel.id);
+      }, OPENING_WINDOW_MS).unref();
     },
     async admitExisting(channel: ObservedChannel, pinned: readonly ObservedMessage[]): Promise<boolean> {
       if (!setup.channelIds.has(channel.id) || !eligible(channel) || observed.has(channel.id)) return false;
       const openings = pinned.flatMap(message => openingFrom(message, channel, setup.guildId, servicePage) ?? []);
       if (openings.length !== 1) return false;
-      const ticket = watch(channel);
+      const ticket = track(channel);
       if (!ticket) return false;
       await recordOpening(ticket, channel, openings[0]!);
       return true;
@@ -255,23 +424,40 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     },
     channelDeleted: retire,
     async messageDeleted(message: Pick<ObservedMessage, "id" | "channelId">) {
-      if (observed.get(message.channelId)?.opening?.messageId === message.id) await retire(message.channelId);
+      const ticket = observed.get(message.channelId);
+      ticket?.inspection?.deleted.add(message.id);
+      if (ticket?.opening?.messageId === message.id) await retire(message.channelId);
     },
     async receive(message: ObservedMessage) {
       if (message.guildId !== setup.guildId || message.channelId !== message.channel.id) return "ignored";
       const channel = message.channel;
       if (channel.type === ChannelType.PrivateThread) return tickets.receive(message);
-      const ticket = observed.get(channel.id);
-      if (!ticket || ticket.retired || !eligible(channel) || channel.parentId !== ticket.categoryId) return "ignored";
+      if (!(setup.autoAdmit || setup.channelIds.size) || !eligible(channel)) return "ignored";
+      let ticket = observed.get(channel.id);
+      if (ticket && (ticket.retired || channel.parentId !== ticket.categoryId)) return "ignored";
       if (ticketBotMessage(message)) {
-        if (message.embeds[0]?.title === closedTitle) await retire(channel.id);
-        else if (!ticket.opening) {
+        if (closedEmbed(message)) {
+          if (!ticket) track(channel);
+          await retire(channel.id);
+        } else if (ticket?.inspection && openingEmbed(message)) {
+          ticket.inspection.messages.set(message.id, message);
+        } else if (ticket?.timer && !ticket.opening) {
           const opening = openingFrom(message, channel, setup.guildId, servicePage);
           if (opening) await recordOpening(ticket, channel, opening);
         }
         return "ignored";
       }
-      if (message.author.bot || !ticket.opening || !ownerCanSend(channel, ticket.opening.scope.discordUserId)) return "ignored";
+      if (message.author.bot) return "ignored";
+      if (!ticket?.opening || ticket.inspection) {
+        if (!humanMessage(message) || (!ticket?.inspection && !ticketName.test(channel.name ?? ""))) return "ignored";
+        ticket ??= track(channel);
+        if (!ticket) return "ignored";
+        const pending = inspectOnce(ticket, channel.id, message);
+        const deleted = ticket.inspection?.deleted;
+        if (await pending === "staff-takeover") return "staff-takeover";
+        if (deleted?.has(message.id)) return "ignored";
+      }
+      if (!ticket.opening || !ownerCanSend(channel, ticket.opening.scope.discordUserId)) return "ignored";
       await ticket.admission;
       if (ticket.retired) return "ignored";
       return tickets.receive(message);
