@@ -107,8 +107,13 @@ export function prepareTicketObserver(environment: Environment, fetchImpl: typeo
   const channelIds = ids(environment, "SHADOW_TICKET_CHANNEL_IDS");
   const categoryIds = ids(environment, "SHADOW_AUTO_ADMIT_CATEGORY_IDS");
   const staffRoleIds = ids(environment, "TICKET_STAFF_ROLE_IDS");
+  // 公開頻道代理：未設定時停用；設定時不得與客服單分類重疊。
+  const publicChannelIds = ids(environment, "PUBLIC_CHANNEL_IDS");
+  if (publicChannelIds.some(id => categoryIds.includes(id))) {
+    throw new TicketSupportSetupError("公開頻道不得與客服單分類重疊");
+  }
   if (!categoryIds.length || !staffRoleIds.length || staffRoleIds.includes(guildId) ||
-      ![guildId, ...channelIds, ...categoryIds, ...staffRoleIds].every(isCanonicalDiscordSnowflake)) {
+      ![guildId, ...channelIds, ...categoryIds, ...staffRoleIds, ...publicChannelIds].every(isCanonicalDiscordSnowflake)) {
     throw new TicketSupportSetupError("請設定符合 Discord snowflake 格式的伺服器、客服分類與客服身分組 ID，並從客服身分組排除 @everyone");
   }
   const port = corePort(environment);
@@ -118,6 +123,7 @@ export function prepareTicketObserver(environment: Environment, fetchImpl: typeo
     return {
       guildId, port, knowledgeRoot, autoAdmit, channelIds: new Set(channelIds),
       categoryIds: new Set(categoryIds), staffRoleIds: new Set(staffRoleIds),
+      publicChannelIds: new Set(publicChannelIds),
       ...prepareProviders(environment, fetchImpl)
     };
   } catch (error) {

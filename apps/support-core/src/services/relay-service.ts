@@ -27,6 +27,8 @@ export interface RelayRecord {
   readonly question: string;
   readonly openedAt: string;
   readonly messageId?: string;
+  // 公開頻道 relay 的來源訊息（用於同一頻道多則問題時按訊息去重）。
+  readonly sourceMessageId?: string;
   readonly answer?: StaffEntry;
   readonly draft?: { readonly text: string; readonly at: string };
   readonly outcome?: StaffEntry;
@@ -50,18 +52,21 @@ export class AdminRelayService {
     private readonly shadowGuildId?: string
   ) {}
 
-  async open(ticket: RelayTicket, question: string, checks?: string, questions?: string): Promise<RelayRecord> {
+  async open(ticket: RelayTicket, question: string, checks?: string, questions?: string, sourceMessageId?: string): Promise<RelayRecord> {
     const guildId = checks === undefined ? this.policy.config.guildId : this.shadowGuildId;
     if (!guildId || ticket.guildId !== guildId || ticket.channelId === this.policy.config.channelId ||
-        !isCanonicalDiscordSnowflake(ticket.channelId)) throw new TeachingError("forbidden");
+        !isCanonicalDiscordSnowflake(ticket.channelId) ||
+        (sourceMessageId !== undefined && !isCanonicalDiscordSnowflake(sourceMessageId))) throw new TeachingError("forbidden");
     const record: RelayRecord = { id: randomUUID(), ticket: { guildId, channelId: ticket.channelId },
       question: bounded(question, checks === undefined ? 3_000 : 4_000), openedAt: this.now().toISOString(),
+      ...(sourceMessageId === undefined ? {} : { sourceMessageId }),
       ...(checks === undefined ? {} : { shadow: { checks: bounded(checks, 240),
         ...(questions?.trim() ? { questions: bounded(questions.trim(), 1_200) } : {}) } }) };
     for (;;) {
       const rows = await this.journal.read();
       if (record.shadow) {
-        const ticketRows = rows.filter(row => row.ticket.guildId === guildId && row.ticket.channelId === ticket.channelId);
+        const ticketRows = rows.filter(row => row.ticket.guildId === guildId && row.ticket.channelId === ticket.channelId &&
+          (sourceMessageId === undefined || row.sourceMessageId === sourceMessageId));
         const latest = new Map(ticketRows.map(row => [row.id, row]));
         const open = [...latest.values()].find(row => row.shadow ? !row.shadow.outcome : !row.draft);
         if (open) return open;

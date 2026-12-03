@@ -13,7 +13,7 @@ interface GuildRoleMember {
   roles: { cache: ReadonlyMap<string, unknown> };
 }
 
-interface GuildMemberDirectory {
+export interface GuildMemberDirectory {
   fetch(options: { user: string; force: true; cache: false }): Promise<GuildRoleMember>;
   list(options: { limit: number; after?: string; cache: false }): Promise<ReadonlyMap<string, GuildRoleMember>>;
 }
