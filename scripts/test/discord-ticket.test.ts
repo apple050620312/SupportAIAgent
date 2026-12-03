@@ -181,6 +181,27 @@ describe("Discord shadow drafts", () => {
     } finally { detach(); }
   });
 
+  it("publishes a plain note without registering a draft", async () => {
+    const f = shadowFixture([], MOCK_SCOPE.guildId);
+    const client = new EventEmitter();
+    const failure = vi.fn();
+    const events = {
+      on: (event: string, listener: (...args: never[]) => void) => client.on(event, listener as (...args: unknown[]) => void),
+      off: (event: string, listener: (...args: never[]) => void) => client.off(event, listener as (...args: unknown[]) => void)
+    };
+    const detach = attachTicketSupportEvents(events, f.controller, failure);
+    try {
+      client.emit("channelCreate", { id: f.message.channelId, guildId: f.message.guildId, type: 0 });
+      client.emit("messageCreate", f.message);
+      await vi.waitFor(() => expect(f.publish).toHaveBeenCalledOnce());
+      await f.controller.publishShadowNote(MOCK_SCOPE, "18446744073709551611", "你好，我是客服 AI。");
+      expect(f.publishNote).toHaveBeenCalledOnce();
+      expect(f.publishNote.mock.calls[0]![0]).toBe("你好，我是客服 AI。");
+      expect(f.publish).toHaveBeenCalledOnce();
+      expect(failure).not.toHaveBeenCalled();
+    } finally { detach(); }
+  });
+
   it("requires a listed category at creation and automatic admission", async () => {
     const categoryId = "18446744073709551611";
     const otherCategoryId = "18446744073709551612";

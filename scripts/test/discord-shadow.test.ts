@@ -147,4 +147,21 @@ describe("Discord shadow reviewer roles", () => {
     await expect(review.publish("next-id", "後續草稿", assertCurrent)).rejects.toThrow("無法使用私人草稿審閱討論串");
     expect(thread.send).toHaveBeenCalledTimes(2);
   });
+
+  it("純文字說明不帶草稿標頭，可與草稿共用同一討論串", async () => {
+    const { thread, open } = shadowFixture();
+    const assertCurrent = () => Promise.resolve();
+    const review = await open();
+
+    await review.publishNote("你好，我是 Coffee Host 的客服 AI，先幫你查好基本資料。", assertCurrent);
+    expect(thread.send).toHaveBeenCalledTimes(2);
+    const [payload] = thread.send.mock.calls[1]!;
+    expect(payload).toMatchObject({ allowedMentions: { parse: [], repliedUser: false }, flags: 4 });
+    expect(typeof payload === "string" ? payload : payload.content)
+      .toBe("你好，我是 Coffee Host 的客服 AI，先幫你查好基本資料。");
+
+    const discard = await review.publish("draft-id", "測試草稿", assertCurrent);
+    expect(thread.send).toHaveBeenCalledTimes(3);
+    await discard();
+  });
 });

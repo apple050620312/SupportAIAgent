@@ -235,6 +235,8 @@ describe("ticket shadow observer", () => {
     captureLog("log");
     const f = await fixture({ allowlist: true });
     await expect(f.observer.admitExisting(f.parent, [f.opener()])).resolves.toBe(true);
+    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled());
+    f.providerFetch.mockClear();
     const headers = { authorization: `Bearer ${f.setup.tokens.issue({ guildId, channelId, discordUserId: customerId })}` };
     const read = (payload: object) => f.observer.app.inject({ method: "POST", url: "/v1/me/invoice", headers, payload });
 
@@ -271,8 +273,10 @@ describe("ticket shadow observer", () => {
     const f = await fixture();
     f.gateway.emit(Events.ChannelCreate, f.parent);
     f.gateway.emit(Events.MessageCreate, f.opener());
+    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled());
+    const callsBeforeGuest = f.providerFetch.mock.calls.length;
     await expect(f.observer.receive(f.message({ id: guestId, bot: false }, question))).resolves.toBe("ignored");
-    expect(f.providerFetch).not.toHaveBeenCalled();
+    expect(f.providerFetch.mock.calls.length).toBe(callsBeforeGuest);
 
     const receive = vi.spyOn(f.observer, "receive");
     f.gateway.emit(Events.MessageCreate, f.message({ id: customerId, bot: false }, question));
@@ -297,6 +301,7 @@ describe("ticket shadow observer", () => {
     expect(log.mock.calls).toEqual([
       [JSON.stringify({ event: "shadow_admission", channelId, openerId: customerId, source: "embed", outcome: "admitted" })],
       [JSON.stringify({ event: "shadow_draft", channelId, outcome: "succeeded", stage: "openThread.individualMentions", mentioned: 1 })],
+      [JSON.stringify({ event: "shadow_greeting", channelId, outcome: "posted", stage: "shadowThread" })],
       [JSON.stringify({ event: "shadow_draft", channelId, outcome: "drafted", stage: "publish" })]
     ]);
   });
@@ -801,7 +806,7 @@ describe("ticket shadow observer", () => {
     expect((await app.inject({ headers, method: "POST", url: "/v1/me/handoff", payload: {
       summary: "Synthetic handoff", reason: "Test", attemptedSteps: []
     } })).statusCode).toBe(403);
-    expect(f.panelCalls()).toEqual([]);
+    expect(f.panelCalls().map(([url]) => requestUrl(url).pathname)).not.toContain("/api/application/servers/external/99");
     expect(f.sendDraft.mock.calls[0]![0].content).not.toContain("running");
     expect(f.parent.send).not.toHaveBeenCalled();
   });
@@ -816,7 +821,7 @@ describe("ticket shadow observer", () => {
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, "How do I check server status in the panel?"))).resolves.toBe("drafted");
     expect(f.sendDraft.mock.calls[0]![0].content).toContain(documentation);
     expect(f.panelCalls()).toEqual([]);
-    expect(f.providerFetch).toHaveBeenCalledOnce();
+    expect(f.providerFetch.mock.calls.every(([, init]) => (init?.body as URLSearchParams | undefined)?.get("action") === "GetClientID")).toBe(true);
   });
 
   it.each(["closure", "gateway loss"])("admits a listed existing channel and discards pending drafts on %s", async cause => {
@@ -846,6 +851,7 @@ describe("ticket shadow observer", () => {
     const f = await fixture({ model });
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
+    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled());
     log.mockClear();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 
@@ -869,7 +875,7 @@ describe("ticket shadow observer", () => {
         expect(await f.history()).toEqual(history);
         expect(f.parent.threads.create).toHaveBeenCalledOnce();
         await vi.advanceTimersByTimeAsync(30_000);
-        expect(log).toHaveBeenCalledTimes(turn + 2);
+        expect(log).toHaveBeenCalledTimes(turn + 1);
         expect(log).toHaveBeenLastCalledWith(JSON.stringify({
           event: "shadow_draft", channelId, outcome: "pending", stage: "publish"
         }));
@@ -1008,5 +1014,57 @@ describe("ticket shadow observer", () => {
     expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
       event: "shadow_draft", channelId, outcome: "failed", stage: "publish.assertCurrent", error: "客服單簽章憑證無效或已過期"
     }));
+  });
+
+  it("納入客服單時先在審閱討論串發佈問候摘要，只發一次", async () => {
+    captureLog("log");
+    const f = await fixture();
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener());
+    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled());
+    expect(f.sendNote).toHaveBeenCalledTimes(1);
+    const text = f.sendNote.mock.calls[0]![0].content;
+    expect(text).toContain("你好，test_customer，我是 Coffee Host 的客服 AI，先幫你查好基本資料。");
+    expect(text).toContain("Test server — 運行中");
+    expect(text).toContain("帳單：有一張未付帳單，金額 NT$19.95。");
+    expect(text).not.toContain("whmcs-service:");
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    expect(f.sendNote).toHaveBeenCalledTimes(1);
+    expect(f.sendDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it("帳單權限遭拒時問候仍發佈，只註明帳單無法讀取", async () => {
+    const f = await fixture({ invoicePermissionDenied: true });
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener());
+    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled());
+    const text = f.sendNote.mock.calls[0]![0].content;
+    expect(text).toContain("Test server — 運行中");
+    expect(text).toContain("帳單資料目前無法讀取。");
+    expect(text).not.toContain("未付帳單");
+  });
+
+  it("未綁定商店帳號時問候只留一行說明", async () => {
+    const f = await fixture({ linked: false });
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener());
+    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled());
+    const text = f.sendNote.mock.calls[0]![0].content;
+    expect(text).toBe(
+      "你好，test_customer，我是 Coffee Host 的客服 AI，先幫你查好基本資料。\n尚未綁定商店帳號，查不到名下伺服器與帳單資料。");
+  });
+
+  it("正式模式時問候發在客服單頻道，不進審閱討論串", async () => {
+    const channelMessages: string[] = [];
+    const f = await fixture({ draftOnly: false,
+      sendChannelMessage: async (_channelId, text) => { channelMessages.push(text); } });
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener());
+    await vi.waitFor(() => expect(channelMessages.length).toBeGreaterThan(0));
+    expect(channelMessages).toHaveLength(1);
+    expect(channelMessages[0]).toContain("你好，test_customer");
+    expect(channelMessages[0]).toContain("Test server — 運行中");
+    expect(f.parent.threads.create).not.toHaveBeenCalled();
+    expect(f.sendNote).not.toHaveBeenCalled();
   });
 });
