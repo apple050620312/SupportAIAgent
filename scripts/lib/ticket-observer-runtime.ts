@@ -1,15 +1,37 @@
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
-import { ChannelType, Events, PermissionFlagsBits, type Client, type Message, type TextChannel } from "discord.js";
+import { ChannelType, Events, PermissionFlagsBits, type Client, type Message, type PrivateThreadChannel, type TextChannel } from "discord.js";
 import { createLiveDraftVerifier, createLiveModel } from "@support-ai-agent/agent-loop";
 import { DRAFT_THREAD_NAME } from "./discord-shadow.js";
 import { attachTicketObserverEvents, createTicketObserver, type EscalateShadowHandoff } from "./ticket-observer.js";
 import { loadTicketKnowledge, OBSERVER_BOT_ID, TicketSupportSetupError, type prepareTicketObserver } from "./ticket-support-setup.js";
 
-// 啟動掃描也辨識改名前已建立的討論串。
+const TICKET_BACKFILL_INTERVAL_MS = 30 * 60_000;
+// 掃描也辨識改名前已建立的討論串。
 const legacyDraftThreadName = "Support draft review";
+const draftHeader = /^(?:草稿|Draft) [0-9a-f-]{36}\n/u;
 
-export async function readTicketBacklog(channel: TextChannel) {
+async function* messagePages(channel: TextChannel | PrivateThreadChannel) {
+  const limit = 100;
+  let before: string | undefined;
+  for (;;) {
+    const page = await channel.messages.fetch({ limit, ...(before ? { before } : {}), cache: false });
+    yield page;
+    if (page.size < limit) return;
+    const oldest = page.lastKey();
+    if (!oldest || (before && BigInt(oldest) >= BigInt(before))) throw new Error("客服單歷史訊息的分頁未前進");
+    before = oldest;
+  }
+}
+
+async function lastPublishedDraft(thread: PrivateThreadChannel): Promise<string | undefined> {
+  for await (const page of messagePages(thread)) {
+    const draft = page.find(message => message.author.id === OBSERVER_BOT_ID && message.webhookId === null && draftHeader.test(message.content));
+    if (draft) return draft.id;
+  }
+}
+
+export async function readTicketBacklog(channel: TextChannel, checkDraftHistory = true) {
   const bot = channel.guild.members.me;
   if (!bot || !channel.permissionsFor(bot)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory])) {
     throw new Error("無法讀取客服單歷史訊息");
@@ -18,34 +40,28 @@ export async function readTicketBacklog(channel: TextChannel) {
     channel.threads.fetchActive(false),
     channel.threads.fetchArchived({ type: "private", fetchAll: true, limit: 100 }, false)
   ]);
-  const draftThreadIds = new Set<string>();
+  const draftThreads = new Map<string, PrivateThreadChannel>();
   for (const { threads } of [active, privateArchive]) {
     for (const thread of threads.values()) {
       if ((thread.name === DRAFT_THREAD_NAME || thread.name === legacyDraftThreadName) &&
           thread.type === ChannelType.PrivateThread && thread.invitable === false &&
           thread.ownerId === OBSERVER_BOT_ID && thread.parentId === channel.id && thread.guildId === channel.guildId) {
-        draftThreadIds.add(thread.id);
+        draftThreads.set(thread.id, thread);
       }
     }
   }
-  if (draftThreadIds.size > 1) throw new Error("有多個私人審閱討論串，無法確認要沿用哪一個");
-  const [draftThreadId] = draftThreadIds;
-  if (!draftThreadId && privateArchive.hasMore !== false) {
+  if (draftThreads.size > 1) throw new Error("有多個私人審閱討論串，無法確認要沿用哪一個");
+  const [draftThread] = draftThreads.values();
+  if (!draftThread && privateArchive.hasMore !== false) {
     throw new Error("私人討論串的封存清單不完整，無法確認是否已有審閱討論串");
   }
 
   const messages: Message<true>[] = [];
-  const limit = 100;
-  let before: string | undefined;
-  for (;;) {
-    const page = await channel.messages.fetch({ limit, ...(before ? { before } : {}), cache: false });
+  for await (const page of messagePages(channel)) {
     messages.push(...page.values());
-    if (page.size < limit) break;
-    const oldest = page.lastKey();
-    if (!oldest || (before && BigInt(oldest) >= BigInt(before))) throw new Error("客服單歷史訊息的分頁未前進");
-    before = oldest;
   }
-  return { channel, messages, draftThreadId };
+  const lastDraftId = draftThread && checkDraftHistory ? await lastPublishedDraft(draftThread) : undefined;
+  return { channel, messages, draftThreadId: draftThread?.id, lastDraftId };
 }
 
 /** 在 Discord 管理 bot 就緒後啟用客服單觀察器。 */
@@ -72,23 +88,25 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
 
   const observer = createTicketObserver(setup, {
     root, model, verifyDraft, knowledge, fetchChannel, guildMembers: guild.members, escalate,
-    async readBacklog(id) {
+    async readBacklog(id, checkDraftHistory) {
       const channel = await fetchChannel(id);
       if (channel?.type !== ChannelType.GuildText || channel.guildId !== setup.guildId ||
           !channel.parentId || !setup.categoryIds.has(channel.parentId)) throw new Error("無法存取客服單頻道");
-      return readTicketBacklog(channel);
+      return readTicketBacklog(channel, checkDraftHistory);
     }
   });
   const handlerFailure = () => console.error("客服單觀察器無法處理事件");
-  const startupScan = new AbortController();
+  let activeScan: AbortController | undefined;
+  let sweepInterval: NodeJS.Timeout | undefined;
   const revoke = () => {
-    startupScan.abort();
+    activeScan?.abort();
     void observer.revokeAdmissions().catch(handlerFailure);
   };
   const revokeForGuild = (unavailable: { id: string }) => { if (unavailable.id === setup.guildId) revoke(); };
   let detach: (() => void) | undefined;
   const close = async () => {
-    startupScan.abort();
+    clearInterval(sweepInterval);
+    activeScan?.abort();
     client.off(Events.ShardDisconnect, revoke);
     client.off(Events.GuildUnavailable, revokeForGuild);
     client.off(Events.GuildDelete, revokeForGuild);
@@ -97,15 +115,23 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
     await observer.app.close();
   };
 
-  const scanExistingTickets = async () => {
+  const scanExistingTickets = async (signal: AbortSignal) => {
     const channels = await guild.channels.fetch();
     for (const channel of channels.values()) {
-      if (startupScan.signal.aborted || !client.isReady() || !guild.available) return;
+      if (signal.aborted || !client.isReady() || !guild.available) return;
       if (channel?.type !== ChannelType.GuildText || !channel.parentId || !setup.categoryIds.has(channel.parentId)) continue;
       await observer.scanExisting(channel).catch(() => console.error(JSON.stringify({
-        event: "shadow_admission", channelId: channel.id, outcome: "failed", reason: "啟動掃描無法處理客服單"
+        event: "shadow_admission", channelId: channel.id, outcome: "failed", reason: "補稿掃描無法處理客服單"
       })));
     }
+  };
+
+  const startScan = () => {
+    if (activeScan || !client.isReady() || !guild.available) return;
+    activeScan = new AbortController();
+    void scanExistingTickets(activeScan.signal)
+      .catch(() => console.error("客服單觀察器的補稿掃描無法列出伺服器頻道"))
+      .finally(() => { activeScan = undefined; });
   };
 
   try {
@@ -131,7 +157,8 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
     const admission = setup.autoAdmit || setup.channelIds.size ? "已啟用" : "已暫停";
     console.log(`客服單觀察器已就緒。Discord 伺服器 ${setup.guildId}，分類 ${[...setup.categoryIds].join(", ")}，客服單納入${admission}。`);
     if (setup.autoAdmit && !setup.channelIds.size) {
-      void scanExistingTickets().catch(() => console.error("客服單觀察器的啟動掃描無法列出伺服器頻道"));
+      startScan();
+      sweepInterval = setInterval(startScan, TICKET_BACKFILL_INTERVAL_MS).unref();
     }
     return { close, publishRelayDraft: observer.publishRelayDraft };
   } catch {

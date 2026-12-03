@@ -1,4 +1,4 @@
-import { access, appendFile, mkdir, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ChannelType, Events, PermissionFlagsBits } from "discord.js";
 import { createVercelTicketRunner, FileHistoryStore, SupportCoreClient, ticketHistoryKey, type AgentHandoff, type AgentRunnerOptions, type TrustedAgentSession } from "@support-ai-agent/agent-loop";
@@ -33,6 +33,7 @@ interface ObservedMessage extends TicketCustomerMessage {
 }
 interface Opening {
   readonly messageId: string;
+  readonly source: "embed" | "message";
   readonly scope: TicketScope;
   /** Undefined means there is no service hint. Null means the hint was unusable. */
   readonly serviceHint: string | null | undefined;
@@ -51,9 +52,10 @@ interface ObservedTicket {
   opening?: Opening;
   admission?: Promise<boolean>;
   inspection?: { events: InspectionMessages; result: Promise<ObservedMessage | undefined> };
-  processedMessages?: Set<string>;
+  processedMessages: Set<string>;
+  processedThrough: bigint;
   draftThreadId: string | undefined;
-  started?: boolean;
+  sweep?: Promise<boolean>;
   snapshot?: TicketSnapshot;
   selectedServiceRef: string | null;
   retired: boolean;
@@ -66,10 +68,11 @@ interface ObserverDependencies {
   verifyDraft: AgentRunnerOptions["verifyDraft"];
   knowledge: SupportKnowledgeService;
   fetchChannel(id: string): Promise<unknown>;
-  readBacklog(id: string): Promise<{
+  readBacklog(id: string, checkDraftHistory: boolean): Promise<{
     channel: ObservedChannel;
     messages: readonly ObservedMessage[];
     draftThreadId: string | undefined;
+    lastDraftId?: string | undefined;
   }>;
   guildMembers: GuildMemberDirectory;
   coreFetch?: typeof fetch;
@@ -105,6 +108,10 @@ function humanMessage(message: ObservedMessage): boolean {
   return !message.author.bot && message.webhookId === null && isCanonicalDiscordSnowflake(message.author.id);
 }
 
+function customerPrompt(message: ObservedMessage, owner: string): boolean {
+  return message.author.id === owner && humanMessage(message) && !!message.content.trim() && message.content.length <= 4000;
+}
+
 function ownerCanSend(channel: ObservedChannel, owner: string): boolean {
   const allow = channel.permissionOverwrites?.cache.get(owner)?.allow;
   // The ticket bot grants these directly at open and revokes them at close.
@@ -125,7 +132,7 @@ function openingFrom(message: ObservedMessage, channel: ObservedChannel, guildId
   const serviceHint = id && Number.isSafeInteger(Number(id)) && product?.url === expected.href
     ? `whmcs-service:${id}`
     : product?.title?.startsWith("#") || product?.url?.startsWith(servicePage.href) ? null : undefined;
-  return { messageId: message.id, scope, serviceHint };
+  return { messageId: message.id, source: "embed", scope, serviceHint };
 }
 
 /** Shadow composition using Discord as ticket ingress and Core as the account authorization boundary. */
@@ -224,18 +231,6 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
   }, bridge, {
     async run(request, signal) {
       const { scope } = tokens.verifyContext(request.ticketToken);
-      if (autoAdmission) {
-        const ticket = ticketFor(scope);
-        if (!ticket || ticket.retired) throw new TicketBridgeError();
-        // Claim the first turn before running it, including runs that end before history is saved.
-        if (!ticket.started) {
-          await mkdir(startedTickets, { recursive: true, mode: 0o700 });
-          signal.throwIfAborted();
-          await writeFile(join(startedTickets, scope.channelId), "", { flag: "wx", mode: 0o600 });
-          ticket.started = true;
-        }
-        signal.throwIfAborted();
-      }
       const result = await runner.run(request, signal);
       const { escalate } = deps;
       if (result.handoff && escalate) {
@@ -281,7 +276,8 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
 
   function track(channel: ObservedChannel & { parentId: string }): ObservedTicket | undefined {
     if (observed.has(channel.id) || observed.size >= 1_000) return;
-    const ticket: ObservedTicket = { categoryId: channel.parentId, retired: false, selectedServiceRef: null, draftThreadId: undefined };
+    const ticket: ObservedTicket = { categoryId: channel.parentId, retired: false, selectedServiceRef: null, draftThreadId: undefined,
+      processedMessages: new Set(), processedThrough: 0n };
     observed.set(channel.id, ticket);
     return ticket;
   }
@@ -291,8 +287,8 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     delete ticket.timer;
   }
 
-  function logAdmission(channelId: string, openerId: string | null, outcome: "admitted" | "skipped", reason?: string) {
-    const line = JSON.stringify({ event: "shadow_admission", channelId, openerId, source: "embed", outcome, reason });
+  function logAdmission(channelId: string, openerId: string | null, source: Opening["source"], outcome: "admitted" | "skipped", reason?: string) {
+    const line = JSON.stringify({ event: "shadow_admission", channelId, openerId, source, outcome, reason });
     if (outcome === "skipped") console.error(line);
     else console.log(line);
   }
@@ -305,7 +301,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       const member = await verifiedMember(owner);
       if (ticket.retired || observed.get(channel.id) !== ticket || !ownerCanSend(channel, owner) || !isUnique()) return false;
       if (isStaff(member)) {
-        logAdmission(channel.id, owner, "skipped", "開單者具有客服身分組");
+        logAdmission(channel.id, owner, opening.source, "skipped", "開單者具有客服身分組");
         await retire(channel.id);
         return false;
       }
@@ -316,11 +312,11 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
         await tickets.retireChannel(channel.id);
         return false;
       }
-      logAdmission(channel.id, owner, "admitted");
+      logAdmission(channel.id, owner, opening.source, "admitted");
       return true;
     };
     ticket.admission = admit().catch(() => {
-      logAdmission(channel.id, owner, "skipped", "無法驗證開單者並納入客服單");
+      logAdmission(channel.id, owner, opening.source, "skipped", "無法驗證開單者並納入客服單");
       return false;
     }).then(admitted => {
       delete ticket.admission;
@@ -352,73 +348,71 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     return member;
   }
 
-  async function previouslyStarted(scope: TicketScope): Promise<boolean> {
+  async function readProcessedMessages(scope: TicketScope): Promise<{ ids: string[]; legacy: boolean }> {
     try {
-      await access(join(startedTickets, scope.channelId));
-      return true;
+      const recorded = await readFile(join(startedTickets, scope.channelId), "utf8");
+      const ids = recorded.split("\n").filter(Boolean);
+      if (!ids.every(isCanonicalDiscordSnowflake)) throw new Error("客服單訊息處理紀錄格式無效");
+      return { ids, legacy: ids.length === 0 };
     } catch (error) {
       if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
     }
-    // 先前的部署可能已儲存對話，但尚未建立審閱討論串。
-    return history.withSession(ticketHistoryKey(scope), messages => Promise.resolve(messages.length > 0));
+    const legacy = await history.withSession(ticketHistoryKey(scope), messages => Promise.resolve(messages.length > 0));
+    return { ids: [], legacy };
+  }
+
+  function markProcessed(ticket: ObservedTicket, id: string) {
+    ticket.processedMessages.add(id);
+    const snowflake = BigInt(id);
+    if (snowflake > ticket.processedThrough) ticket.processedThrough = snowflake;
+  }
+
+  async function openingFromCustomer(channel: ObservedChannel, { messages, deleted }: InspectionMessages): Promise<Opening | undefined> {
+    const candidates = [...messages.values()].filter(message => humanMessage(message) && ownerCanSend(channel, message.author.id));
+    candidates.sort((left, right) => BigInt(left.id) < BigInt(right.id) ? -1 : 1);
+    const checked = new Set<string>();
+    for (const message of candidates) {
+      const owner = message.author.id;
+      if (deleted.has(message.id) || checked.has(owner)) continue;
+      checked.add(owner);
+      if (isStaff(await verifiedMember(owner))) continue;
+      return { messageId: message.id, source: "message", scope: { guildId: setup.guildId, channelId: channel.id, discordUserId: owner },
+        serviceHint: undefined };
+    }
   }
 
   async function inspect(ticket: ObservedTicket, channelId: string, events: InspectionMessages): Promise<ObservedMessage | undefined> {
     const { messages, live, deleted } = events;
-    const { channel, messages: backlog, draftThreadId } = await deps.readBacklog(channelId);
+    const { channel, messages: backlog, draftThreadId, lastDraftId } = await deps.readBacklog(channelId, !ticket.opening);
     const current = () => observed.get(channelId) === ticket && !ticket.retired;
-    if (!current() || channel.id !== channelId || !eligible(channel) || channel.parentId !== ticket.categoryId) return;
-    if (backlog.some(closedEmbed)) {
-      await retire(channelId);
-      return;
-    }
+    if (!current() || channel.id !== channelId) return;
     for (const message of backlog) {
       if (message.guildId === setup.guildId && message.channelId === channelId && !messages.has(message.id)) messages.set(message.id, message);
     }
-    const openers = () => [...messages.values()].filter(openingEmbed);
-    const [embed, extra] = openers();
-    if (!embed) {
-      logAdmission(channelId, null, "skipped", "找不到開單嵌入訊息");
-      return;
-    }
-    if (extra) return;
-    const opening = openingFrom(embed, channel, setup.guildId, servicePage);
-    if (!opening) return;
-    const started = autoAdmission && await previouslyStarted(opening.scope);
-    if (!current()) return;
-    if (deleted.has(embed.id)) {
+    if (!eligible(channel) || channel.parentId !== ticket.categoryId || [...messages.values()].some(closedEmbed)) {
       await retire(channelId);
       return;
     }
-    const resume = started || draftThreadId !== undefined;
-    const owner = opening.scope.discordUserId;
+    ticket.draftThreadId ??= draftThreadId;
+    if (await ticket.admission === false || !current()) return;
+    if (!ticket.opening && !await admitFromBacklog(ticket, channel, events, lastDraftId)) return;
+    const owner = ticket.opening?.scope.discordUserId;
+    if (!owner || !current()) return;
     if (!ownerCanSend(channel, owner)) {
-      if (resume) await retire(channelId);
-      return;
-    }
-    ticket.started = started;
-    ticket.draftThreadId = draftThreadId;
-    const processed = new Set<string>();
-    ticket.processedMessages = processed;
-    if (!await recordOpening(ticket, channel, opening, () => openers().length === 1)) return;
-    if (resume) {
-      // 將已開始的客服單歷史標記為已處理，掃描期間收到的新事件仍由 Gateway 處理。
-      for (const message of backlog) {
-        if (message.guildId === setup.guildId && message.channelId === channelId && message.author.id === owner &&
-            !live.has(message.id)) processed.add(message.id);
-      }
+      await retire(channelId);
       return;
     }
     if (!events.replay) return;
 
     let customer: ObservedMessage | undefined;
     for (const message of messages.values()) {
-      if (deleted.has(message.id) || message.author.id !== owner || !humanMessage(message) ||
-          !message.content.trim() || message.content.length > 4000) continue;
-      if (!customer || BigInt(message.id) > BigInt(customer.id)) customer = message;
+      if (!deleted.has(message.id) && customerPrompt(message, owner) && (!customer || BigInt(message.id) > BigInt(customer.id))) {
+        customer = message;
+      }
     }
-    if (!customer) return;
-    // 客服人員已回覆的歷史訊息略過補稿。Gateway 仍會處理即時客戶訊息。
+    // 較新的訊息已處理時，一併略過更早的歷史訊息。
+    if (!customer || BigInt(customer.id) <= ticket.processedThrough) return;
+    // 客服已回覆的歷史訊息略過補稿，後續客戶訊息仍可處理。
     const staffByAuthor = new Map<string, boolean>();
     for (const message of messages.values()) {
       const author = message.author.id;
@@ -429,27 +423,72 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
         staffByAuthor.set(author, staff);
       }
       if (staff && !deleted.has(message.id)) {
-        if (!live.has(customer.id)) processed.add(customer.id);
+        if (!live.has(customer.id)) markProcessed(ticket, customer.id);
         return;
       }
     }
-    if (!deleted.has(customer.id)) return customer;
+    if (!deleted.has(customer.id) && current()) return { ...customer, channel };
   }
 
-  function inspectOnce(ticket: ObservedTicket, channelId: string, message?: ObservedMessage) {
+  async function admitFromBacklog(ticket: ObservedTicket, channel: ObservedChannel, events: InspectionMessages, lastDraftId?: string) {
+    const { messages, live, deleted } = events;
+    const channelId = channel.id;
+    const current = () => observed.get(channelId) === ticket && !ticket.retired;
+    const openers = () => [...messages.values()].filter(openingEmbed);
+    let [embed, extra] = openers();
+    if (extra) return;
+    const fromCustomer = !embed && autoAdmission ? await openingFromCustomer(channel, events).catch(() => undefined) : undefined;
+    if (!current()) return;
+    [embed, extra] = openers();
+    if (extra) return;
+    const opening = embed ? openingFrom(embed, channel, setup.guildId, servicePage) : fromCustomer;
+    if (!embed && !opening) {
+      if (autoAdmission) logAdmission(channelId, null, "message", "skipped", "找不到可驗證的客戶訊息作者，請由人工處理");
+      else logAdmission(channelId, null, "embed", "skipped", "找不到開單嵌入訊息");
+    }
+    if (!opening) return;
+    const { ids, legacy } = autoAdmission ? await readProcessedMessages(opening.scope) : { ids: [], legacy: false };
+    if (!current()) return;
+    if (deleted.has(opening.messageId)) {
+      await retire(channelId);
+      return;
+    }
+    const owner = opening.scope.discordUserId;
+    if (!ownerCanSend(channel, owner)) {
+      await retire(channelId);
+      return;
+    }
+    if (!await recordOpening(ticket, channel, opening, () => {
+      const currentOpeners = openers();
+      return opening.source === "embed"
+        ? currentOpeners.length === 1 && currentOpeners[0]?.id === opening.messageId
+        : currentOpeners.length === 0 && !deleted.has(opening.messageId);
+    })) return;
+    for (const id of ids) markProcessed(ticket, id);
+    // 舊版開始標記與對話檔沒有訊息 ID。已有草稿時，以發佈時間辨識當時的歷史訊息。
+    const coveredThrough = !ids.length && lastDraftId ? BigInt(lastDraftId) - 1n : ticket.processedThrough;
+    const legacyWithoutDraftId = legacy && !lastDraftId;
+    for (const message of messages.values()) {
+      if (customerPrompt(message, owner) && !live.has(message.id) && (legacyWithoutDraftId || BigInt(message.id) <= coveredThrough)) {
+        markProcessed(ticket, message.id);
+      }
+    }
+    return true;
+  }
+
+  function inspectOnce(ticket: ObservedTicket, channelId: string, replay = false, message?: ObservedMessage) {
     if (ticket.inspection) {
       if (message) {
         ticket.inspection.events.messages.set(message.id, message);
         ticket.inspection.events.live.add(message.id);
-      } else {
-        ticket.inspection.events.replay = true;
       }
+      ticket.inspection.events.replay ||= replay;
       return ticket.inspection.result;
     }
     const events = { messages: new Map(message ? [[message.id, message]] : []), live: new Set(message ? [message.id] : []),
-      deleted: new Set<string>(), replay: message === undefined };
+      deleted: new Set<string>(), replay };
     const result = inspect(ticket, channelId, events).catch(() => {
-      logAdmission(channelId, null, "skipped", "無法驗證客服單歷史訊息");
+      logAdmission(channelId, null, "embed", "skipped", "無法驗證客服單歷史訊息");
       return undefined;
     }).finally(() => {
       delete ticket.inspection;
@@ -459,16 +498,26 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     return result;
   }
 
-  async function receiveAdmitted(ticket: ObservedTicket, message: ObservedMessage) {
+  async function receiveAdmitted(ticket: ObservedTicket, message: ObservedMessage, source?: "backfill") {
     const owner = ticket.opening?.scope.discordUserId;
-    if (!owner || message.author.id !== owner || !humanMessage(message) || !ownerCanSend(message.channel, owner)) return "ignored";
+    if (!owner || !customerPrompt(message, owner) || !ownerCanSend(message.channel, owner)) return "ignored";
     if (await ticket.admission === false) return "ignored";
     if (ticket.retired || observed.get(message.channelId) !== ticket) return "ignored";
-    if (ticket.processedMessages) {
-      if (ticket.processedMessages.has(message.id)) return "ignored";
-      ticket.processedMessages.add(message.id);
+    if (ticket.processedMessages.has(message.id) || (source === "backfill" && BigInt(message.id) <= ticket.processedThrough)) return "ignored";
+    ticket.processedMessages.add(message.id);
+    if (autoAdmission) {
+      try {
+        // 在執行代理前保存訊息 ID，重啟後仍可避免重複處理同一則訊息。
+        await mkdir(startedTickets, { recursive: true, mode: 0o700 });
+        await appendFile(join(startedTickets, message.channelId), `${message.id}\n`, { mode: 0o600 });
+      } catch (error) {
+        ticket.processedMessages.delete(message.id);
+        throw error;
+      }
     }
-    return tickets.receive(message);
+    markProcessed(ticket, message.id);
+    if (ticket.retired || observed.get(message.channelId) !== ticket) return "ignored";
+    return tickets.receive(message, source);
   }
 
   return {
@@ -483,7 +532,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       const scope = ticket.opening?.scope;
       if (!scope || await ticket.admission === false || isStaff(await verifiedMember(scope.discordUserId))) throw new TicketBridgeError();
       if (!ticket.draftThreadId) {
-        const backlog = await deps.readBacklog(channelId);
+        const backlog = await deps.readBacklog(channelId, false);
         ticket.draftThreadId ??= backlog.draftThreadId;
       }
       await fetchOpenParent(scope);
@@ -510,9 +559,20 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     async scanExisting(channel: ObservedChannel): Promise<boolean> {
       if (!autoAdmission || !eligible(channel)) return false;
       const ticket = observed.get(channel.id) ?? track(channel);
-      if (!ticket || ticket.opening || ticket.retired || ticket.categoryId !== channel.parentId) return false;
-      const message = await inspectOnce(ticket, channel.id);
-      return !!message && await receiveAdmitted(ticket, message) === "drafted";
+      if (!ticket || ticket.retired || ticket.sweep) return false;
+      if (ticket.categoryId !== channel.parentId) {
+        await retire(channel.id);
+        return false;
+      }
+      const sweep = async () => {
+        const message = await inspectOnce(ticket, channel.id, true);
+        if (!message) return false;
+        const result = await receiveAdmitted(ticket, message, "backfill");
+        return result === "drafted" || result === "sent";
+      };
+      ticket.sweep = sweep();
+      try { return await ticket.sweep; }
+      finally { delete ticket.sweep; }
     },
     async channelUpdated(channel: ObservedChannel) {
       const ticket = observed.get(channel.id);
@@ -527,7 +587,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       if (ticket?.opening?.messageId === message.id) await retire(message.channelId);
     },
     async receive(message: ObservedMessage) {
-      if (message.guildId !== setup.guildId || message.channelId !== message.channel.id) return "ignored";
+      if (message.guildId !== setup.guildId || message.channelId !== message.channel.id || !isCanonicalDiscordSnowflake(message.id)) return "ignored";
       const channel = message.channel;
       if (channel.type === ChannelType.PrivateThread) return tickets.receive(message);
       if (!(setup.autoAdmit || setup.channelIds.size) || !eligible(channel)) return "ignored";
@@ -550,7 +610,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
         if (!humanMessage(message)) return "ignored";
         ticket ??= track(channel);
         if (!ticket) return "ignored";
-        const pending = inspectOnce(ticket, channel.id, message);
+        const pending = inspectOnce(ticket, channel.id, false, message);
         const deleted = ticket.inspection?.events.deleted;
         await pending;
         if (deleted?.has(message.id)) return "ignored";

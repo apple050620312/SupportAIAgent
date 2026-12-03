@@ -335,20 +335,17 @@ describe("ticket shadow observer", () => {
     expect(f.sendDraft).toHaveBeenCalledTimes(2);
   });
 
-  it.each([
-    ["test_customer", "🎫｜8211．test_customer"],
-    ["lethe.fk", "🎫｜8212．lethefk"]
-  ])("logs and skips an embed-less ticket when %s writes in %s", async (username, name) => {
+  it("缺少可驗證的客戶訊息時，含小數點的使用者名稱也無法納入客服單", async () => {
     const error = captureLog("error");
     const f = await fixture();
-    f.parent.name = name;
-    f.observer.channelCreated(f.parent);
-    const message = f.message({ id: customerId, bot: false }, question);
-    const customer = { ...message, author: { ...message.author, username } };
+    f.parent.name = "🎫｜8212．test.customer";
+    const customer = { ...f.message({ id: customerId, bot: false }, question), webhookId: guestId };
+    const guest = f.message({ id: guestId, bot: false }, "請協助處理。");
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [guest, customer], draftThreadId: undefined });
 
-    await expect(f.observer.receive(customer)).resolves.toBe("ignored");
+    await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
     expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
-      event: "shadow_admission", channelId, openerId: null, source: "embed", outcome: "skipped", reason: "找不到開單嵌入訊息"
+      event: "shadow_admission", channelId, openerId: null, source: "message", outcome: "skipped", reason: "找不到可驗證的客戶訊息作者，請由人工處理"
     }));
     expect(f.directory.fetch).not.toHaveBeenCalled();
     expect(f.providerFetch).not.toHaveBeenCalled();
@@ -391,8 +388,9 @@ describe("ticket shadow observer", () => {
     const f = await fixture({ model: new MockLanguageModelV4({ doGenerate: [...turn, ...turn] }) });
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
-    await expect(f.started()).resolves.toBe("");
+    const message = f.message({ id: customerId, bot: false }, question);
+    await expect(f.observer.receive(message)).resolves.toBe("drafted");
+    await expect(f.started()).resolves.toBe(`${message.id}\n`);
 
     await expect(f.observer.receive(f.message({ id: staffId, bot: false }, "I am looking into this."))).resolves.toBe("ignored");
     const followUp = "Can you check my server status again?";
@@ -426,7 +424,8 @@ describe("ticket shadow observer", () => {
     expect(f.parent.send).not.toHaveBeenCalled();
   });
 
-  it.each([false, true])("backfills the latest unanswered customer message at startup (earlier staff reply: %s)", async withStaffReply => {
+  it.each([false, true])("每次只補回最新未回答的訊息，後續掃描略過已處理的訊息（較早已有客服回覆 %s）", async withStaffReply => {
+    const log = captureLog("log");
     const f = await fixture();
     const opening = f.opener();
     const older = f.message({ id: customerId, bot: false }, "I need help with my server.");
@@ -437,28 +436,75 @@ describe("ticket shadow observer", () => {
     await expect(f.observer.scanExisting(f.parent)).resolves.toBe(true);
     await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
     await expect(f.observer.receive(latest)).resolves.toBe("ignored");
-    expect(f.readBacklog).toHaveBeenCalledOnce();
+    expect(f.readBacklog).toHaveBeenCalledTimes(2);
     expect(f.sendDraft).toHaveBeenCalledOnce();
     expect(f.parent.send).not.toHaveBeenCalled();
     expect(await f.history()).toMatchObject([{ role: "user", content: question }, { role: "assistant" }]);
-    await expect(f.started()).resolves.toBe("");
+    await expect(f.started()).resolves.toBe(`${latest.id}\n`);
+    expect(log).toHaveBeenCalledWith(JSON.stringify({ event: "shadow_draft", channelId, outcome: "drafted", stage: "publish", source: "backfill" }));
   });
 
-  it("logs and skips an embed-less ticket during startup", async () => {
-    const error = captureLog("error");
+  it.each([false, true])("掃描已處理過的客服單時，補回 Gateway 遺漏的最新訊息（重新啟動 %s）", async restart => {
+    const f = await fixture({ model: new MockLanguageModelV4({ doGenerate: [mockText("STAFF_HANDOFF"), mockText("STAFF_HANDOFF")] }) });
+    const opening = f.opener();
+    const answered = f.message({ id: customerId, bot: false }, "備份可以保留多久？");
+    const staffReply = f.message({ id: staffId, bot: false }, "我會協助確認。");
+    const missed = f.message({ id: customerId, bot: false }, "可以補一份備份嗎？");
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(opening);
+    await expect(f.observer.receive(answered)).resolves.toBe("drafted");
+    await expect(f.observer.receive(staffReply)).resolves.toBe("ignored");
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, answered, staffReply, missed], draftThreadId: threadId });
+
+    const observer = restart ? await f.restart(new MockLanguageModelV4({ doGenerate: [mockText("STAFF_HANDOFF")] })) : f.observer;
+    await expect(observer.scanExisting(f.parent)).resolves.toBe(true);
+    await expect(observer.scanExisting(f.parent)).resolves.toBe(false);
+    await expect(observer.receive(answered)).resolves.toBe("ignored");
+    await expect(observer.receive(missed)).resolves.toBe("ignored");
+    expect(f.sendDraft).toHaveBeenCalledTimes(2);
+    expect(f.parent.threads.create).toHaveBeenCalledOnce();
+    expect(f.parent.send).not.toHaveBeenCalled();
+    expect(await f.history()).toMatchObject([
+      { role: "user", content: answered.content }, { role: "assistant" },
+      { role: "user", content: missed.content }, { role: "assistant" }
+    ]);
+  });
+
+  it("補稿時沿用已存在且尚未發佈過草稿的私人討論串", async () => {
     const f = await fixture();
-    const customer = f.message({ id: customerId, bot: false }, question);
-    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [customer], draftThreadId: undefined });
+    const messages = [f.opener(), f.message({ id: customerId, bot: false }, question)];
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages, draftThreadId: threadId });
 
-    await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
-    expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
-      event: "shadow_admission", channelId, openerId: null, source: "embed", outcome: "skipped", reason: "找不到開單嵌入訊息"
-    }));
-    expect(f.model.doGenerateCalls).toEqual([]);
+    await expect(f.observer.scanExisting(f.parent)).resolves.toBe(true);
     expect(f.parent.threads.create).not.toHaveBeenCalled();
+    expect(f.sendDraft).toHaveBeenCalledOnce();
+    expect(f.parent.send).not.toHaveBeenCalled();
   });
 
-  it.each(["review thread", "closure embed", "revoked permissions", "no customer message"])(
+  it("掃描缺少開單嵌入訊息的客服單時，以首則客戶訊息的作者納入並處理該客戶的最新訊息", async () => {
+    const log = captureLog("log");
+    const f = await fixture({ model: new MockLanguageModelV4({ doGenerate: [mockText("STAFF_HANDOFF")] }) });
+    f.parent.name = "任意名稱";
+    const grant = f.parent.permissionOverwrites.cache.get(customerId)!;
+    f.parent.permissionOverwrites.cache.set(staffId, grant).set(guestId, grant);
+    const staff = f.message({ id: staffId, bot: false }, "請問需要什麼協助？");
+    const first = f.message({ id: customerId, bot: false }, "我有備份問題。");
+    const latest = f.message({ id: customerId, bot: false }, "備份會保留多久？");
+    const guest = f.message({ id: guestId, bot: false }, "我也需要協助。");
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [guest, latest, first, staff], draftThreadId: undefined });
+
+    await expect(f.observer.scanExisting(f.parent)).resolves.toBe(true);
+    expect(log).toHaveBeenCalledWith(JSON.stringify({
+      event: "shadow_admission", channelId, openerId: customerId, source: "message", outcome: "admitted"
+    }));
+    expect(await f.history()).toMatchObject([{ role: "user", content: latest.content }, { role: "assistant" }]);
+    await vi.waitFor(() => expect(f.escalate).toHaveBeenCalledExactlyOnceWith({ guildId, channelId },
+      expect.objectContaining({ question: latest.content })));
+    expect(f.sendDraft).toHaveBeenCalledOnce();
+    expect(f.parent.send).not.toHaveBeenCalled();
+  });
+
+  it.each(["published draft", "closure embed", "revoked permissions", "no customer message"])(
     "skips startup replay with %s", async reason => {
       const f = await fixture();
       const opening = f.opener();
@@ -466,10 +512,12 @@ describe("ticket shadow observer", () => {
       const messages: Array<Parameters<typeof f.observer.receive>[0]> = reason === "no customer message" ? [opening] : [opening, customer];
       if (reason === "closure embed") messages.push(f.closure());
       if (reason === "revoked permissions") f.parent.permissionOverwrites.cache.delete(customerId);
-      f.readBacklog.mockResolvedValue({ channel: f.parent, messages, draftThreadId: reason === "review thread" ? threadId : undefined });
+      const previousDraft = f.message({ id: OBSERVER_BOT_ID, bot: true }, "已發佈草稿", f.thread);
+      f.readBacklog.mockResolvedValue({ channel: f.parent, messages, draftThreadId: reason === "published draft" ? threadId : undefined,
+        lastDraftId: reason === "published draft" ? previousDraft.id : undefined });
 
       await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
-      if (["review thread", "closure embed"].includes(reason)) {
+      if (["published draft", "closure embed"].includes(reason)) {
         await expect(f.observer.receive(customer)).resolves.toBe("ignored");
       }
       expect(f.model.doGenerateCalls).toEqual([]);
@@ -509,7 +557,7 @@ describe("ticket shadow observer", () => {
     f.observer.channelCreated(f.parent);
     await f.observer.receive(opening);
     await expect(f.observer.receive(answered)).resolves.toBe("drafted");
-    await expect(f.started()).resolves.toBe("");
+    await expect(f.started()).resolves.toBe(`${answered.id}\n`);
     await expect(f.history()).resolves.toMatchObject([{ role: "user", content: question }, { role: "assistant" }]);
     expect(f.parent.threads.create).toHaveBeenCalledOnce();
 
@@ -517,7 +565,9 @@ describe("ticket shadow observer", () => {
     await expect(f.observer.receive(reply)).resolves.toBe("ignored");
     const backlog = [opening, earlier, answered, reply, ...(state === "closed" ? [f.closure()] : [])];
     const archived = state === "archived";
-    const existingThreads = new Collection([[f.thread.id, { ...f.thread, name: archived ? "Support draft review" : DRAFT_THREAD_NAME }]]);
+    const postedDraft = f.message({ id: OBSERVER_BOT_ID, bot: true }, f.sendDraft.mock.calls[0]![0].content, f.thread);
+    const existingThreads = new Collection([[f.thread.id, { ...f.thread, name: archived ? "Support draft review" : DRAFT_THREAD_NAME,
+      messages: { fetch: vi.fn().mockResolvedValue(new Collection([[postedDraft.id, postedDraft]])) } }]]);
     const discordParent = {
       ...f.parent,
       guild: { members: { ...f.directory, me: member(OBSERVER_BOT_ID) } },
@@ -586,7 +636,8 @@ describe("ticket shadow observer", () => {
     const receive = f.observer.receive(followUp);
     pending.resolve({ channel: f.parent, messages: [opening, followUp], draftThreadId: threadId });
 
-    await expect(Promise.all([scan, receive])).resolves.toEqual([false, "drafted"]);
+    const [backfilled, received] = await Promise.all([scan, receive]);
+    expect([backfilled, received === "drafted"].filter(Boolean)).toHaveLength(1);
     await expect(f.observer.receive(followUp)).resolves.toBe("ignored");
     expect(f.parent.threads.create).not.toHaveBeenCalled();
     expect(f.sendDraft).toHaveBeenCalledOnce();
@@ -684,6 +735,8 @@ describe("ticket shadow observer", () => {
     }
 
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, "Any update?"))).resolves.toBe("ignored");
+    await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
+    expect(f.readBacklog).not.toHaveBeenCalled();
     await expect(f.observer.receive(f.message({ id: staffId, bot: false }, `!draft ${id} accept`, f.thread))).resolves.toBe("ignored");
     expect(f.deleteMessage).toHaveBeenCalledOnce();
     expect(f.sendDraft).toHaveBeenCalledOnce();
@@ -712,18 +765,18 @@ describe("ticket shadow observer", () => {
     const f = await fixture();
     vi.useFakeTimers();
     f.parent.name = "ordinary-channel";
-    const ownerMessage = f.message({ id: customerId, bot: false }, question);
+    const guestMessage = f.message({ id: guestId, bot: false }, question);
     f.observer.channelCreated({ ...f.parent, parentId: guestId });
     await f.observer.receive(f.opener());
-    await expect(f.observer.receive(ownerMessage)).resolves.toBe("ignored");
+    await expect(f.observer.receive(guestMessage)).resolves.toBe("ignored");
     f.observer.channelCreated(f.parent);
     await f.observer.receive({ ...f.opener(), author: { id: guestId, bot: true } });
     await f.observer.receive({ ...f.opener(), webhookId: guestId });
     await f.observer.receive({ ...f.opener(), mentions: { users: new Set([customerId, guestId]) } });
-    await expect(f.observer.receive(ownerMessage)).resolves.toBe("ignored");
+    await expect(f.observer.receive(guestMessage)).resolves.toBe("ignored");
     await vi.advanceTimersByTimeAsync(30_001);
     await f.observer.receive(f.opener());
-    await expect(f.observer.receive(ownerMessage)).resolves.toBe("ignored");
+    await expect(f.observer.receive(guestMessage)).resolves.toBe("ignored");
     expect(f.providerFetch).not.toHaveBeenCalled();
   });
 
