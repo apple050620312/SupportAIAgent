@@ -54,7 +54,9 @@ export class DiscordManagementAdapter {
     private readonly relay: AdminRelayService,
     private readonly proposeEdit: ProposeTeachingEdit,
     private readonly links: (proposal: TeachingProposal) => ProposalLinks = () => ({}),
-    private readonly shadow?: { publishDraft: PublishShadowRelayDraft; judgeReusability: JudgeRelayReusability }
+    private readonly shadow?: { publishDraft: PublishShadowRelayDraft; judgeReusability: JudgeRelayReusability },
+    // 公開頻道 relay 的回答貼回公開頻道（去提及）；未提供時公開 relay 無法完成。
+    private readonly public?: { postAnswer: (channelId: string, sourceMessageId: string, text: string) => Promise<void> }
   ) {}
 
   private inManagement(guildId: string | null, channelId: string): boolean {
@@ -130,19 +132,19 @@ export class DiscordManagementAdapter {
   }
 
   /** 主程式提供經驗證的客服單及問題。 */
-  async postEscalation(channel: ManagementChannel, ticket: RelayTicket, question: string, checks?: string, questions?: string): Promise<RelayRecord> {
+  async postEscalation(channel: ManagementChannel, ticket: RelayTicket, question: string, checks?: string, questions?: string, sourceMessageId?: string): Promise<RelayRecord> {
     if (!this.inManagement(channel.guildId, channel.id)) throw new TeachingError("forbidden");
     if (checks === undefined) return this.sendEscalation(channel, ticket, question);
-    const key = `${ticket.guildId}:${ticket.channelId}`;
+    const key = `${ticket.guildId}:${ticket.channelId}:${sourceMessageId ?? ""}`;
     const inFlight = this.#openingRelays.get(key);
     if (inFlight) return inFlight;
-    const opening = this.sendEscalation(channel, ticket, question, checks, questions).finally(() => { this.#openingRelays.delete(key); });
+    const opening = this.sendEscalation(channel, ticket, question, checks, questions, sourceMessageId).finally(() => { this.#openingRelays.delete(key); });
     this.#openingRelays.set(key, opening);
     return opening;
   }
 
-  private async sendEscalation(channel: ManagementChannel, ticket: RelayTicket, question: string, checks?: string, questions?: string) {
-    const record = await this.relay.open(ticket, question, checks, questions);
+  private async sendEscalation(channel: ManagementChannel, ticket: RelayTicket, question: string, checks?: string, questions?: string, sourceMessageId?: string) {
+    const record = await this.relay.open(ticket, question, checks, questions, sourceMessageId);
     if (record.messageId) return record;
     if (record.shadow) {
       const message = await channel.send({ ...escalationPayload(record, this.adminRoleId), ...workflowNonce(record.id) });
@@ -214,7 +216,10 @@ export class DiscordManagementAdapter {
       if (channel.type !== ChannelType.GuildText || !this.inManagement(channel.guildId, channel.id)) throw new TeachingError("forbidden");
       let finishing = this.#finishingRelays.get(id);
       if (!finishing) {
-        finishing = this.finishShadowAnswer(channel, actor, record).finally(() => { this.#finishingRelays.delete(id); });
+        // 公開頻道 relay：回答貼回公開頻道，不進客服單草稿審閱流程。
+        finishing = (record.sourceMessageId
+          ? this.finishPublicAnswer(actor, record)
+          : this.finishShadowAnswer(channel, actor, record)).finally(() => { this.#finishingRelays.delete(id); });
         this.#finishingRelays.set(id, finishing);
       }
       await interaction.followUp(privateNotice(await finishing));
@@ -223,6 +228,25 @@ export class DiscordManagementAdapter {
     }
     const preview = escalationPayload(record, this.adminRoleId, true);
     await interaction.editReply({ ...preview, allowedMentions: { parse: [] } });
+  }
+
+  // 公開頻道 relay 的完成流程：把潤飾後的回答貼回公開頻道（去提及），
+  // 並記錄結果。知識庫教學提案不在此處做（公開 relay 只為取得回答）。
+  private async finishPublicAnswer(actor: ManagementActor, original: RelayRecord): Promise<string> {
+    const { id, ticket, sourceMessageId } = original;
+    try {
+      const record = await this.relay.questionForAnswer(actor, id, original.messageId!);
+      const { answer, draft, messageId, outcome } = record;
+      if (!this.public || !answer || !draft || !messageId || !sourceMessageId) throw new TeachingError("conflict");
+      if (outcome) return outcome.text;
+      await this.public.postAnswer(ticket.channelId, sourceMessageId, draft.text);
+      const result = "已在公開頻道回覆。";
+      await this.relay.recordOutcome(actor, id, result, "manual");
+      return result;
+    } catch (error) {
+      logShadowRelay(ticket.channelId, "failed", { relayId: id, stage: "public" });
+      throw error;
+    }
   }
 
   private async finishShadowAnswer(channel: ManagementChannel, actor: ManagementActor, original: RelayRecord): Promise<string> {

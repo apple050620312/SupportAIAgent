@@ -101,7 +101,8 @@ function modelPorts(model: LanguageModel): { proposeEdit: ProposeTeachingEdit; p
 }
 
 /** 組合管理 bot 與其他可信任主程式使用的 Core 服務及事件處理器。 */
-export function prepareDiscordManagement(environment: NodeJS.ProcessEnv, model?: LanguageModel, publishDraft?: PublishShadowRelayDraft) {
+export function prepareDiscordManagement(environment: NodeJS.ProcessEnv, model?: LanguageModel, publishDraft?: PublishShadowRelayDraft,
+  publicAnswer?: { postAnswer: (channelId: string, sourceMessageId: string, text: string) => Promise<void> }) {
   const { botToken, adminRoleId, ...config } = loadManagementDiscordConfig(environment);
   const policy = new ManagementPolicy(config);
   const root = supportKnowledgeRoot(environment);
@@ -116,7 +117,7 @@ export function prepareDiscordManagement(environment: NodeJS.ProcessEnv, model?:
   const adapter = new DiscordManagementAdapter(policy, adminRoleId, teaching, relay, ports.proposeEdit, proposal => ({
     ...(articleBase ? { article: articleBase + "/" + proposal.article.split("/").map(encodeURIComponent).join("/") } : {}),
     ...(diffTemplate?.includes("{proposalId}") ? { diff: diffTemplate.replace("{proposalId}", proposal.id) } : {})
-  }), publishDraft ? { publishDraft, judgeReusability: ports.judgeReusability } : undefined);
+  }), publishDraft ? { publishDraft, judgeReusability: ports.judgeReusability } : undefined, publicAnswer);
   async function fetchChannel(client: Client, force = false) {
     const channel = await client.channels.fetch(config.channelId, { force });
     if (channel?.type !== ChannelType.GuildText || channel.guildId !== config.guildId) throw new Error("無法存取管理頻道");
@@ -129,6 +130,12 @@ export function prepareDiscordManagement(environment: NodeJS.ProcessEnv, model?:
     attach: (client: Client, reportFailure?: () => void) => adapter.attach(client, reportFailure),
     async escalate(client: Client, ticket: RelayTicket, handoff: AgentHandoff) {
       await adapter.postEscalation(await fetchChannel(client), ticket, handoff.question, handoff.checks, handoff.questions);
+    },
+    // 公開頻道 relay：同一則公開訊息最多一個開啟中的 relay（以訊息 ID 去重）。
+    async escalatePublic(client: Client, source: { guildId: string; channelId: string; messageId: string }, handoff: AgentHandoff) {
+      await adapter.postEscalation(await fetchChannel(client),
+        { guildId: source.guildId, channelId: source.channelId },
+        handoff.question, handoff.checks, handoff.questions, source.messageId);
     }
   };
 }
