@@ -49,4 +49,4 @@ E03、E07 等 fixture 是人工實驗需要另外準備的變體，目前 demo �
 
 ## 尚待確認
 
-操作者已選 OpenClaw，本 repo 已實作固定 2026.9.8 的 native wrapper、bot ingress 與手動 launcher。先依 [接入指南](testing-ticket-openclaw.md) 測試，再執行本表的模型品質、延遲與成本實驗。若未來新增比較候選，才核對它的版本、SDK 與可信 host 接點，不假定未驗證的新 API 已可用。
+目前以 Vercel AI SDK 的 `ToolLoopAgent` 串接 Support Core。先用離線測試核對工具界線及客服單流程，再以共用案例記錄模型品質、延遲和成本。新增比較對象時，核對其版本、SDK 與可信任呼叫端的接點。 [Discord 草稿試行](testing-ticket-shadow.md) · [評測紀錄](evals/golden-set-step3.md)

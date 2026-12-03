@@ -1,9 +1,9 @@
-# PteroAI 高風險能力在 OpenClaw 的替代方案
+# PteroAI 高風險能力與 Support Core 核准原型
 
-OpenClaw Core 已提供受授權邊界保護的 Pterodactyl 操作提案，涵蓋檔案列表、檔案讀取、startup 設定讀取，以及檔案寫入、檔案移動、startup variable、Docker image、power start/stop/kill、reinstall、suspend 與 unsuspend。
+Support Core 提供 Pterodactyl 檔案、啟動設定等受限讀取介面，以及檔案寫入、移動、startup variable、Docker image、電源、重裝及暫停相關的操作原型。現行 Vercel AI SDK 草稿模式只使用 T0 唯讀工具。
 
-模型只能提出 `propose_mutation`。Support Core 會重新解析可信 Discord actor、WHMCS customer、hosting service 與 Pterodactyl server，並把 typed operation 綁定 ticket scope、ticket revision、operation digest、短期 expiry 與一次性 approval。可信工作人員必須透過獨立 approval channel 核准，之後才可呼叫 `execute_approved_mutation`。
+變更由 `propose_mutation` 建立具體操作提案。Core 重新解析可信任的 Discord 使用者、WHMCS 客戶、託管服務與 Pterodactyl 伺服器，將操作綁定客服單範圍、版本、摘要、短期期限及一次性核准。受信任的客服人員透過獨立介面核准後，才能呼叫 `execute_approved_mutation`。
 
-approval 過期、重放、ticket takeover、revision 改變、ownership 改變、provider 回應不確定或結果驗證失敗，都會拒絕或停止後續執行。Core 不接受模型提供的 WHMCS client ID、Pterodactyl UUID 或 credentials。provider 錯誤不會被轉成成功，也不會自動 retry。
+核准過期或已使用、客服單接手、版本或資源歸屬變更、供應商回應不明或結果驗證失敗，都會拒絕或停止執行。Core 從可信任的程式介面取得客戶 ID、伺服器 UUID 與憑證。
 
-目前 approval store 是 process-local prototype，程序重啟會撤銷未完成 approval。正式多程序部署需要另行設計持久化且具原子 consume 的 receipt store，不能以模型可見輸入繞過這個要求。
+核准原型存於單一程序的記憶體，重啟即失效。正式多程序部署仍需要可原子消耗的持久化核准與收據，以及受信任的人工核准介面。 [操作核准設計](../decisions/0006-approved-provider-mutations-and-learning-loop.md)

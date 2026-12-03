@@ -1,75 +1,63 @@
 # SupportAIAgent
 
-Foundation for an AI-assisted hosting support platform. The repository is public, pre-MVP, and currently establishes contracts and authorization boundaries without connecting to production systems.
+SupportAIAgent 協助 Discord 客服人員處理託管服務問題。Vercel AI SDK 負責查找知識與產生草稿，Support Core 負責驗證客服單身分、資源歸屬和操作權限。
 
-## Architecture
+## 架構
 
 ```text
-Discord Ticket Bot -> OpenClaw Support Agent -> Hosting Support Core -> WHMCS / Pterodactyl
+Discord 客服單 → SupportAIAgent（Vercel AI SDK）→ Support Core → WHMCS／Pterodactyl
 ```
 
-Support Core is the trusted authorization boundary. It resolves a Discord actor to a linked WHMCS customer, scopes service access to that customer, and only then resolves a game server. OpenClaw remains replaceable orchestration and never receives privileged provider credentials.
+Support Core 透過可信任的 Discord 身分查找綁定的 WHMCS 客戶，核對服務歸屬後才解析遊戲伺服器。供應商憑證由各介接器保管。Discord 觀察器只在私人討論串發佈草稿，由客服人員審閱並回覆。 [系統架構](docs/architecture.md) · [授權邊界](docs/security-boundaries.md)
 
-## Layout
+## 專案結構
 
-- `apps/support-core`: health service, port-based authorization and opt-in authenticated read-only delivery.
-- `packages/contracts`: small TypeBox schemas and inferred TypeScript types.
-- `packages/whmcs`: provisional identity, client existence/status and owned-service read adapters.
-- `packages/pterodactyl`: Pterodactyl 1.15.1 external mapping and resource read adapter.
-- `packages/provider-http`: private bounded provider transport, never an agent tool.
-- `packages/trusted-context`: bot-issued short-lived signed ticket capsules.
-- `packages/ticket-bridge`: ticket lifecycle, handoff and serialized-send ports for the existing bot.
-- `packages/openclaw-plugin`: bounded tool factory, native OpenClaw 2026.9.8 entry/turn route and support Skill.
-- `docs`: architecture, security, integration questions, and decisions.
+| 路徑 | 職責 |
+| --- | --- |
+| `apps/support-core` | 健康檢查、業務邏輯、授權和客服 API。 |
+| `packages/agent-loop` | Vercel AI SDK 代理、唯讀工具、證據檢查與對話紀錄。 |
+| `packages/contracts` | 共用 TypeBox schema 與 TypeScript 型別。 |
+| `packages/whmcs` | Discord 綁定、客戶狀態與客戶服務查詢。 |
+| `packages/pterodactyl` | Pterodactyl 服務對應、伺服器狀態及資源介面。 |
+| `packages/provider-http` | 供應商介接器共用的受限 HTTP 傳輸。 |
+| `packages/trusted-context` | 可信任 bot 簽發的短效客服單憑證。 |
+| `packages/ticket-bridge` | 客服單生命週期、人工接手及訊息發送介面。 |
+| `packages/support-tools` | 離線展示與回歸測試的 Core 工具封裝。 |
+| `packages/learning` | 離線人工審閱回饋原型。 |
+| `docs` | 架構、測試與操作指南、整合調查和決策紀錄。 |
 
-The frozen [Support Core permission matrix](docs/decisions/0008-support-core-permission-matrix.md) declares each tool tier and scope. Opt-in customer delivery requires an append-only invocation audit sink and trusted ticket resource selection; writes additionally require trusted grants, restart confirmation/recovery policy, or a durable human approval adapter. The offline in-memory approval prototype alone cannot authorize T2 execution.
+## 開發與離線測試
 
-## Markdown support knowledge
-
-Place reviewed customer-safe UTF-8 `.md` files under the ignored `knowledge/` directory, or set `SUPPORT_KNOWLEDGE_ROOT` to an absolute folder in `.env.ticket-support`. Run `corepack pnpm knowledge:check` for an offline corpus check. The manual ticket launcher loads this corpus before starting the bot. OpenClaw can search in Chinese/English, read cited pages and use existing Core tools to attempt resolution, verify results or hand off. See [the knowledge guide](docs/support-knowledge.md) and [article template](docs/examples/support-knowledge-article.md).
-
-Knowledge documents do not authorize operations. Unsupported or unverified procedures still require staff help; this integration does not claim every documented issue is solved or the 80% target has been achieved.
-
-## Development
-
-Requires Node.js 24.16+ and pnpm.
+需要 Node.js 24.16 以上版本與 pnpm。
 
 ```sh
 corepack enable
 pnpm install
 pnpm build
 pnpm typecheck
-pnpm test
 pnpm lint
+pnpm test
 pnpm dev
 ```
 
-If the environment cannot install Corepack's global shim, prefix the same commands with
-`corepack` (for example, `corepack pnpm install` and `corepack pnpm test`).
-
-`GET http://127.0.0.1:3000/health` returns the health status. Request logs include Fastify request IDs; callers may pass `x-correlation-id` for end-to-end correlation.
-
-## Deliberately not implemented
-
-No live WHMCS, Pterodactyl, Discord or model request has been made during development. Normal dev/start has no provider wiring. Bounded restart and the approved-mutation prototype have offline implementations; actual staff-approval integration, provider compatibility and post-operation semantics remain deployment gates. Order review, a new database, Redis, a persistent queue and container orchestration remain unimplemented. OpenClaw is supplied by the operator's Gateway, not installed as a workspace runtime dependency.
-
-The WHMCS identity adapter is tested with synthetic mocked responses only. It accepts a trusted `ActorContext`, returns a minimal `customerRef`, and rejects unknown responses without treating them as not linked. It is not enabled by `pnpm dev` or `pnpm start`. See [the integration notes](docs/integrations/whmcs-discord-link.md#provisional-read-only-adapter) for its assumptions and deployment gates.
-
-## Next milestone
-
-The operator reports WHMCS 9.0.9 and Pterodactyl 1.15.1. The offline chain includes identity, Active client verification, owned services, server diagnosis, bounded restart, the approved-mutation prototype, Markdown knowledge and staff handoff. The native factory registers fifteen bounded tools. [Provider evidence](docs/integrations/read-only-providers.md) separates official-source facts from unverified deployment assumptions.
+若環境無法安裝全域 Corepack shim，可在指令前加上 `corepack`，例如 `corepack pnpm install`。預設的 `pnpm dev` 與 `pnpm start` 提供 `GET http://127.0.0.1:3000/health`。請求日誌包含 Fastify 請求 ID，呼叫端可以用 `x-correlation-id` 串連紀錄。
 
 ```sh
-corepack pnpm demo:mock
-corepack pnpm eval:mock
+pnpm demo:mock
+pnpm demo:vercel
+pnpm eval:mock
 ```
 
-These commands use only synthetic mocks and Fastify injection, with no provider, Discord, model or OpenClaw network calls. `pnpm dev`/`start` remain health-only; customer routes require explicit `buildApp({ readOnly: ... })` dependencies and a real authoritative ticket adapter.
+上述離線展示使用合成資料、模擬模型及 Fastify injection。測試涵蓋客戶身分、服務歸屬、唯讀診斷、受限重啟、核准變更、知識庫與人工接手。需要客服 API 時，由呼叫端透過 `buildApp({ readOnly: ... })` 提供可信任的客服單狀態、資源選擇與工具稽核。 [唯讀測試指南](docs/testing-read-only-support.md) · [Vercel AI SDK 代理](packages/agent-loop/README.md)
 
-Start with [GetClientID manual testing](docs/testing-get-client-id.md), then [the read-only integration test guide](docs/testing-read-only-support.md). That guide includes the separately acknowledged `probe:read-only` command and the real Ticket Bot / Harness integration gates. Do not run the probe before reviewing identity results or install the tool factory as a native plugin without verifying a pinned host SDK.
+## 客服知識庫
 
-Mapping uniqueness, real response compatibility, key scopes, policy approval, bot state/send integration and host context binding remain operator-tested deployment gates. Bounded restart and the high-risk prototype still need real permission and operation-specific verification; the manual launcher does not wire trusted staff approval. Order Agent remains deferred. ADR 0003 is not created; [ADR 0004](docs/decisions/0004-trusted-ticket-context.md) documents prototype trusted-context delivery without claiming GetClientID authority.
+將可分享給客戶且已審閱的 UTF-8 Markdown 放在 Git 忽略的 `knowledge/`，或在 `.env.ticket-support` 以 `SUPPORT_KNOWLEDGE_ROOT` 指定絕對路徑。執行 `pnpm knowledge:check` 檢查本機資料。助理透過 Core 搜尋共用知識並引用來源，資料不足時請客服人員協助。 [知識庫指南](docs/support-knowledge.md) · [文章範本](docs/examples/support-knowledge-article.md)
 
-The unchanged `ticket-main.zip` baseline now has a separate single-process launcher, owner-derived message ingress and serialized delivery/mutation guard. OpenClaw is selected and pinned to 2026.9.8. Native entry, Gateway-authenticated turn routing and out-of-band capsule binding are implemented with synthetic tests; actual bot/native SDK activation remains manual. Follow [the bot/OpenClaw guide](docs/testing-ticket-openclaw.md) before `corepack pnpm start:ticket-support`. That command starts a live baseline only after explicit setup acknowledgements. Restart revokes AI admission; uncertain sends are never blindly retried. [ADR 0005](docs/decisions/0005-unchanged-ticket-baseline-openclaw.md) records the limited scope.
+## Discord 草稿模式
 
-The inspected `PteroAI-main.zip` is treated as a legacy reference. OpenClaw replaces its identity, ownership, diagnosis and handoff path through Support Core. File/startup/power/reinstall capabilities use scoped reads or the approved-mutation prototype rather than direct model access to provider credentials. See [the migration baseline](docs/integrations/pteroai.md) and [mutation prototype notes](docs/integrations/pteroai-high-risk-capabilities.md); real high-risk execution still requires reviewed staff-approval wiring and integration tests.
+`pnpm start:discord-management` 啟動管理 bot，並依設定掛載客服單觀察器。Vercel AI SDK 代理定義知識庫搜尋、自有伺服器狀態、已遮蔽的伺服器日誌及自有帳單四項 T0 工具。試行階段提供知識庫與狀態查詢，日誌和帳單尚無實際資料來源。 [Discord 草稿試行](docs/testing-ticket-shadow.md) · [服務復原手冊](docs/discord-management-recovery.md)
+
+啟用帳戶查詢前，依序驗證 GetClientID、服務歸屬、Pterodactyl external ID 對應及金鑰權限。目標版本為 WHMCS 9.0.9 與 Pterodactyl 1.15.1。 [GetClientID 手動測試](docs/testing-get-client-id.md) · [供應商唯讀契約](docs/integrations/read-only-providers.md) · [實作狀態](docs/implementation-status.md)
+
+Core 權限矩陣要求受限重啟通過確認與頻率限制，並要求高風險變更取得針對確切操作的單次人工核准。這些寫入能力目前由離線原型驗證，正式核准介面及供應商操作結果仍待驗證。 [Support Core 權限矩陣](docs/decisions/0008-support-core-permission-matrix.md) · [PteroAI 能力移轉](docs/integrations/pteroai.md)

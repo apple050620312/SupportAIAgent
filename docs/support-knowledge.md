@@ -1,6 +1,6 @@
 # Markdown 客服知識庫
 
-客服 AI 現在可搜尋一個資料夾中的 Markdown 文件，再依文件與 Support Core 工具處理問題。這是搜尋與工具協作，不會訓練模型權重，也不保證文件內的每個問題都能全自動解決。缺少工具、必要資料或授權時仍會轉人工。
+SupportAIAgent 透過 Support Core 搜尋指定目錄中的共用 Markdown 文件，依已驗證的資料產生可供審閱的草稿。缺少工具、必要資料或授權時，由客服人員接手。
 
 ## 放置文件
 
@@ -12,7 +12,7 @@
 SUPPORT_KNOWLEDGE_ROOT="D:/SupportKnowledge"
 ```
 
-使用絕對路徑，不填或留空就用預設目錄。路徑在載入原 Ticket Bot 前確定，不受 bot 改變工作目錄或環境變數影響。Gateway 不需要掛載這個資料夾，文件由 Support Core 讀取，OpenClaw 透過受限工具取得相關內容。
+外部目錄使用絕對路徑，未設定或留空時讀取預設目錄。Support Core 管理知識目錄與檔案讀取，Vercel AI SDK 代理透過受限工具取得相關段落。
 
 這是所有已獲准客服單共用的客服文件。只放可以提供給客戶的處理指引，不放 API key、密碼、客戶紀錄、帳務資料或內部管理憑證。忽略 Git 不能替代內容審查，搜尋結果仍可能成為模型提示詞、對話紀錄與客戶回覆。
 
@@ -22,25 +22,20 @@ SUPPORT_KNOWLEDGE_ROOT="D:/SupportKnowledge"
 corepack pnpm knowledge:check
 ```
 
-這個命令先 build，再檢查本機 Markdown，僅印出文章數、可搜尋段落數與 byte 數。不呼叫 WHMCS、Pterodactyl、Discord、OpenClaw 或模型，也不印出路徑和文件內容。資料夾不存在、沒有有效文章、格式錯誤或超出限制時以非零狀態結束。
+這個指令先建置程式，再離線檢查本機 Markdown，印出文章數、可搜尋段落數和 UTF-8 位元組數。資料夾不存在、沒有有效文章、格式錯誤或超出限制時，以非零狀態結束。
 
-確認文件後再依 [既有接入指南](testing-ticket-openclaw.md) 設定已核准的測試環境，使用 `corepack pnpm start:ticket-support`。這個啟動器會在載入 live bot 前檢查知識庫。既有的身分解析、服務對應、Gateway 和 test channel 授權設定仍然必要，新增知識庫不會自動啟用正式服務或人工核准介面。
+確認文件後，在獲授權的 Discord 測試範圍載入知識庫。觀察器啟動時讀取已發佈文件與設定的索引，身分驗證、服務對應及客服單權限由 Core 查核。 [Discord 草稿試行](testing-ticket-shadow.md)
 
-手動 launcher 已接上伺服器檔案與 startup 的唯讀 provider。高風險 approval 目前是獨立 prototype，launcher 尚未接入正式 staff approval 事件，這類變更應交人工處理，不能把文件寫的核准當成已完成接線。
+## 代理如何使用
 
-## AI 如何使用
-
-1. `search_support_knowledge({ query, limit? })` 以症狀、版本、產品名稱或錯誤碼搜尋。支援英文關鍵字與中文單字及雙字詞的加權排序，預設回傳五個段落，最多八個。
-2. 搜尋提供 `articleRef`、相對來源、標題、段落標題、行號與摘要。AI 用 `read_support_article({ articleRef, startLine?, maxLines? })` 讀取完整處理段落，使用 `nextLine` 繼續閱讀。它不能指定任意檔案路徑。
-3. 核對版本與前提，再透過 Core 查已擁有服務、狀態、資源及可用診斷資料。低風險恢復依既有政策執行，高風險變更走可信工作人員核准流程。
-4. 操作後核對結果並請客戶確認。回覆引用例如 `minecraft/java.md 第 8–16 行`，分清文件建議與實際工具結果。
-5. 搜尋不足時換關鍵字或詢問缺少資料，文件衝突、缺少工具、權限不足、操作失敗或無法驗證時交班，保留引用和已嘗試步驟。人工接手後仍遵守靜默與重新接手規則。
-
-每輪的固定流程會傳入 OpenClaw，native plugin 也提供對應工具和 Skill。固定流程是模型指引，真正授權仍由 Core 和可信 ticket context 執行，不能依賴模型遵守文字作為唯一保護。
+1. `search_support_knowledge({ query, limit? })` 以症狀、版本、產品名稱或錯誤碼查找，預設回傳五個段落，最多八個。
+2. 搜尋結果帶有 `articleRef`、相對來源、文章及段落標題、行號與摘要。呼叫端使用 `read_support_article({ articleRef, startLine?, maxLines? })` 讀取來源，以 `nextLine` 繼續分頁。Vercel 代理在搜尋流程中透過 Core 讀取適用段落。
+3. 代理核對適用範圍，使用該客服單已授權的唯讀工具，並在草稿中引用來源，例如 `[minecraft/java.md:8-16]`。帳戶查詢與文件指引各自保留證據。
+4. 證據衝突或不足時，草稿保留能核對的資訊並標示需客服人員協助。文中提及的操作仍由 Core 依可信任脈絡授權。
 
 ## 搜尋與更新
 
-目前使用本機記憶體中的詞彙搜尋，不使用 embedding、向量資料庫、Redis、額外網路服務或跨客戶記憶。搜尋不到是空 `matches`，不是上游失敗，也不能證明文件不存在相關解法。完全不同的同義詞可能找不到，建議文件附常用別名、中文名稱、英文名稱與錯誤碼。
+預設用本機詞彙索引搜尋。未找到相符結果時回傳空的 `matches`。維護文件時可附常用別名、中英文名稱及錯誤碼。啟用 `EMBEDDING_PROVIDER=openai` 時，使用預先建置的索引與官方 OpenAI 嵌入向量搜尋。 [語意搜尋設定](../packages/agent-loop/README.md#語意搜尋)
 
 第一次搜尋載入完整目錄。後續在距離上次成功載入滿 30 秒後的下一個查詢重新建立索引，文件新增、修改與刪除可於下一次刷新反映。不是即時 watcher。`articleRef` 是相對來源加內容的 SHA-256，刷新後舊版本消失時回 `KNOWLEDGE_NOT_FOUND`，AI 應重新搜尋。檔案正在更新、索引失敗或超限回 `UPSTREAM_UNAVAILABLE`，不以過期成功或空結果掩蓋。
 
@@ -62,7 +57,7 @@ corepack pnpm knowledge:check
 
 忽略非 `.md`、隱藏檔案和目錄、`node_modules`、`dist`、`coverage` 與 `vendor`。不跟隨 symlink 或 Windows junction，根目錄也必須是實際目錄。維護者應使用受控目錄和原子換檔方式更新，不在搜尋期間更換目錄或以外部未信任程序重寫檔案。
 
-核心紀錄只包含工具名、結果分類與 correlation ID，不包含 query、文章正文或來源。這不表示 Gateway 對話保存會自動遮蔽文件，因此仍需要審查共用文件內容。
+營運稽核僅含工具名稱、結果分類與關聯 ID。文件段落可進入模型脈絡與草稿，請審查共用文件中的內容。
 
 ## 文件建議格式
 
@@ -70,8 +65,10 @@ corepack pnpm knowledge:check
 
 接上真實知識庫後，逐篇以合成客服情境驗證搜尋、引用與工具可用性，再用實際授權測試環境驗證修復效果。目標仍是解決 80% 的重複問題，這次的 mock 測試不代表已達到該比例。
 
-## Published Coffee-Host import (step 5)
+## 匯入 Coffee-Host 公開文件
 
-Run `node --import tsx scripts/import-docs-kb.ts [absolute-content/docs-path]` to replace the ignored local `knowledge/` corpus. The default source is the read-only local Coffee-Host-docs clone. This intentionally deletes the previous draft corpus. It never reads the golden dataset. Fifty-one of 52 articles are retained, including company and VPS-provider terms (refund/cancellation/billing policy) and the landing-page FAQ; only the privacy notice is excluded. Frontmatter titles and component titles become Markdown headings, presentation wrappers/imports are removed, code fences and placeholders remain unchanged, and image components become Markdown links. Attribution and the draft-v1 review marker accompany every article; README.txt is deliberately not indexed.
+`node --import tsx scripts/import-docs-kb.ts [absolute-content/docs-path]` 從指定路徑匯入，預設讀取本機唯讀的 Coffee-Host-docs 專案。這個指令會取代 Git 忽略的 `knowledge/` 草稿語料。原匯入保留 52 篇中的 51 篇，包含公司及 VPS 供應商條款、退款與取消政策、帳務和常見問答，排除隱私聲明。
 
-The source is the company's published documentation, still unreviewed as agent answers. A credential-pattern scan stops the import before replacement on known key formats; manual review of credential/account references found instructional placeholders, not live credentials or customer records. Images remain references and were not imported or OCRed. Re-run `pnpm knowledge:check` after import. No article authorizes any action.
+匯入將 frontmatter 與元件標題轉為 Markdown 標題，移除展示層與 import，保留程式碼區塊及預留值，將圖片元件轉成連結。每篇會附來源與 draft-v1 審閱標記。`README.txt` 不納入索引。
+
+匯入前會檢查已知憑證格式。文件中提及帳號或憑證的內容曾人工核對為教學用預留值。圖片只保留來源連結。匯入後執行 `pnpm knowledge:check`，再由客服人員審閱是否可以作為回覆依據。

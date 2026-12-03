@@ -1,47 +1,39 @@
-# Read-only provider contract evidence
+# 供應商唯讀契約
 
-## Target versions
+## 目標版本
 
-The operator reports WHMCS **9.0.9** and Pterodactyl **1.15.1**. This is deployment information, not proof that a live endpoint response matches the prototype. No live provider calls were made while implementing it.
+操作者提供的版本為 WHMCS **9.0.9**、Pterodactyl **1.15.1**。以下記錄官方文件、可讀程式碼與離線測試可核對的契約，實際部署回應由操作者驗證。
 
 ## WHMCS
 
-The existing Ticket Bot and disabled PteroAI call `GetClientsProducts` with a resolved `clientid`. Readable call sites use `products.product`, `id`, `name`, `clientid`/customer scoping, `status` and `servername`. PteroAI filters the marker `Pterodactyl`; Ticket Bot also supports other hosting backends. We do not copy their credential handling or mutation methods.
+原版 Ticket Bot 與 PteroAI 的停用路徑使用已解析的 `clientid` 呼叫 `GetClientsProducts`。可讀呼叫處使用 `products.product`、`id`、`name`、`clientid`、`status` 與 `servername`。PteroAI 篩選 `Pterodactyl` 標示，Ticket Bot 也支援其他後端。
 
-The official [GetClientsProducts reference](https://developers.whmcs.com/api-reference/getclientsproducts/) confirms the POST action, `clientid`, `limitstart`, `limitnum`, response pagination counters and example nested product list. The [GetClientsDetails reference](https://developers.whmcs.com/api-reference/getclientsdetails/) confirms a nested `client` record containing `id` and `status`; deprecated top-level client fields are not consumed. These documents describe the legacy action API currently used by the internal applications, not a switch to the new REST API.
+官方 `GetClientsProducts` 文件列出 POST action、`clientid`、`limitstart`、`limitnum`、分頁計數及巢狀產品清單。`GetClientsDetails` 的巢狀 `client` 物件提供 `id` 與 `status`。介接器使用這些既有 action API 欄位。 [GetClientsProducts](https://developers.whmcs.com/api-reference/getclientsproducts/) · [GetClientsDetails](https://developers.whmcs.com/api-reference/getclientsdetails/)
 
-Implementation rules in `packages/whmcs`:
+- `VerifiedWhmcsCustomerResolver` 在 `GetClientID` 後呼叫一次 `GetClientsDetails`，要求客戶 ID 一致，依原型政策僅允許 `Active`。介接器不讀取選填統計或保存姓名與電子郵件。狀態政策須經操作者審閱。
+- `WhmcsHostingServiceProvider` 固定帶入解析後的 `clientid`。逐頁核對計數、總數及每筆資料的客戶 ID，拒絕重複服務。每頁最多 50 筆，總數上限 1,000 筆。超出或不一致時回報失敗。
+- domain 資料包含 `serviceRef`、`customerRef`、`displayName`、對應狀態及選填的 `runtimeProvider: pterodactyl`。原始資料列、密碼、帳務資料、地址和自訂欄位在介接器內捨棄。
+- `findByReference` 重新解析呼叫者，只查該呼叫者的清單。若客戶身分在兩次解析之間改變，Core 的歸屬比對會拒絕操作。
+- 客戶關閉、停用或不存在回報安全的上游失敗。`GetClientID` 的歧義與未綁定行為仍待驗證。 [WHMCS Discord 綁定契約](whmcs-discord-link.md)
 
-- `VerifiedWhmcsCustomerResolver` wraps the provisional GetClientID candidate and performs one `GetClientsDetails` call. It requires the exact returned client ID, rejects inconsistent client ID aliases and allows `Active` only. It does not request optional statistics or retain names, emails or other client details. This Active-only access policy is a prototype recommendation for operator review, not discovered addon behavior.
-- `WhmcsHostingServiceProvider` always includes the resolved `clientid`, reads all pages, checks page counters and a stable total, rejects duplicate service IDs and any row whose `clientid` differs. It caps reads at 1000 services with 50 per page, failing instead of returning a misleading partial result.
-- The minimal domain object contains `serviceRef`, `customerRef`, `displayName`, mapped status and the optional `runtimeProvider: pterodactyl` marker. Passwords, billing fields, addresses, custom fields and raw rows are discarded.
-- `findByReference` resolves the actor again and searches only that actor's scoped list. It never performs a global service lookup. A changed identity between Core and provider lookup fails Core's ownership comparison.
-- Closed/inactive/missing client errors remain safe provider failures, not `IDENTITY_NOT_LINKED`. GetClientID ambiguity and no-match behavior are still unresolved.
-
-The internal reference encodings are `whmcs:<client ID>` and `whmcs-service:<service ID>`. Only service references cross the agent-facing API. Positive IDs are canonical safe integer strings; Discord snowflakes use the separate unsigned-64-bit string policy.
+內部參考格式為 `whmcs:<client ID>` 與 `whmcs-service:<service ID>`。模型介面只接觸服務參考值。正整數 ID 使用安全整數的標準字串格式，Discord snowflake 另採 unsigned 64-bit 字串規則。
 
 ## Pterodactyl 1.15.1
 
-`PteroAI-main/cmds/cmd.py`, `Cmd.ai`, uses the selected WHMCS product's `id` at `/application/servers/external/<service ID>`, then consumes returned server identifiers. That function is disabled in the supplied archive, so it is evidence of a mapping convention, not proof of the current deployment.
+PteroAI 的 `Cmd.ai` 以所選 WHMCS 產品的 `id` 查詢 `/application/servers/external/<service ID>`，再讀取伺服器識別值。該函式在封存程式中已停用，可供核對對應慣例。
 
-Official tagged source inspected:
+- Application 路由使用 `GET /api/application/servers/external/{external_id}` 按 external ID 查詢，未找到時由 `firstOrFail` 回應。 [路由](https://github.com/pterodactyl/panel/blob/v1.15.1/routes/api-application.php) · [ExternalServerController](https://github.com/pterodactyl/panel/blob/v1.15.1/app/Http/Controllers/Api/Application/Servers/ExternalServerController.php)
+- 回應包含 `id`、`external_id`、`uuid`、名稱、狀態、暫停標記及記憶體與磁碟上限。容器環境等敏感欄位保留在介接器內。 [ServerTransformer](https://github.com/pterodactyl/panel/blob/v1.15.1/app/Transformers/Api/Application/ServerTransformer.php)
+- Client 路由使用 `GET /api/client/servers/{server}/resources`。介接器使用 Application 查詢回傳的完整 UUID。 [路由](https://github.com/pterodactyl/panel/blob/v1.15.1/routes/api-client.php) · [SubstituteClientBindings](https://github.com/pterodactyl/panel/blob/v1.15.1/app/Http/Middleware/Api/Client/SubstituteClientBindings.php)
+- 資源回應包含 `current_state`、`is_suspended` 與 `resources.memory_bytes`、`cpu_absolute`、`disk_bytes`。記憶體和磁碟上限以 1024 進位從 MiB 轉為位元組。 [StatsTransformer](https://github.com/pterodactyl/panel/blob/v1.15.1/app/Transformers/Api/Client/StatsTransformer.php) · [ServerDetailsBlock](https://github.com/pterodactyl/panel/blob/v1.15.1/resources/scripts/components/server/console/ServerDetailsBlock.tsx)
+- 伺服器資料模型宣告 external ID 唯一性驗證規則。部署資料庫限制及 WHMCS Discord 綁定唯一性需要各自核對。 [Server model](https://github.com/pterodactyl/panel/blob/v1.15.1/app/Models/Server.php)
 
-- [application routes](https://github.com/pterodactyl/panel/blob/v1.15.1/routes/api-application.php) and [ExternalServerController](https://github.com/pterodactyl/panel/blob/v1.15.1/app/Http/Controllers/Api/Application/Servers/ExternalServerController.php) establish `GET /api/application/servers/external/{external_id}`. It queries the server by external ID and uses `firstOrFail`.
-- [ServerTransformer](https://github.com/pterodactyl/panel/blob/v1.15.1/app/Transformers/Api/Application/ServerTransformer.php) establishes returned `id`, `external_id`, `uuid`, name, status, suspended flag and memory/disk limits. It also returns sensitive container environment data; that data is never projected out of the adapter.
-- [client routes](https://github.com/pterodactyl/panel/blob/v1.15.1/routes/api-client.php) establish `GET /api/client/servers/{server}/resources`.
-- [SubstituteClientBindings](https://github.com/pterodactyl/panel/blob/v1.15.1/app/Http/Middleware/Api/Client/SubstituteClientBindings.php) accepts full UUIDs, older short UUIDs and `serv_` identifiers. The adapter uses the full UUID returned by the application lookup, avoiding the version-dependent short identifier format.
-- [StatsTransformer](https://github.com/pterodactyl/panel/blob/v1.15.1/app/Transformers/Api/Client/StatsTransformer.php) establishes `current_state`, `is_suspended` and `resources.memory_bytes`, `cpu_absolute`, `disk_bytes`.
-- [ServerDetailsBlock](https://github.com/pterodactyl/panel/blob/v1.15.1/resources/scripts/components/server/console/ServerDetailsBlock.tsx) compares byte usage with configured limits using 1024-based conversions, supporting the MiB-to-byte projection used here.
-- [Server model](https://github.com/pterodactyl/panel/blob/v1.15.1/app/Models/Server.php) declares an external-ID uniqueness validation rule. This does not prove deployed database constraints or WHMCS Discord mapping uniqueness.
+`PterodactylGameServerProvider` 需要操作者確認 `externalIdStrategy: whmcs-service-id`。只對已驗證歸屬及有效的服務查詢伺服器，核對回傳的 external ID 和 UUID。Application 與 Client API 憑證分別在 Authorization header 使用。
 
-`PterodactylGameServerProvider` requires explicit `externalIdStrategy: whmcs-service-id`. The operator must confirm that convention. It queries only an active, proven-owned Pterodactyl service, verifies the returned external ID and UUID, and separately uses application and client API credentials. Credentials stay in Authorization headers, never URLs or agent tools.
+Application 查詢的 404 表示找不到對應伺服器。401、403、429、5xx 及 Client 資源查詢的 404 都視為上游失敗。暫停、安裝或轉移中的伺服器停止處理，未知執行狀態維持 `unknown`。資源值須為非負且可安全表示。CPU 可超過 100%，零值上限視為不限制。
 
-Application lookup 404 means no corresponding server; 401/403/429/5xx and client resources 404 are upstream failures. Suspended/installing/transfer states fail closed. Unknown runtime states remain `unknown`. Resource values must be nonnegative and safely representable; CPU may exceed 100 percent. Memory/disk limits are converted from MiB to bytes and zero limits are omitted as unlimited.
+## 傳輸與現場核對
 
-The application's Core-owned ownership chain is still essential even if the panel key can see many servers. No global server listing, WebSocket console, file read/write, command, power, reinstall, suspend or delete call is implemented.
+`packages/provider-http` 是介接器共用的內部模組。要求 HTTPS 安裝根網址、十秒逾時、最多 512 KiB 的串流 JSON，並停用轉址與重試。錯誤僅保留固定分類，Core 透過 domain ports 使用供應商功能。
 
-## Transport and remaining live checks
-
-`packages/provider-http` is internal transport shared by provider adapters, not an agent capability. It enforces HTTPS installation bases, ten-second abort signals, no redirects/retries, bounded 512 KiB streamed JSON, and static sanitized errors without request/response causes. Core business logic continues to depend only on ports.
-
-The live operator tests must verify 9.0.9 client/product response nesting and empty/pagination forms, the exact backend marker, deployed external IDs, Pterodactyl key scopes and availability, state policy and least privilege. Source evidence and synthetic mocks are not live compatibility certification. Follow [the manual test guide](../testing-read-only-support.md) before enabling anything.
+現場須核對 WHMCS 9.0.9 資料結構、空清單與分頁、後端標記、external ID 對應、Pterodactyl 金鑰的最小權限及狀態政策。Discord 觀察器的 Panel 傳輸只允許 GET。 [唯讀測試指南](../testing-read-only-support.md)

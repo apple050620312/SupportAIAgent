@@ -48,4 +48,4 @@ schema 沒有目前 bridge 使用的五種 AI 狀態、顯式 revision 或 hando
 - 交班分段送出一半時發生接手、關閉或投遞不明，能安全停止並交由人工核對
 - 真正 Discord 角色與 bot 部署程序數有明確測試紀錄
 
-目前主 repo 已有 `LegacyTicketAdapter`、`DiscordTicketSupport`、`createOpenClawTicketRunner` 與 `start:ticket-support`，原生插件與完整合成流程測試也已加入。實際 SDK、原 bot 載入、Discord/Mongoose ordering 及以上部署驗收仍未執行。單程序方案不會修改 ZIP，也不宣稱 durable receipts 或跨程序安全。操作方式見 [OpenClaw 接入測試](../testing-ticket-openclaw.md)。
+`LegacyTicketAdapter` 與 `DiscordTicketSupport` 保留原版 bot 的單程序草稿原型，可透過 `start:ticket-support` 進行隔離驗證。現行試行由管理 bot 掛載獨立觀察器，從 Discord 事件取得可信任客戶脈絡，透過 Vercel AI SDK 和 Support Core 產生草稿。單程序原型的 Discord 與 Mongoose 實際事件順序仍待測試。 [原版 bot 隔離測試](../testing-ticket-baseline.md) · [Discord 草稿試行](../testing-ticket-shadow.md)

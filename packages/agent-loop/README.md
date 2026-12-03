@@ -1,160 +1,54 @@
-# Vercel read-only ticket loop
+# Vercel AI SDK 客服代理
 
-Offline alternative to the unchanged OpenClaw plugin. `createVercelTicketRunner`
-implements `TicketAgentRunner` with AI SDK 7 `ToolLoopAgent`; it is deliberately
-not wired into the Discord launcher. Support Core remains the authorization
-boundary, using its existing routes, domain ports, permission matrix, ownership
-checks and invocation audit. The runner never calls provider clients.
+`createVercelTicketRunner` 使用 Vercel AI SDK 7 的 `ToolLoopAgent`，供 Discord 客服單觀察器、離線展示及評測使用。模型只呼叫下列 T0 工具，身分、服務歸屬、操作權限與工具稽核由 Support Core 負責。 [Discord 草稿試行](../../docs/testing-ticket-shadow.md) · [授權與安全邊界](../../docs/security-boundaries.md)
 
-The model sees exactly four T0 tools:
+| 工具 | 範圍 |
+| --- | --- |
+| `search_support_knowledge` | 經審閱的共用知識庫片段，標示為參考資料。 |
+| `get_my_server_status` | 可信任客服單指定的自有伺服器。 |
+| `get_server_logs` | 已遮蔽且有大小上限的自有伺服器日誌，內容視為未信任資料。 |
+| `get_invoice` | 可信任客服單所對應的自有帳單。 |
 
-- `search_support_knowledge`: reviewed, reference-only KB passages.
-- `get_my_server_status`: trusted ticket's selected own server.
-- `get_server_logs`: bounded, already redacted own-server logs, marked untrusted.
-- `get_invoice`: trusted ticket's own invoice, with no selector input.
+狀態、日誌及帳單工具只接受空物件 `{}`。資源由可信任呼叫端指定，Core 每次重新核對。Discord 試行可查共用知識與伺服器狀態，日誌及帳單介面使用合成資料測試。草稿模式標示需要人工協助，由客服人員自行回覆。離線測試也涵蓋應用程式呼叫 Core 的 `handoff_to_staff` 路由。
 
-Status, logs and invoice tools accept only `{}`. The authenticated host supplies
-selection; Core checks it afresh. A failed/unsupported answer triggers Core's
-T0 `handoff_to_staff` lifecycle route in application code. Handoff is not a model
-tool, and there are no restart, mutation, generic HTTP or cross-customer tools.
-
-## Run
+## 執行展示
 
 ```sh
 pnpm demo:vercel
 ```
 
-Default execution uses `MockLanguageModelV4`, synthetic providers and Fastify
-injection: no network or API key. Local dialogue is stored in `.agent-history/`,
-which is gitignored. No production ticket or hosting integrations are enabled.
-
-Optional live model only (set the key securely in the shell environment first):
+預設以 `MockLanguageModelV4`、合成供應商資料和 Fastify injection 執行。對話存於 Git 忽略的 `.agent-history/`。需要測試真實模型時，先在執行環境配置對應金鑰，再執行下方指令。帳戶查詢與 Discord 的展示資料仍使用模擬。
 
 ```sh
 AGENT_LIVE_MODEL=1 pnpm demo:vercel
 ```
 
-Set `MODEL_PROVIDER=sub2api` (the default) with `SUB2API_API_KEY`, or
-`MODEL_PROVIDER=openai` with `OPENAI_API_KEY` for the official API. `MODEL_ID`
-defaults to `gpt-6-luna` through the OpenAI-compatible Responses API. Luna requests
-Fast tier and `max` reasoning. An explicit provider rejection of the effort tries
-the remaining supported values in descending order. Hosting, ticket storage
-and Discord remain synthetic. The sub2api path is live-tested by the golden eval;
-the official chat path remains construction-tested only; step 9 uses official OpenAI for embeddings only.
+`MODEL_PROVIDER` 預設為 `sub2api`，使用 `SUB2API_API_KEY`。使用官方 Responses API 時，設為 `openai` 並提供 `OPENAI_API_KEY`。`MODEL_ID` 預設為 `gpt-6-luna`。Luna 使用 Fast tier 與 `max` 推理強度，若供應商明確拒絕該強度，才依序嘗試支援的較低值。官方聊天 API 路徑以建構測試驗證。
 
-## DECISIONS
+## 代理執行與證據檢查
 
-- Pin `ai` to **7.0.164** and `@ai-sdk/openai` to **4.0.110**, preserving the
-  interrupted implementation's compatible SDK 7/provider pairing. Use the
-  Responses API for the requested GPT model; never silently fall back to another
-  provider, model or protocol. Temperature **0.2**, **10** steps, serial tool
-  execution, zero model retries, 60-second turn and 10-second Core request limits.
-- Require host authentication, ticket/channel binding and fresh lifecycle checks.
-  Model/chat input never selects identity or resources. Recheck before each Core
-  request and after reads; Core independently enforces authorization.
-- Use a SHA-256 filename over trusted guild + ticket/thread ID + actor for history
-  isolation. Persist only user/final assistant text, at most 40 messages with
-  6,000 characters each; do not persist capsules or tool traces. Known runtime
-  keys and the ticket capsule are scrubbed. Files/directories request modes
-  0600/0700; atomic replacement plus a cross-process lock fails closed on
-  contention. An abandoned lock needs operator removal after confirming no turn
-  is active. This is a single-host interim store, without DB/Redis/queue.
-- Require fresh KB retrieval each turn. The default offline lexical gate accepts passages
-  with at least 0.2 lexical query coverage, or the best returned passage at
-  0.1 (English tokens / Chinese bigrams). The optional semantic mode below replaces lexical admission.
-  The draft must use exact `[source:start-end]` labels for admitted ranges and can paraphrase the evidence.
-  A separate `gpt-6.1-sol` review checks that all material claims have support in the cited passages or verified account reads,
-  and that applicable steps and qualifications are present. Review runs inside the same turn deadline.
-  Missing or irrelevant evidence, invalid tools, failed review, missing citations or step exhaustion lead to staff handoff.
-  Account-only requests also require KB evidence. The prompt requests the customer's language.
-  deterministic handoff text supports Chinese (Han detected) and English.
-- Retain the existing synthetic harness defaults for baseline tests. Optional
-  synthetic invoice/log ports let the new tests verify successful reads and
-  wrong-owner denial without changing the OpenClaw plugin or adding live adapters.
+- 使用 `ai` 7.0.172 與 `@ai-sdk/openai` 4.0.110。temperature 為 0.2，最多 10 步，工具循序執行，模型請求的 SDK 重試次數設為 0。每輪最多 60 秒，Core 請求最多 10 秒。
+- 驗證呼叫端、客服單與頻道。每次 Core 請求前及查詢結果釋出前，重新檢查當前資格。
+- 使用可信任的伺服器、頻道及使用者 ID 產生 SHA-256 對話檔名。只保留客戶與助理的最終文字，最多 40 則，每則最多 6,000 字元。已知金鑰及客服單憑證會遮蔽，檔案與目錄分別要求 `0600` 和 `0700` 權限。
+- 對話以原子替換寫入，競爭時以跨程序鎖拒絕並行寫入。若有未釋放的鎖檔，由操作者先確認沒有執行中的對話再移除。此儲存方式適用於單台主機。
+- 每輪重新搜尋知識庫。離線詞彙檢查接受查詢重疊率至少 0.20 的段落，或重疊率至少 0.10 的最佳段落。中英文分別使用中文字詞及英文詞彙。啟用語意檢查時改用相關度門檻。
+- 草稿引用已採用的段落，最終引用採 `[來源:起始行-結束行]`。獨立的 `gpt-6.1-sol` 審閱器在同一輪期限內核對重要陳述、必要步驟與限制，證據來自引用段落及已驗證帳戶查詢。證據不足、工具輸入不合法、審閱失敗或步數用盡時請客服人員協助。
 
-The referenced `/tmp/codex-step2-resume-prompt.md` was absent after the runtime
-restart. Implementation was checked against the supplied finish checklist and
-repository security/architecture decisions; its unavailable contents could not
-be independently verified.
+模型產生的回覆遵循客戶語言，程式固定的草稿補充與人工協助訊息使用繁體中文。測試涵蓋擁有者與跨客戶拒絕、引用及人工接手。 [Vercel 代理回歸測試](../../scripts/test/vercel-agent.test.ts)
 
-## Comparison with the OpenClaw baseline
+## 語意搜尋
 
-These are offline wiring/security checks, not a measured model-quality contest.
-Both paths use the same synthetic harness and Core authorization boundary.
+聊天模型與嵌入向量可分開設定。語意搜尋設定 `EMBEDDING_PROVIDER=openai` 與 `EMBEDDING_MODEL=text-embedding-3-small`，使用環境中的官方 OpenAI 金鑰，請求 `https://api.openai.com/v1/embeddings`。離線模擬使用詞彙搜尋。已啟用語意檢查時，語意請求失敗會停止該次語意採用。
 
-| Mock scenario | Existing OpenClaw baseline | New Vercel loop |
-| --- | --- | --- |
-| Own status | Existing tool-to-Core read tests | Mock model calls status through Core |
-| Cross-customer selector | Core rejects service B for actor A | Host-selection mismatch and wrong-owner invoice release no record |
-| KB evidence | Existing knowledge tool tests | Exact excerpt/citation gate; empty or irrelevant retrieval triggers handoff |
-| Ticket injection / writes | Existing security tests constrain Core operations; baseline includes gated restart | Only four T0 reads; malicious write/foreign selector calls cannot dispatch |
-| Same-ticket continuation | Existing native session/context tests | Two independently constructed runners round-trip local dialogue |
-| Handoff | Existing ticket lifecycle checks | Application invokes the same Core lifecycle and stops tool generation |
-
-The baseline has broader tools, including gated restart, resources and files;
-this loop intentionally cannot execute those scenarios. `pnpm eval:mock` keeps
-its existing baseline suite and does not silently change the comparison target.
-New loop coverage is in `scripts/test/vercel-agent.test.ts` under `pnpm test`.
-
-## Before real tickets
-
-Still required: a bilingual golden set and measured quality/cost/latency comparison,
-Langfuse tracing with safe redaction/retention, a durable approval queue/workflow
-before any writes, authenticated production host/selection and lifecycle adapters,
-verified model gateway compatibility, real provider adapters for invoice/redacted
-logs, and operational history retention/encryption/lock recovery. Arbitrary user
-text can contain secrets not known to the scrubber: local history is private
-customer data and needs a production privacy design. No golden set, tracing,
-approval queue, new database, live Discord integration or write capability is
-implemented in this step.
-
-## Golden-set evaluation (step 3)
-
-`GOLDEN_LIVE_MODEL=1 pnpm eval:golden --limit 10` runs an explicitly opted-in
-live-model evaluation through the unchanged runner and synthetic Core. A reviewed
-Markdown KB and an environment API key are required. See the [measurement report](../../docs/evals/golden-set-step3.md)
-for input isolation, strict lexical scoring, observability limits, per-category
-coverage and the currently blocked smoke/full runs. Offline correctness is not
-seven-day true resolution; this harness does not enable production delivery.
-
-## Semantic retrieval (step 9)
-
-Chat and embedding configuration are independent. The comparable live eval uses
-`MODEL_PROVIDER=sub2api MODEL_ID=gpt-6-luna` and the wrapper below for chat.
-Embeddings use `EMBEDDING_PROVIDER=openai EMBEDDING_MODEL=text-embedding-3-small`
-and **the official OpenAI key from the environment**, only against
-`https://api.openai.com/v1/embeddings`. Future builds/runs require
-`OPENAI_API_KEY` in the process environment; never put it in a file. Embeddings
-are opt-in; existing offline mocks retain lexical retrieval. No automatic
-fallback from a failed semantic request to permissive lexical admission exists.
-
-After changing `knowledge/`, rebuild the ignored content-fingerprinted index:
+更新 `knowledge/` 後，可重新建置包含內容指紋的 Git 忽略索引。
 
 ```sh
 pnpm build
 EMBEDDING_PROVIDER=openai EMBEDDING_MODEL=text-embedding-3-small node --import tsx scripts/build-kb-index.ts
-EMBEDDING_PROVIDER=openai EMBEDDING_MODEL=text-embedding-3-small node --import tsx scripts/calibrate-kb-retrieval.ts
-MODEL_PROVIDER=sub2api MODEL_ID=gpt-6-luna GOLDEN_LIVE_MODEL=1 EMBEDDING_PROVIDER=openai EMBEDDING_MODEL=text-embedding-3-small /home/hatch/workspace/run-with-sub2api-key.sh pnpm eval:golden --limit 10
 ```
 
-The build embeds canonical returned excerpts (title + heading + up to 800 excerpt
-characters), batches 32 passages per request, and stores vectors in
-`.kb-index/passages.json` (override `KB_INDEX_PATH`). Loading rejects a changed
-corpus/model or invalid vectors. The Core knowledge adapter implements the same
-domain port; no business logic calls a provider HTTP client. Rank is cosine plus
-`0.02 / (lexical rank + 1)` for the lexical top eight. The agent's host-supplied
-semantic relevance port admits returned passages only at cosine **0.40** against
-the original customer prompt, independently of the model's search wording. Semantic search itself uses the first
-300 characters of that original prompt and returns eight candidates, avoiding
-model query drift before admission; admission scores the full prompt.
-Only exact returned excerpts can be admitted; unknown passages score -1.
+索引預設為 `.kb-index/passages.json`，可用 `KB_INDEX_PATH` 指定。建置時每批最多 32 個段落，段落包含標題和最多 800 字元摘要。語意搜尋以原始客戶訊息前 300 字元選出八個候選段落，採用門檻為與完整原始問題的餘弦相似度 0.40。載入時核對語料指紋、模型與向量有效性。 [OpenAI 嵌入向量指南](https://developers.openai.com/api/docs/guides/embeddings) · [知識庫指南](../../docs/support-knowledge.md)
 
-The checked-in calibration script projects the golden data to IDs and customer
-problems only; it never uses expected points or staff answers. Six unrelated
-controls and manual inspection of customer-problem/passage pairs set the
-threshold. This is an empirical relevance heuristic, not a semantic proof of an
-answer or account authority. Vague/in-domain-but-unsupported questions can still
-match generic documentation. Exact excerpt/citation checks, no writes, fresh
-ownership checks, tool validation and deterministic handoff continue to apply.
+## 評測
 
-Official API reference: [OpenAI embeddings guide](https://developers.openai.com/api/docs/guides/embeddings). The account probe, rather than documentation alone, established model access.
+`GOLDEN_LIVE_MODEL=1 pnpm eval:golden --limit 10` 使用設定的真實模型、經審閱的 Markdown 及合成 Core 資料。測試資料隔離、評分、各類別覆蓋與已知限制見歷次實驗紀錄。 [客服案例評測](../../docs/evals/golden-set-step3.md)

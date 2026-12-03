@@ -10,10 +10,10 @@ This repository is the foundation for an AI-assisted hosting support platform. I
 - `packages/contracts`: pure TypeBox schemas and domain types; no I/O.
 - `packages/whmcs`: future WHMCS adapter boundary; no endpoint guesses.
 - `packages/pterodactyl`: future Pterodactyl adapter boundary; no endpoint guesses.
-- `packages/openclaw-plugin`: future agent adapter; it must call Support Core.
+- `packages/agent-loop` 以 Vercel AI SDK 編排客服工具，所有工具操作均透過 Support Core。
 - `docs`: architecture, security invariants, integration questions, and decisions.
 
-Business logic must depend on domain ports, never directly on provider HTTP clients. Do not bypass ports. OpenClaw is not an authorization boundary and must never receive raw WHMCS/Pterodactyl administrative API access. Never trust model-provided customer IDs, service ownership, or server UUID ownership. Do not introduce a database, Redis, or a queue without a documented architecture decision.
+Business logic must depend on domain ports, never directly on provider HTTP clients. Do not bypass ports. Vercel AI SDK 代理只能透過 Support Core 存取客服工具，無權直接呼叫 WHMCS 或 Pterodactyl 管理 API。 Never trust model-provided customer IDs, service ownership, or server UUID ownership. Do not introduce a database, Redis, or a queue without a documented architecture decision.
 
 ## Commands
 
@@ -35,8 +35,8 @@ Read this first if you are picking this project up. It records where the work st
 ### Where this stands
 
 - Branch: `feat/vercel-ai-sdk-step1` (pushed; main is still the pre-agent-loop state).
-- Repo: `github.com/apple050620312/SupportAIAgent` (public since 2026-11-23; formerly `Coffee-Host/OpenClawHostingSupport`, private).
-- Agent layer swapped from the OpenClaw plugin to Vercel AI SDK (`packages/agent-loop`, ToolLoopAgent): only 4 T0 read-only tools through Support Core (KB search, own-server status, redacted logs, own-invoice read), temp 0.2, 10-step cap, file-based JSON session history keyed by Discord thread ID. The `openclaw-plugin` package still exists but is no longer the agent loop. Support Core is untouched and remains the final authorization boundary.
+- 公開儲存庫為 `github.com/apple050620312/SupportAIAgent`，於 2026-11-23 公開。
+- 代理層使用 Vercel AI SDK 的 `ToolLoopAgent`，經 Support Core 使用四項 T0 唯讀工具。temperature 為 0.2，每輪最多 10 步，對話依客服單的可信任脈絡隔離。Support Core 是最終授權邊界。
 - Risk tiers: T0 read auto / T1 restart gated + confirmation + rate limit / T2 reinstall & refund need single-use exact-transaction human approval / T3 cross-customer and credential rotation never exposed.
 
 ### Honest numbers

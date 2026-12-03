@@ -47,44 +47,30 @@
 - WHMCS 與 Pterodactyl 憑證由舊 bot 直接讀取，沒有 Support Core 的 provider port boundary。錯誤回應與內容處理也沒有目前 adapter 的嚴格 schema、大小限制及靜態錯誤投影。
 - 模型可提出檔案寫入、移動、startup 修改、重裝和 Console 電源操作。按鈕確認只是在 Discord UI 層，沒有把操作重新綁定到 Core 的 ownership、ticket revision 或 staff takeover 狀態。
 - Console 流程可自動 stop/start 伺服器；reinstall 後還會繼續透過 Console 等待結果。這些行為不能直接暴露給新 Harness。
-- `developer.py` 的 owner-only `exec` 是任意 Python 執行能力，不能進入 OpenClaw 或 Support Core。
+- `developer.py` 的 owner-only `exec` 是任意 Python 執行能力，未納入 SupportAIAgent 的工具範圍。
 - `PteroAI.chat` 會把例外文字直接送到 Discord，且把模型提出的函式呼叫摘要顯示在訊息中；沒有目前流程的 raw error、token、media、async side effect 與最終回覆驗證。
 - `Request.whmcs_request` 將所有 WHMCS `result=error` 摺疊成空結果，可能把認證失敗或上游錯誤誤判成沒有客戶。這是新 resolver 必須避免的行為。
 - archive 的環境範例曾包含 token-like 歷史值。該值沒有被複製或使用；任何曾經暴露的舊憑證都應在環境外輪替。
 
 ## 與目前 SupportAIAgent 的比較
 
-| 能力 | PteroAI | 目前 OpenClaw 版本 | 判定 |
-| --- | --- | --- | --- |
-| Discord → WHMCS 身分 | 直接在 bot 內查詢，且有任意 `uid` 風險 | trusted ticket capsule → Core → WHMCS adapter | OpenClaw 取代 |
-| 服務 ownership | Pterodactyl ID 進入 AI 物件後直接使用 | Core 每次依 actor 重查服務並核對 ownership | OpenClaw 取代 |
-| 伺服器 status/resources | 直接用 client key | Core provider port，最小 DTO、嚴格 schema | OpenClaw 取代 |
-| 低風險恢復 | Console 會自動 stop/start | `restart_my_server` 先驗證 ownership、狀態及頻率，再重新查詢 | OpenClaw 取代 |
-| ticket lifecycle | in-memory active identifier，缺少 CAS 及 takeover binding | 原 bot shared model、revision gate、撤銷 admission、人工接手中止 | OpenClaw 取代 |
-| Agent runtime | bot 直接呼叫模型 API | OpenClaw 2026.9.8 native plugin、固定八工具 allowlist | OpenClaw 取代 |
-| handoff | 沒有 Support Core 的交班邊界 | `handoff_to_staff`、固定摘要、人工接手後靜音 | OpenClaw 取代 |
-| 檔案讀寫 | 有 | 目前沒有 | 有意保留為後續安全設計 |
-| startup 修改 | 有 | 目前沒有 | 有意保留為後續安全設計 |
-| suspend/unsuspend、reinstall、電源操作 | 有 | 目前沒有 | 有意保留為後續需批准的寫入能力 |
-| PayUNi、developer、一般 bot 指令 | 有部分獨立功能 | 不屬於 Support Agent 範圍 | 不宣稱取代 |
+| 能力 | PteroAI | SupportAIAgent |
+| --- | --- | --- |
+| Discord → WHMCS 身分 | 在 bot 內查詢，部分流程接受任意 `uid` | 已驗證開單事件與客服單簽章憑證，由 Core 解析身分 |
+| 服務歸屬 | Pterodactyl ID 傳給 AI 物件後直接使用 | Core 按可信任使用者查服務並重新驗證歸屬 |
+| 伺服器狀態與資源 | 直接使用 Client API key | 試行用唯讀工具查核已選定的自有伺服器狀態 |
+| 低風險恢復 | Console 可自動停止及啟動伺服器 | Core 有需確認及頻率限制的重啟原型，草稿模式不執行 |
+| 客服單生命週期 | 記憶體內的作用中識別碼 | 觀察器查核 Discord 開單、權限與關閉狀態，再驗證討論串成員 |
+| 代理執行 | bot 直接呼叫模型 API | Vercel AI SDK `ToolLoopAgent` 經 Core 使用四項 T0 工具 |
+| 人工接手 | 由既有 bot 互動處理 | 草稿在私人討論串交由客服人員審閱及自行回覆 |
+| 檔案、啟動設定、電源、重裝、暫停 | 舊程式有相關流程 | Core 離線原型及核准契約，實際操作仍待獨立接入與驗證 |
+| PayUNi、開發者與一般 bot 指令 | 有其他獨立功能 | 由原有工具維護 |
 
-## Supersession 判定
+## 移轉範圍
 
-目前版本已經可以取代 PteroAI 的「客服 AI 身分解析、服務查詢、伺服器唯讀診斷、低風險 restart、OpenClaw 執行及人工交班」路徑，而且安全邊界更強。PteroAI 不應與新的 Support Agent 同時處理同一個客服單。
+現行草稿試行涵蓋身分、資源歸屬、知識庫與唯讀診斷。實際日誌及帳單來源還待接入。寫入能力須依個別操作驗證需求、權限、人工核准、查核操作結果和收據。 [Core 操作原型](pteroai-high-risk-capabilities.md) · [PteroAI 能力盤點紀錄](../evals/pteroai-capability-audit.md)
 
-這不是宣稱目前已經取代 PteroAI 的所有伺服器寫入能力。若商業需求仍包含檔案編輯、startup 修改、重裝、停止或終止等操作，必須另立寫入能力設計，至少需要：
-
-1. Core 內的明確 provider mutation port
-2. 依已驗證客戶與服務建立的 operation policy
-3. 每次操作的 staff 或客戶 approval，以及不可重放的 revision/nonce
-4. dry-run、輸入大小與路徑限制、結果驗證及失敗交班
-5. 與 Discord handoff、audit、bounded restart 及 uncertain delivery 一致的 receipt 設計
-
-在這些條件完成前，OpenClaw 以唯讀診斷、bounded restart 加交班取代 PteroAI 的客服入口，是目前可以安全上線驗證的範圍。
-
-## 移轉方式
-
-1. 先在隔離環境完成 [Ticket Bot 與 OpenClaw 測試](../testing-ticket-openclaw.md)。
-2. 確認 OpenClaw 的 owner-derived ticket ingress、WHMCS identity、Pterodactyl mapping 與人工 takeover。
-3. 將 PteroAI 的客服互動入口停用或移出該測試客服單，避免兩個 AI 同時回覆。
-4. 只有在人工測試通過並完成寫入能力的安全設計後，才評估逐項移轉高風險功能。
+1. 在隔離環境驗證 Vercel AI SDK 代理與 Discord 草稿流程。 [Discord 草稿試行](../testing-ticket-shadow.md)
+2. 核對開單身分、WHMCS 客戶、Pterodactyl 對應及退出觀察的行為。
+3. 移除同一試行客服單的 PteroAI 自動回覆入口，避免重複回覆。
+4. 先完成人工測試和獨立的寫入授權設計，再逐項評估高風險操作。

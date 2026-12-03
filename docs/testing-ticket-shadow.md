@@ -90,4 +90,4 @@ Vercel AI SDK 代理透過 Core 取得共用知識和已驗證的伺服器狀態
 
 ## 原版 bot 測試入口
 
-`pnpm start:ticket-support` 提供原版 CoffeeBot 的手動測試入口，會載入原 bot 的 token 與 Mongoose 模型。現行試行使用上方的 systemd 服務。 [原版 bot 啟動器](../scripts/run-ticket-support.ts)
+`pnpm start:ticket-support` 提供原版 CoffeeBot 的手動測試入口，會載入原 bot 的 token 與 Mongoose 模型。現行試行使用上方的 systemd 服務。 [原版 bot 隔離測試指南](testing-ticket-baseline.md)

@@ -1,8 +1,8 @@
 # 唯讀客服原型測試
 
-目標環境是 WHMCS 9.0.9 和 Pterodactyl 1.15.1，目前沒有對它們發出真實請求。
+這份指南的目標環境為 WHMCS 9.0.9 與 Pterodactyl 1.15.1。
 
-依 `docs/previus-chatgpt-conversation.md` 的主軸，能獨立開發的唯讀元件已串成離線原型。接下來需要人工核對真實環境，再決定是否啟用。客服單機器人、WHMCS 與 Pterodactyl 的外部專案都沒有被修改。
+先以合成資料驗證唯讀流程，再由操作者核對實際供應商契約和 Discord 權限。
 
 ## 先看離線展示
 
@@ -11,7 +11,7 @@ corepack pnpm demo:mock
 corepack pnpm eval:mock
 ```
 
-展示會透過真正的工具封裝與 Support Core 路由，查詢 mock 的客戶、服務及伺服器。最後測試人工接手後停止回覆。全部使用合成資料與注入的 mock，不使用網路、Discord bot、OpenClaw 或模型。
+展示透過工具封裝與 Support Core 路由查詢合成的客戶、服務及伺服器，並測試人工接手後阻止投遞。所有供應商及 Discord 事件都以離線模擬提供。
 
 Evals 是程式流程與安全規則的回歸測試，不是 LLM 任務成功率、延遲或成本的實驗結果。正式的 Harness 比較仍需實際模型與客服單測試環境。
 
@@ -57,30 +57,17 @@ corepack pnpm probe:read-only
 
 請回傳遮蔽表格，並在本機確認實際測試客戶、服務與 panel server 確實是同一條關係。即使探測成功，也不能據此認定所有資料都唯一或權限都正確。
 
-## 第三關 客服單與 Harness
+## 第三關 Discord 草稿流程
 
-這一關使用隔離測試 guild 與客服單，不直接改正式 Ticket Bot。
+在隔離測試伺服器或獲授權的試行範圍驗證 Discord 觀察器。模型由 Vercel AI SDK 執行，只取得四項 T0 工具。客服人員於私人討論串審閱草稿。 [Discord 草稿試行](testing-ticket-shadow.md)
 
-`packages/ticket-bridge` 已提供身分 context、等待客戶、交班、人工接手與關閉的流程。接到既有機器人時，操作者需提供它的實際 state 與 messenger adapter，並核對這些條件
+`packages/ticket-bridge` 處理客服單脈絡、人工接手及生命週期。客服單的建立者、伺服器及頻道來自已驗證的 Discord 事件與客服單資料。觀察器會在生成與發佈前核對是否仍具資格。用於客戶投遞的介接器須以 `TicketStore.compareAndSet`、`TicketMessenger.sendIfCurrent` 等介面在狀態變更與發送之間進行序列化核對。
 
-- context 的 owner、guild 和 channel 都來自已驗證的 Discord 事件及客服單資料，不是模型輸入
-- staff 接手與關閉之前，由機器人檢查真正的 Discord 角色權限
-- `TicketStore.compareAndSet` 使用真正的 revision 做原子更新
-- `TicketMessenger.sendIfCurrent` 與接手、關閉共用該客服單的序列化邊界，避免生成中途接手後仍發送回覆
-- `send` 核對預期 HUMAN_NEEDED revision，在既有客服單資料保存每個 handoff chunk 的 receipt，重試時不重複發送，generated text 禁止 mentions
-- Core 的 `TicketAccessProvider` 每次讀取真正的客服單 state，不能用 demo 的 Map 代替
+憑證由 `TicketContextTokens` 簽發。正式簽章金鑰至少 32 個隨機位元組，保留在可信任 bot 與 Core。憑證透過受保護的程式傳輸層送往 Core，請勿將金鑰或憑證放進提示詞、工具參數、URL 或日誌。
 
-這些 host-specific adapter 不能從只讀壓縮檔推定正式部署行為。現有的 typed bridge 與離線假實作提供可接入的合約。它們不是正式 Discord SDK 串接或 durable delivery 的保證。
+`packages/support-tools` 提供離線測試用的 `createHostingTools`，透過模擬資料驗證服務、知識庫、受限重啟與人工接手。Core 一律重新核對資源歸屬、操作狀態與權限。原版 bot 的共享資料模型方案仍可隔離測試。 [原版 bot 隔離測試](testing-ticket-baseline.md) · [客服單調查](integrations/ticket-bot.md)
 
-封存程式的 schema 與 close/reopen 路徑已核對。依操作者保持原檔的指示，已實作單程序 overlay 與 shared-model mutation/send gate。請先看 [客服單調查](integrations/ticket-bot.md) 與 [實際接入測試指南](testing-ticket-openclaw.md)，不要把 `closed` 或 `claimedBy` 單獨視為足夠的 AI 授權。
-
-Context 簽發使用 `TicketContextTokens`。正式 key 至少 32 個隨機 bytes，保留在可信 bot 與 Core，工具封裝只取得短效 capsule。不要把 key 或 capsule 放進提示詞、模型工具參數、URL 或日誌。
-
-`createHostingTools` / `hostingToolFactory` 已提供六個唯讀查詢、一個受限的 `restart_my_server` 與交班工具。重啟只能使用 Core 驗證過的服務 selector，並由 Core 重新確認 ownership、狀態及頻率；設定 `TICKET_HUMAN_IDLE_MS` 後，人工接手期間的客戶追問會等待最新 staff 活動逾時才恢復 AI。OpenClaw 已選定並固定 2026.9.8，native entry/manifest、Gateway-authenticated turn route 與 `toolBindings` 接線均已實作。未知 binding 沒有工具，Core 仍驗證 signed capsule 與 ticket state。尚未安裝或實際執行 Gateway，mock 不代表 native 相容性測試通過，不能猜 sender 或 session key 的權限。
-
-依主軸比較 Harness 時，使用相同客服案例與 tool factory，評估工具執行、交班品質、接手靜默、脈絡隔離、延遲、成本及部署複雜度。不要因另一個 Harness 宣稱有 session 隔離，就跳過 Core 的客戶所有權檢查。
-
-案例、合成 fixture 條件與結果欄位見 [Harness 比較案例](harness-evaluation.md)。尚未執行模型比較，不將 deterministic eval 的結果填入人工實驗表。
+可用相同合成案例比較草稿內容、交班品質、脈絡隔離、延遲與成本。流程回歸測試與模型品質實驗分別記錄。 [評估案例](harness-evaluation.md)
 
 ## 測試通過的條件
 
@@ -89,6 +76,6 @@ Context 簽發使用 `TicketContextTokens`。正式 key 至少 32 個隨機 byte
 3. A 客戶無法選到 B 客戶服務，provider 失敗時不繼續查伺服器
 4. 人工接手、關閉及 context 過期立即阻止後續客戶操作，生成中的回覆也無法送出
 5. 交班投遞失敗可安全重試，沒有跨客服單傳送、重複通知或模型指定 mentions
-6. 真正 host 的工具註冊、簽發與 state adapter 經隔離環境測試，再決定最終 Harness
+6. 觀察器開單驗證、草稿審閱權限及重新啟動後的行為有隔離環境測試紀錄
 
 這些結果審查後才決定 ADR 0003 與正式啟用。Order Agent、退款、終止、console、檔案及 startup 寫入仍不屬於目前範圍；重啟是唯一已加入的低風險受限操作，仍需真實權限與結果驗證。

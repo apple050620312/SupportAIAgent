@@ -1,362 +1,97 @@
-# WHMCS Discord Link Integration
+# WHMCS Discord 綁定介接
 
-## Investigation status
+本次調查查看 `AndrezzzLinkDiscord` 1.7 及 Ticket Bot、PteroAI 封存程式。addon 的 `AndrezzzLinkDiscord.php`、`functions.php`、`hooks.php`、`public.php` 與 `hooks/` 事件處理器均以 ionCube 編碼。可讀範圍包含 `whmcs.json`、Smarty 範本、第三方程式庫與原版 ZIP 的說明。下列契約以可讀資料、供應商說明及合成測試為依據，實際回應仍須人工驗證。
 
-This investigation inspected the supplied `AndrezzzLinkDiscord` version 1.7 source tree and the supplied Ticket Bot and PteroAI source archives. The addon implementation is not available as readable PHP: `AndrezzzLinkDiscord.php`, `functions.php`, `hooks.php`, `public.php`, and every event hook under `hooks/` are ionCube-encoded. The readable addon material is limited to `whmcs.json`, Smarty templates, and third-party vendor code.
+## 可核對的 addon 行為
 
-The internal projects reveal the external lookup contract their consumers rely on, but not the addon's storage schema, lookup implementation, cardinality, lifecycle semantics, or complete failure behavior. The subsequently inspected original version 1.7 ZIP also supplies the vendor's custom WHMCS API files and Discord backend. This document separates readable-source facts, vendor claims, and recommendations. A provisional mock-tested read-only adapter now exists, but is not wired into startup or approved as a production identity authority. No live WHMCS requests have been made during its implementation.
+- `whmcs.json` 稱此套件可綁定 WHMCS 客戶與 Discord，列出用 Discord ID 查詢、編輯、解除綁定與 Backend API。
+- `templates/admin-clientsummary.tpl` 接收目前客戶的單一 `discordID` 及 `discordInfo`，顯示身分與編輯、解除綁定操作。
+- `templates/linked.tpl` 顯示單一 Discord 身分的 `id`、使用者名稱、discriminator 及頭像，並可顯示通知偏好設定。
+- `templates/base.tpl` 將 `Edit client` 與 `Unlink client` 送至 `addonmodules.php?module=AndrezzzLinkDiscord&ajax=1&action=...`。編輯送出 `clientID` 及 `discordID`，解綁送出 `clientID`。Discord ID 在表單中是十進位文字。
+- `templates/admin.tpl` 提供 `Relink All Clients`。伺服器端可能包含身分組同步，確切操作需另行查證。
 
-## Current addon behavior
+因主要 PHP 程式經編碼，OAuth、綁定回呼、資料庫讀寫、狀態與錯誤處理、Discord bot 呼叫仍無可讀證據。
 
-### Verified from readable source
+## 既有呼叫契約
 
-- `whmcs.json` identifies the package as Andrezzz Link Discord and describes it as linking a WHMCS client account with Discord. The addon and template headers identify version 1.7.
-- The metadata advertises client lookup by Discord ID, editing and deleting a linked client, and a "Backend API".
-- `templates/admin-clientsummary.tpl` receives a single `discordID` and a single `discordInfo` value for the displayed WHMCS client. It renders that identity and exposes edit and unlink actions.
-- `templates/linked.tpl` renders one Discord identity with an `id`, username, discriminator, and avatar for the current client-area view. It also optionally allows the client to change a notification preference.
-- `templates/base.tpl` posts admin UI actions named `Edit client` and `Unlink client` to `addonmodules.php?module=AndrezzzLinkDiscord&ajax=1&action=...`. Editing submits both `clientID` and `discordID`; unlinking submits `clientID`.
-- The edit dialog treats the Discord ID as browser form text and shows the example `1014159062302195792`, which has the shape of a decimal Discord snowflake. This verifies only the UI input shape, not validation or database representation.
-- `templates/admin.tpl` exposes a `Relink All Clients` admin action. Its server-side meaning cannot be verified; it may concern Discord role synchronization rather than identity replacement.
-
-### Not verified
-
-The encoded PHP prevents tracing OAuth/link callbacks, database reads and writes, WHMCS client lookup, status checks, error handling, or Discord bot calls. Template variable names and feature descriptions are not sufficient evidence for those behaviors.
-
-## Existing internal integrations
-
-### Verified shared external contract
-
-Both internal projects call the WHMCS external API endpoint `/includes/api.php` over HTTPS with:
-
-- `action=GetClientID`;
-- `discordid=<Discord user ID>`;
-- `identifier=<WHMCS API identifier>`;
-- `secret=<WHMCS API secret>`;
-- `responsetype=json`.
-
-Both consumers expect the JSON response to contain `clientid`. Ticket Bot additionally checks `result === "success"` in two paths. The original vendor ZIP supplies `WHMCS EXTRA/includes/api/getclientid.php` and `getclientdiscordid.php`; its root `README.md` explicitly advertises both lookup directions. This verifies vendor provenance of the custom action. The supplied PHP files are ionCube-encoded, so their resolver behavior remains unknown.
-
-The verified consumer flow is:
+Ticket Bot 與 PteroAI 透過 HTTPS 呼叫 WHMCS 的 `/includes/api.php`，提供 `action=GetClientID`、`discordid`、`identifier`、`secret` 及 `responsetype=json`。兩者都讀取回傳的 `clientid`，Ticket Bot 的兩個入口另檢查 `result === "success"`。原廠 ZIP 的 `WHMCS EXTRA/includes/api/` 提供 `getclientid.php` 與 `getclientdiscordid.php`，根目錄說明記載兩種查詢方向。伺服器端實作仍以 ionCube 編碼。
 
 ```text
-trusted Discord event user ID
-  -> POST /includes/api.php action=GetClientID, discordid=<ID>
-  -> JSON { result, clientid, ...unknown fields }
-  -> standard WHMCS API calls using the returned clientid
+已驗證的 Discord 使用者 ID
+  → POST /includes/api.php action=GetClientID, discordid=<ID>
+  → JSON { result, clientid, ... }
+  → 以回傳的 clientid 呼叫標準 WHMCS API
 ```
-
-No observed resolver request supplies a WHMCS client ID. The client ID is response data and becomes input only to subsequent WHMCS calls.
 
 ### Ticket Bot
 
-#### Facts observed from code
-
-- `src/api.js`, exported `get(action, params)`, performs an Axios `POST` with a null body. It places the action, `responsetype`, WHMCS API credentials, and operation parameters in the URL query parameters.
-- `src/config.js` contains the WHMCS API URI and credentials directly in the supplied source file. It also contains other embedded credentials. Values are intentionally not reproduced here.
-- `src/buttons/ticket/cat/service.js`, exported `menu`, resolves `interaction.user.id`, extracts `res.data.clientid`, then calls `GetClientsProducts` with that client ID.
-- `src/buttons/ticket/cat/billing/index.js`, exported `run`, resolves `interaction.user.id` and denies the billing workflow unless `result` is `success`. Its exported `menu` resolves the same actor again before listing products or invoices.
-- `src/buttons/ticket/cat/billing/inquiry.js` and `pay.js`, exported `menu` functions, resolve `interaction.user.id` before calling `GetInvoices`.
-- `src/buttons/ticket/open/general.js`, exported `run`, resolves `interaction.user.id`; on `result === "success"`, it calls `GetClientsDetails` with the returned `clientid` and places the customer's full name and an admin link in the staff ticket channel.
-- The interaction router in `src/events/interactions.js` catches thrown handler errors and logs them. It does not translate resolver failures into stable domain outcomes.
-
-The Discord identifier is always taken from the authenticated Discord interaction actor in the observed resolver calls. The Ticket Bot does not pass a caller-selected WHMCS client ID to `GetClientID`.
-
-#### Observed failure behavior
-
-- The billing entry point treats any response whose `result` is not `success` as “not linked.” It does not distinguish an invalid Discord ID, authentication failure, addon error, or upstream failure.
-- The general ticket path simply omits customer details when `result` is not `success`.
-- Most service and billing subflows extract `clientid` without checking `result`, then make another WHMCS call. Missing or error responses can therefore become invalid downstream requests or thrown JavaScript errors.
-- Axios transport, parsing, and authentication failures reject the promise. The interaction router logs the error and provides no resolver-specific recovery.
-- Duplicate mappings, missing WHMCS clients, closed/inactive clients, and the exact not-linked response are not handled explicitly.
-
-#### Assessment
-
-**USEFUL ONLY AS REFERENCE.** The working call sites verify the custom action, request field, authentication scheme, and success field. The implementation should not be reused unchanged because credentials are embedded in source and sent in the URL query string, error handling is inconsistent, errors may be logged with request details, and some flows retrieve and display more customer data than identity resolution requires.
+- `src/api.js` 的 `get(action, params)` 使用 Axios POST 和空 body，將 action、憑證與參數放在 URL query。部分憑證來自封存程式的 `src/config.js`。
+- `src/buttons/ticket/cat/service.js` 的 `menu` 先解析 `interaction.user.id`，再用 `res.data.clientid` 查 `GetClientsProducts`。
+- `src/buttons/ticket/cat/billing/index.js` 的 `run` 檢查 `result` 為 `success`。`menu` 重新解析身分，再查產品或帳單。`billing/inquiry.js` 及 `pay.js` 也先解析身分再查 `GetInvoices`。
+- `src/buttons/ticket/open/general.js` 的 `run` 於成功時查 `GetClientsDetails`，將客戶姓名及管理連結送到客服人員頻道。
+- 帳務入口把非成功結果視為未綁定，一般開單略過客戶詳細資料。部分流程直接讀取 `clientid` 後繼續查詢。`src/events/interactions.js` 記錄處理器錯誤，未提供可區分的身分失敗分類。
 
 ### PteroAI
 
-#### Facts observed from code
+- `core/classes.py` 的 `Request.whmcs_request(data)` 從環境取得憑證，以 form POST 送往上述端點。它解析 JSON 並把 `result == "error"` 轉為空物件，未先檢查 HTTP 狀態。
+- `cmds/cmd.py` 的 `Cmd.ai` 使用選填的 `uid` 或 `ctx.author.id`，查到 `clientid` 後列出有效的 Pterodactyl 服務。缺少值時回應原文 `Client not found.`。該 owner-only 函式在首行直接 `return`，封存版的查詢路徑停用。
+- 同樣的空結果也可能來自認證或授權錯誤。網路、非 JSON 及 HTTP 失敗未實作明確分類。若恢復該入口，選填 `uid` 會使操作者能查詢任意 Discord 使用者。
 
-- `core/classes.py`, `Request.whmcs_request(data)`, form-posts to `/includes/api.php`. It adds WHMCS API identifier and secret values loaded from environment variables plus `responsetype=json`.
-- The wrapper parses JSON and converts every response with `result == "error"` to an empty object. It does not check the HTTP status before parsing.
-- `cmds/cmd.py`, `Cmd.ai`, sets `uid` to the optional command argument or `ctx.author.id`, calls `GetClientID`, and reads `clientid`. If absent, it replies `Client not found.`; otherwise it calls `GetClientsProducts` and filters for active Pterodactyl services.
-- `Cmd.ai` is owner-only, but an unconditional `return` at the first line of the function makes the entire lookup and service workflow unreachable in the supplied source.
-- Because `uid` is an optional command argument, removing the early return would allow the bot owner to resolve an arbitrary Discord user rather than only the invoking actor.
+上述呼叫處可用來核對 action、請求欄位與成功格式。Support Core 採用專用介接器重新處理憑證、資料最小化及錯誤分類。封存程式沒有足以確認部署版本或先後順序的版本資訊。
 
-#### Observed failure behavior
+## GetClientID 暫定唯讀介接器
 
-- Missing `clientid` is reported as `Client not found.`
-- Every WHMCS JSON error, including a possible authentication or authorization failure, is collapsed to the same empty-object result.
-- Network, non-JSON, and HTTP failures are not explicitly translated and can raise exceptions.
-- Duplicate mappings, missing WHMCS clients, closed/inactive clients, and the exact not-linked response are not handled explicitly.
+<a id="provisional-read-only-adapter"></a>
 
-#### Assessment
+`packages/whmcs/src/customer-identity-resolver.ts` 的 `WhmcsCustomerIdentityResolver` 實作 `CustomerIdentityResolver` port。呼叫端從可信任 Discord 事件建立 `ActorContext`，供 `resolveActor(actorContext)` 使用 `actorContext.actor.discordUserId`。執行時由可信任程式提供 `WhmcsAdapterConfig` 所需的 `baseUrl`、`apiIdentifier` 與 `apiSecret`。測試可以注入 fetch。
 
-**UNSAFE FOR NEW SUPPORT CORE.** The transport pattern is cleaner than Ticket Bot because credentials come from environment variables and are sent in the POST body, but the current feature is disabled, conflates all WHMCS errors with “not found,” and permits an operator-supplied Discord ID. Its request pattern is useful evidence; its code and authorization behavior should not be reused.
+- 保留 WHMCS 安裝子目錄，接上 `/includes/api.php`。要求 HTTPS，拒絕 URL 帳密、query、fragment 或把 PHP 端點直接用作安裝根址。
+- 憑證放在 POST body，停用轉址及重試。請求與回應讀取受十秒逾時和 64 KiB 上限約束。
+- 要求成功的 HTTP 狀態、`application/json`、有效 UTF-8 JSON，並僅接受 `result` 為 `success` 且含 `clientid` 的物件。未知欄位會拒絕。
+- `clientid` 接受正的 JavaScript 安全整數或對應十進位字串，拒絕零、前置零、正負號、空白、小數及超範圍值。這是本機原型驗證規則。
+- 只回傳 `{ customerRef: "whmcs:<client ID>" }` 供 Core 使用。綁定缺失、認證、上游及未知形狀目前都回傳已遮蔽的 `WhmcsIdentityResolutionError`，由 Core 對應 `UPSTREAM_UNAVAILABLE`。待驗證未綁定回應後再加入可靠的 `IDENTITY_NOT_LINKED` 對應。
+- `VerifiedWhmcsCustomerResolver` 另以 `GetClientsDetails` 核對客戶存在及 `Active` 狀態。`GetClientID` 回傳單一 ID 仍需獨立驗證綁定唯一性。
 
-### Comparison and recommendation
+Discord snowflake 由 `packages/contracts/src/discord.ts` 驗證，保留 17 至 20 位的十進位字串，只用 `BigInt` 核對 unsigned 64-bit 範圍。合成測試涵蓋請求格式、回應驗證、逾時、資料遮蔽，以及身分失敗時立即停止服務存取。 [供應商合約](read-only-providers.md) · [可信任客服單脈絡](../decisions/0004-trusted-ticket-context.md)
 
-Ticket Bot appears actively wired into Discord interaction handlers; PteroAI's only resolver path is unreachable. The archives do not include reliable version-control history, deployment data, or release metadata, so which project is newer or currently deployed cannot be established responsibly from file timestamps.
+## 手動回應驗證
 
-Both projects use the same WHMCS custom API action and receive the same minimal identity field. PteroAI has better credential placement and transport, while Ticket Bot demonstrates active actor-derived lookup and a `result` success check. Neither has adequate failure classification or ambiguity handling. The custom `GetClientID` API contract is **REUSABLE WITH WRAPPER**, subject to verification of its failure and cardinality semantics; neither client implementation is suitable for direct reuse.
+`scripts/characterize-get-client-id.ts` 在獲授權的測試環境循序發送 `application/x-www-form-urlencoded` POST，不重試。驗證案例包含已綁定、未綁定、格式錯誤、空值、無效認證及缺少認證。有既有測試資料時可選用關閉及停用帳戶案例。無效認證只在記憶體導出測試值，缺少認證案例省略兩個憑證欄位。遠端使用 HTTPS，HTTP 只允許 localhost。 [GetClientID 手動測試](../testing-get-client-id.md)
 
-## Observed GetClientID API contract
-
-### Provisional read-only adapter
-
-**Engineering policy, not an observed response contract.** The operator authorized implementation using the known consumer request contract while deferring live characterization. `packages/whmcs/src/customer-identity-resolver.ts` exports `WhmcsCustomerIdentityResolver`, structurally compatible with Support Core's `CustomerIdentityResolver` port. It depends only on shared contracts, not on Support Core implementation. Production startup and the health-only HTTP surface remain unchanged.
-
-The constructor accepts `WhmcsAdapterConfig` (`baseUrl`, `apiIdentifier`, `apiSecret`). A future trusted composition root must supply runtime credentials; the adapter does not read historical source credentials or environment files automatically. Its optional fetch dependency exists for mocked tests. There is no generic WHMCS command interface.
-
-The only operation is `resolveActor(actorContext)`. It reads `actorContext.actor.discordUserId`, validates it as a canonical string, and form-posts the known GetClientID fields. Model-supplied client selectors are not used. ActorContext itself is not authentication: the future delivery layer must construct it from a verified Discord actor rather than model arguments.
-
-Current safeguards and deliberately conservative assumptions:
-
-- HTTPS only, including local targets; reject URL credentials, query strings, fragments, and a PHP endpoint supplied as the installation base. Preserve an installation subdirectory when appending `/includes/api.php`.
-- Put credentials only in the POST body. Reject redirects, apply a ten-second abort signal covering fetch/body consumption, and never retry.
-- Require a successful HTTP status, `application/json`, valid UTF-8 JSON, and a response no larger than 64 KiB while reading the body.
-- Require an object with exactly `result` and `clientid`, with `result === "success"`. Unknown additional fields, including ambiguity indicators or customer data, fail closed. This strict field allowlist and content-type rule may need adjustment after authorized observation; neither is a verified vendor schema.
-- Accept `clientid` only as a positive safe integer number or canonical positive decimal string no greater than JavaScript's maximum safe integer. Reject zero, signs, whitespace, leading zeroes, fractional values, arrays, and unsafe values. This bound is a local policy, not a discovered WHMCS database type.
-- Return only `{ customerRef: "whmcs:<canonical client ID>" }`. The reference is internal provider output, not an agent-selectable customer input. No display name, status, raw response, or provider credentials leave the adapter.
-- Never return `null`. No-match, authentication errors, addon failures, malformed responses, and unexpected shapes have no verified domain distinction yet. They throw a sanitized `WhmcsIdentityResolutionError`; Support Core's existing error boundary maps it to `UPSTREAM_UNAVAILABLE`, not `IDENTITY_NOT_LINKED`.
-- Errors retain a fixed failure category only, without the upstream exception/cause, request, response body, identifiers, or credentials. Credential fields are private and not exposed by object serialization.
-
-Snowflake validation is now a pure shared function in `packages/contracts/src/discord.ts`, also used by the characterization harness. It preserves strings and uses `BigInt` only for range comparison. The 17-20 digit unsigned-64-bit policy is intentionally conservative and does not describe encoded addon storage.
-
-All adapter fixtures are synthetic. Mock tests verify request construction, success parsing, invalid IDs/configuration, HTTP/auth-shaped/unknown responses, response size and parsing, abort handling, redaction, and that Core stops downstream service access on identity failure. They establish local implementation behavior only.
-
-**Deployment gates remain:** characterize real success/no-match/authentication responses, establish authoritative uniqueness/ambiguity behavior, verify the returned client exists and apply an explicit client-status policy, configure least-privilege runtime credentials, and verify the deployed ActorContext transport. A single returned client ID does not prove uniqueness. A separate `VerifiedWhmcsCustomerResolver` now implements the documented `GetClientsDetails` read and an Active-only prototype policy; the minimal GetClientID candidate itself still proves neither existence nor status. Provider contract evidence and live checks are in [the read-only notes](read-only-providers.md). The signed ticket transport is specified in ADR 0004, but is not wired into normal startup. ADR 0003 remains deferred until manually reviewed evidence supports the identity authority decision.
-
-### Characterization status
-
-Live characterization is still pending. No WHMCS request was made while building the harness, and no response row is documented until an operator runs it against an explicitly authorized environment and manually reviews the sanitized output.
-
-The current manual-test gate and operator steps are documented in [the test guide](../testing-get-client-id.md). Additional read-only provider/route/tool/bridge code is mock-tested; live activation is pending that review. The existence of a mock-tested adapter is not live characterization evidence.
-
-The isolated harness is `scripts/characterize-get-client-id.ts`. Its parsing, request planning, and sanitization logic lives under `scripts/lib/` and is not imported by Support Core or any production package. Only its pure snowflake validator is shared through `packages/contracts`.
-
-### Prepared request contract
-
-The harness is limited to sequential, non-retried `POST` requests to `<WHMCS_BASE_URL>/includes/api.php` using `application/x-www-form-urlencoded`. Authentication and action parameters are placed only in the request body:
-
-- `action=GetClientID`;
-- `discordid=<test Discord snowflake>`;
-- `identifier=<WHMCS API identifier>`, except for the missing-authentication case;
-- `secret=<WHMCS API secret>`, except for the missing-authentication case;
-- `responsetype=json`.
-
-The invalid-authentication case derives a deliberately invalid secret in memory. The harness uses a ten-second timeout, does not retry, rejects redirects, requires HTTPS for remote hosts, and permits plain HTTP only for `localhost`, `127.0.0.1`, or `::1`.
-
-### Operator configuration
-
-Copy `.env.characterization.example` to the Git-ignored `.env.characterization` file and replace every required placeholder:
-
-- `CHARACTERIZATION_ACK=I_HAVE_AUTHORIZATION`;
-- `WHMCS_BASE_URL`;
-- `WHMCS_API_IDENTIFIER`;
-- `WHMCS_API_SECRET`;
-- `TEST_LINKED_DISCORD_ID`;
-- `TEST_UNLINKED_DISCORD_ID`.
-
-`TEST_CLOSED_CLIENT_DISCORD_ID` and `TEST_INACTIVE_CLIENT_DISCORD_ID` are optional and should be set only when safe fixtures already exist. The harness does not generate IDs, enumerate mappings, probe duplicates, or create test data.
-
-Run it manually with:
+從 `.env.characterization.example` 建立 Git 忽略的 `.env.characterization`，填寫安裝網址、憑證、兩個不同的測試 Discord ID 與 `CHARACTERIZATION_ACK=I_HAVE_AUTHORIZATION`。必要設定有缺漏時，在 fetch 前退出。
 
 ```sh
 corepack pnpm build
 corepack pnpm characterize:get-client-id
 ```
 
-Without the exact acknowledgement and complete required configuration, the command exits before reaching `fetch`.
+輸出表格只記錄案例、HTTP 狀態、遮蔽後的 media type、JSON 解析、欄位存在與型別、經遮蔽的 `result`、對 `clientid` 的格式驗證及分類。未知欄位名稱以 `<redacted-field>` 表示。只保存經檢視的遮蔽結果，`characterization-results/` 已由 Git 忽略。正式未綁定、認證失敗和歧義回應須獨立確認後，才決定 ADR 0003。
 
-### Input and output safety
+## 儲存、唯一性與生命週期
 
-Configured test identities must be canonical strings of 17-20 ASCII decimal digits, without signs, decimal points, whitespace, or leading zeroes, and must fit within the unsigned 64-bit snowflake range. Validation uses `BigInt`; Discord IDs are never converted through JavaScript `Number`. The explicit malformed and empty cases bypass this local validation so the authorized endpoint behavior can be observed.
+可讀資料無法確認 Discord ID 存於客戶自訂欄位、addon 資料表、其他 metadata 或外部服務。資料表名稱、欄位型別、索引、外鍵、唯一性約束、通知偏好儲存及安裝、升級與解除安裝行為均待查證。
 
-The stdout table records only:
+供應商 1.4 更新說明稱同 Discord ID 對應多客戶時會移除舊項目。1.5 說明稱僅 owner 可綁定。上述陳述無法由編碼程式驗證。仍待確認 Discord 與 WHMCS 兩方向基數、重複及歧義處理、owner 或 team member 等關係。介接器若遇歧義須拒絕操作。
 
-- case name, HTTP status, and content type;
-- whether JSON parsing succeeded;
-- presence and primitive type of `result` and `clientid`;
-- client ID format validation (`absent`, `positive-safe-integer`, `zero`, or `invalid`) under the provisional adapter's local policy, without retaining the value;
-- a conservatively sanitized `result` value;
-- presence of `message` and `error` fields;
-- allowlisted contract-related unexpected field names, with all other names replaced by `<redacted-field>`;
-- transport/shape classification.
+管理頁面可要求編輯及解綁。元資料描述依有效服務新增或移除 Discord 身分組。是否實際替換或新增對應、刪除或標記資料列，以及失效資料、Discord 身分組或快取的清理方式仍未知。也須核對客戶刪除、合併、停用及關閉後的行為。
 
-It never persists or prints credentials, Discord IDs, client ID values, raw bodies, message/error values, or customer data. Unknown media types are redacted rather than printed verbatim. Responses are read with a 64 KiB byte limit and cancelled when oversized. `characterization-results/` is reserved and Git-ignored for any operator-captured sanitized output; the current harness writes only to stdout. Configured linked and unlinked identities must be different.
+## 認證與安全
 
-### Prepared cases
+既有呼叫端均以 WHMCS API `identifier` 和 `secret` 驗證。Ticket Bot 將其放入 URL query，可能經由代理、存取或 Axios 錯誤日誌洩露。封存程式內的歷史憑證由操作者另行輪替。PteroAI 在 POST body 傳送憑證。WHMCS 管理頁面的 AJAX 由 `WHMCS.http.jqClient` 呼叫，伺服器端的 session、管理授權、CSRF、SQL 參數化及輸入驗證仍需查證。
 
-The harness prepares linked, unlinked, malformed, empty, invalid-authentication, and missing-authentication cases. Closed-client and inactive-client cases are included only when their optional variables are supplied. It deliberately has no duplicate-account or enumeration behavior.
+管理 AJAX 接受呼叫者提供的 `clientID`，用於管理員編輯。Vercel AI SDK 代理透過 Support Core 使用最小欄位，Discord 身分僅取自可信任呼叫脈絡。所有帳戶與服務操作由 Core 驗證，管理介面和任意 SQL 均維持在自己的授權邊界內。錯誤與日誌應遮蔽上游內容、識別值和憑證。
 
-These cases remain unobserved. In particular, no response may be interpreted as `IDENTITY_NOT_LINKED` until live results demonstrate a distinct no-match contract. Sanitized results must be manually reviewed before ADR 0003 is created or the provisional adapter is enabled for customer operations.
+## 介接選項
 
-## Storage model
+1. **既有 `GetClientID`**。優先確認這個窄介面在部署端的版本、呼叫權限、回應契約、歧義及限速。資料存取由 WHMCS 處理。
+2. **addon 內的小型驗證介面**。既有 API 不適用時，需先確認擴充與升級責任。在不更動原廠保護檔案的前提下，只接受格式正確的 Discord ID，拒絕歧義並核對客戶，回傳必要的 `{ whmcsClientId, status }`。
+3. **WHMCS 自訂 API action**。透過受支援的 addon 服務或有文件的 schema 進行相同查詢。限制伺服器間驗證與最小權限。
+4. **直接讀取 addon 儲存**。此做法依賴私有 schema、資料庫憑證與網路存取，並可能繞過 addon 生命週期。初期使用 `CustomerIdentityResolver.resolveActor(actorContext)` 隔離資料存取。
 
-The storage model is **unknown**. No readable migration, activation function, schema builder, SQL statement, model, or table definition is present.
+## 待核對項目
 
-The supplied source cannot establish whether the Discord ID is stored in a WHMCS custom client field, an addon-owned table, client metadata, or another service. It also cannot establish:
-
-- table and column names;
-- SQL data types;
-- indexes, foreign keys, or uniqueness constraints;
-- whether a snowflake is persisted as text, an integer, or another representation;
-- whether the displayed Discord profile or notification preference is stored with the link;
-- install, upgrade, or uninstall schema behavior.
-
-The UI passes a decimal-looking Discord ID as a form value. A future contract should preserve Discord snowflakes as canonical decimal strings, but that is a recommendation, not a verified description of addon storage.
-
-## Link cardinality
-
-Exact cardinality is **unknown**.
-
-The original ZIP's root README changelog for version 1.4 says that when more than one client has the same Discord ID, the old client gets removed. This is a **vendor claim**, not verified executable behavior or a uniqueness constraint. The wording does not establish which relationship/object is removed, whether legacy duplicates survive, or how a lookup handles ambiguity. Version 1.5 also claims only owners can link; the encoded PHP prevents verifying that policy.
-
-The client summary and linked-client templates present one Discord identity for one WHMCS client, but presentation does not prove database constraints. The encoded implementation and unavailable schema leave all of the following unresolved:
-
-- whether one Discord account can link to multiple WHMCS clients;
-- whether one WHMCS client can link to multiple Discord accounts;
-- whether duplicate Discord IDs or duplicate client IDs can exist;
-- how an ambiguous lookup is resolved;
-- whether owner, primary account, team member, sub-account, or additional Discord-user relationships exist.
-
-Any resolver must fail closed if more than one mapping is returned until uniqueness is proven and enforced.
-
-## Link lifecycle
-
-### Verified from readable source
-
-- A WHMCS admin UI can request an edit by submitting a `clientID` and replacement `discordID`.
-- A WHMCS admin UI can request unlinking by submitting a `clientID`.
-- The package presents a linked-client view and an optional notification setting.
-- The package metadata describes role assignment and removal based on active services.
-
-### Unknown
-
-The server-side effects of edit and unlink are encoded. It is therefore unknown whether relinking replaces or adds a mapping, whether unlink deletes or marks a row, whether stale links can remain, and whether Discord roles or cached profile data are removed. Behavior for deleted, merged, inactive, or closed WHMCS clients is also unknown. The event-hook filenames cannot be used to infer their implementation.
-
-## Available integration interfaces
-
-### Verified interfaces
-
-The internal consumers verify a callable custom action named `GetClientID` at the standard WHMCS external API endpoint `/includes/api.php`. It accepts `discordid` and, on the observed success path, returns `result: "success"` and `clientid`. Both internal projects use this action before standard WHMCS API calls.
-
-The addon templates separately expose a WHMCS admin-page AJAX handler at `addonmodules.php?module=AndrezzzLinkDiscord&ajax=1&action=...`. The readable templates use it for administrative mutations, including arbitrary `clientID` input. This admin AJAX surface is not the resolver used by the internal integrations and is not suitable for Support Core.
-
-### Still unverified
-
-The original ZIP includes encoded custom API implementations and a readable README advertising them. The actual resolver implementation is not readable. The supplied sources do not reveal:
-
-- the action's runtime registration/installation state or a versioned request/response schema;
-- the complete response schema and error messages;
-- authorization beyond standard WHMCS API credential validation;
-- mapping query, ambiguity, status, or stale-link behavior;
-- rate limits and intended callers.
-
-No callable PHP service/class, lookup hook, or stable database query could be verified.
-
-## Authentication model
-
-The consumer-side authentication contract is verified: both projects authenticate to `/includes/api.php` with a WHMCS API identifier and secret. PteroAI sends them as form body fields; Ticket Bot sends them as URL query parameters on a POST request. The latter risks credential exposure through URL, proxy, error, and access logs.
-
-The visible administrative AJAX calls are emitted from WHMCS admin templates through `WHMCS.http.jqClient`, but session checks, administrator permissions, CSRF validation, and server-side input validation are encoded. Their presence or strength must not be assumed.
-
-Server-side authorization logic for `GetClientID` and authentication for the Discord linking flow remain encoded. No secret values are reproduced in this documentation.
-
-## Failure cases
-
-The clients establish only two broad outcomes: a success response containing `clientid`, or a non-success/missing field. Ticket Bot and PteroAI do not reliably distinguish failure causes. Actual addon behavior remains unknown for:
-
-- an unlinked Discord account;
-- malformed, non-decimal, empty, or out-of-range Discord IDs;
-- duplicate or ambiguous mappings;
-- a mapping whose WHMCS client no longer exists;
-- closed or inactive WHMCS clients;
-- stale mappings after unlinking or account deletion;
-- Discord or WHMCS upstream unavailability;
-- unauthorized or replayed API requests.
-
-The Support Core resolver must define these outcomes explicitly rather than copy either client's broad “not linked” behavior. At minimum, a verified no-match should become `IDENTITY_NOT_LINKED`, ambiguity must fail closed, and authentication, transport, parsing, and provider failures must become `UPSTREAM_UNAVAILABLE`. Whether a closed or inactive client resolves to a status-bearing identity or is rejected requires a verified product policy and addon behavior.
-
-## Security observations
-
-### Verified observations
-
-- The admin UI mutation handler accepts caller-supplied `clientID` values. That is expected for a privileged WHMCS administration surface, but it would be dangerous to expose directly to OpenClaw or an AI-generated tool argument.
-- The readable client-summary template injects Discord profile data and identifiers into an administrator page. It does not provide a minimal server-to-server response contract.
-- The addon implementation cannot be audited from this package for SQL parameterization, authorization checks, secret handling, response minimization, or ambiguity handling.
-- Ticket Bot stores multiple live-looking credentials directly in the supplied source archive, including the credentials used for WHMCS calls, and sends WHMCS credentials in query parameters. Those credentials should be considered exposed and rotated outside this documentation task.
-- Ticket Bot logs caught request errors; Axios errors can include request configuration. Combined with query-string authentication, this creates an additional credential-disclosure risk.
-- PteroAI loads WHMCS credentials from environment variables and form-posts them, but collapses all WHMCS JSON errors into an empty object.
-- PteroAI's disabled owner command accepts an optional Discord ID. That operator capability must not become an agent-facing resolver argument.
-
-### Required safeguards
-
-- OpenClaw must never choose a WHMCS client ID.
-- The authorization Discord ID must come from trusted request context, not a model-authored argument.
-- Support Core must resolve that Discord ID through a narrowly scoped provider port and receive only the WHMCS client ID plus the status needed for policy.
-- A resolver must not expose arbitrary addon commands, unrestricted SQL, complete WHMCS customer records, bot credentials, or WHMCS administrative credentials.
-- Duplicate mappings, invalid responses, and unavailable upstreams must fail closed and must not leak raw upstream bodies or secrets into logs.
-
-## Integration options
-
-### A. Existing safe server-to-server addon API
-
-The internal integrations verify that `GetClientID` exists at `/includes/api.php`, uses standard WHMCS API credentials, accepts `discordid`, and returns `clientid` on their success path. This is the preferred candidate because it keeps storage access inside WHMCS and already supports the required lookup direction. It is not yet proven safe for production until its no-match, authentication-error, ambiguity, client-status, and compatibility behavior is characterized.
-
-### B. Small authenticated resolver in the existing addon
-
-If the existing API is absent or unsuitable and the addon can be extended without modifying vendor-protected files, a narrow resolver is the next preferred option. It should accept only a canonical Discord user ID, execute the lookup beside the addon-owned storage, reject ambiguity, validate the WHMCS client, and return only `{ whmcsClientId, status }`. Deployment and upgrade ownership must be established first.
-
-### C. WHMCS-side custom API action
-
-A custom WHMCS API action can provide the same narrow contract while keeping WHMCS data access inside WHMCS. This is preferable to direct database coupling if it can reuse a supported addon service or a documented schema. It must not accept arbitrary client IDs and must use dedicated server-to-server authentication and least privilege.
-
-### D. Direct addon-storage access from Support Core
-
-This is the least desirable option. It would couple Support Core to an unknown private schema, bypass addon lifecycle logic, require database credentials and network access, and make upgrades risky. It cannot be evaluated until the schema and lifecycle are documented, and no MySQL dependency should be introduced for it in Task 2B.
-
-## Recommended integration boundary
-
-The stable boundary remains `CustomerIdentityResolver.resolveActor(actorContext)` in Support Core. Its implementation must derive the Discord ID from trusted `ActorContext` and call a WHMCS-side resolver that conceptually returns only:
-
-```text
-{
-  whmcsClientId,
-  status
-}
-```
-
-The preferred implementation candidate is a dedicated adapter around the existing `GetClientID` custom WHMCS API action. It must form-post credentials and `discordid` server-side, take the Discord ID only from trusted `ActorContext`, validate a minimal response, and never expose the generic WHMCS API or accept a client ID from OpenClaw.
-
-Do not reuse either internal client unchanged. The provisional adapter implements the consumer request contract, but before enabling it, characterize the action's error and ambiguity semantics in an authorized environment and establish its supported guarantees. Direct database access is not recommended.
-
-No `0003` architecture decision is created by Task 2A.1. The interface is now known, but major security-relevant response semantics remain unresolved; committing to it as the production authority before those checks would be speculative.
-
-## Remaining unknowns
-
-The next investigation needs authoritative evidence for the remaining protected behavior:
-
-1. Vendor documentation or a controlled test of `GetClientID`, including version support, exact success/no-match/authentication/error responses, intended callers, and rate limits.
-2. Readable source or maintainer documentation for link creation, edit, lookup, unlink, and WHMCS-client validation paths.
-3. The addon activation/migration definitions or a redacted `SHOW CREATE TABLE` result for addon-owned link tables, if any, including indexes and uniqueness constraints. A read-only schema description is sufficient; no database mutation is required.
-4. Confirmed behavior for duplicates, relinking, unlink deletion, stale links, missing clients, and inactive/closed clients.
-5. Confirmation of whether the addon supports multiple Discord identities, owners, team members, contacts, or sub-accounts.
-6. Confirmation that the deployed custom action matches the vendor-supplied file/version and has a supported compatibility contract. Vendor provenance in the original ZIP is now established; deployment state remains unverified.
-7. A test environment or vendor-supported fixture that can exercise lookup and failure cases without production customer data.
-
-## Task 2B implementation plan
-
-The operator authorized a provisional adapter with mocks before live characterization. Its request, validation, minimal identity translation, and safe errors are implemented without production wiring. The next scope (Task 2B.2) is:
-
-1. Configure and manually run the characterization harness in an authorized non-production environment for linked, unlinked, malformed, empty, invalid-authentication, missing-authentication, and any already-available inactive/closed-client fixtures; record and review only sanitized results.
-2. Confirm vendor support/ownership of the action and create ADR 0003 if the results establish a reliable authority contract.
-3. Define a minimal internal response and explicit status/error mapping without exposing generic WHMCS actions or client selection to OpenClaw.
-4. Reconcile the existing provisional adapter with the reviewed real contract; do not wire it into startup until identity authority and trusted request-context transport are established.
-5. Validate the Discord ID as a canonical decimal string, validate the response shape, reject ambiguity or inconsistent data, and distinguish not-linked from authentication/provider failure.
-6. Optionally validate the returned client and obtain the required status through the narrowest supported WHMCS call, according to the verified policy.
-7. Add contract tests for every characterized response and failure case.
-8. Redact request credentials and sensitive identifiers from errors and logs, and add no database, Redis, queue, OpenClaw runtime dependency, or agent-facing customer-ID parameter.
-
-Until the response semantics are verified, the adapter must not treat any unknown WHMCS error as `IDENTITY_NOT_LINKED`, implement table queries, or copy either internal client's credential handling. Service lookup, Pterodactyl integration, and agent runtime wiring are separate work.
+1. 取得 `GetClientID` 支援版本、有效呼叫者、限速、成功、未綁定及認證失敗的官方說明或授權測試結果。
+2. 確認部署的自訂 action 與供應商版本一致，並取得新增、編輯、查詢、解綁與客戶驗證的可讀原始碼或維護文件。
+3. 視需要取得去識別化的 schema 定義，例如有索引與唯一性限制的 `SHOW CREATE TABLE`。查核重複、解綁、重新綁定、過期連結與客戶狀態。
+4. 核對多 Discord 身分、owner、團隊成員、聯絡人或子帳戶是否受支援。
+5. 在隔離環境審閱已遮蔽的測試結果。確立身分契約後更新介接器的最小回應和錯誤對應，加入已知各回應類型的契約測試。將上游、認證、解析及資料歧義留在安全錯誤範圍內。
