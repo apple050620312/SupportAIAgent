@@ -143,7 +143,7 @@ it("attaches both adapters to one login with the combined intents", async () => 
     await expect(attachObserver.mock.calls[0]![3](ticket, { question: "問題", checks: "唯讀查詢" })).rejects.toThrow("測試轉介");
     expect(escalation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       id: env.TEACHING_DISCORD_CHANNEL_ID, guildId: env.TEACHING_DISCORD_GUILD_ID
-    }), ticket, "問題", "唯讀查詢");
+    }), ticket, "問題", "唯讀查詢", undefined);
     const relayId = randomUUID();
     await prepare.mock.calls[0]![2]!(ticket, relayId, "客服草稿");
     expect(publishRelayDraft).toHaveBeenCalledExactlyOnceWith(ticket, relayId, "客服草稿");

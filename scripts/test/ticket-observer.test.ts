@@ -10,7 +10,7 @@ import { MarkdownKnowledgeProvider } from "../../apps/support-core/dist/src/adap
 import { SupportKnowledgeService } from "../../apps/support-core/dist/src/services/support-knowledge-service.js";
 import { DRAFT_THREAD_NAME, TICKET_STAFF_ROLE_ID } from "../lib/discord-shadow.js";
 import { readTicketBacklog } from "../lib/ticket-observer-runtime.js";
-import { attachTicketObserverEvents, createTicketObserver, type TicketObserverEvents } from "../lib/ticket-observer.js";
+import { attachTicketObserverEvents, createTicketObserver, SHADOW_BURST_QUIET_MS, type TicketObserverEvents } from "../lib/ticket-observer.js";
 import { OBSERVER_BOT_ID, TICKET_BOT_ID, prepareTicketObserver } from "../lib/ticket-support-setup.js";
 import { mockCall, mockText } from "../lib/vercel-agent-demo.js";
 
@@ -41,6 +41,29 @@ afterEach(async () => {
   vi.useRealTimers();
   for (const close of cleanup.splice(0).reverse()) await close();
 });
+
+type Observer = ReturnType<typeof createTicketObserver>;
+type ObserverMessage = Parameters<Observer["receive"]>[0];
+
+/** 讓非同步流程走到排入批次（設定靜默計時器）為止。 */
+async function flushMicrotasks() { for (let i = 0; i < 10; i++) await Promise.resolve(); }
+
+/** 等待客戶訊息靜默期（測試用短靜默期，真實時間）過去，讓待處理的批次一次送出。 */
+async function flushBurst(): Promise<void> {
+  await new Promise<void>(resolve => setTimeout(resolve, 300));
+}
+
+/** 送出一則訊息並快轉靜默期，回傳原本的處理結果。 */
+function receiveAndFlush(observer: Observer, message: ObserverMessage) {
+  const pending = observer.receive(message);
+  return flushBurst().then(() => pending);
+}
+
+/** 掃描既有客服單並快轉靜默期，回傳原本的掃描結果。 */
+function scanAndFlush(observer: Observer, channel: Parameters<Observer["scanExisting"]>[0]) {
+  const scanning = observer.scanExisting(channel);
+  return flushBurst().then(() => scanning);
+}
 
 function captureLog(method: "log" | "error") {
   const log = vi.spyOn(console, method).mockImplementation(() => undefined);
@@ -154,7 +177,7 @@ async function fixture(options: {
   const gateway = new EventEmitter<TicketObserverEvents>();
   function startObserver(model: MockLanguageModelV4) {
     const observer = createTicketObserver(setup, {
-      root, model,
+      root, model, burstQuietMs: 20,
       verifyDraft: ({ draft, passages, accountReads }) => {
         const status = accountReads.get_my_server_status;
         const claimsSupported = !draft.includes("The server is running.") ||
@@ -267,6 +290,7 @@ describe("ticket shadow observer", () => {
 
     const receive = vi.spyOn(f.observer, "receive");
     f.gateway.emit(Events.MessageCreate, f.message({ id: customerId, bot: false }, question));
+    await flushBurst();
     await expect(receive.mock.results[0]?.value).resolves.toBe("drafted");
     expect(f.readBacklog).not.toHaveBeenCalled();
     expect(f.sendDraft).toHaveBeenCalledOnce();
@@ -298,10 +322,11 @@ describe("ticket shadow observer", () => {
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
     const prompt = "備份的保留期限是多久？";
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, prompt))).resolves.toBe("drafted");
-    await vi.waitFor(() => expect(f.escalate).toHaveBeenCalledExactlyOnceWith({ guildId, channelId }, {
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, prompt))).resolves.toBe("drafted");
+    await flushMicrotasks();
+    expect(f.escalate).toHaveBeenCalledExactlyOnceWith({ guildId, channelId }, {
       question: prompt, checks: "已嘗試唯讀工具 search_support_knowledge"
-    }));
+    });
     expect(f.sendDraft.mock.calls[0]?.[0].content).toContain("我不知道，現有資料不足以確認答案，需要人工客服協助。");
     expect(f.parent.send).not.toHaveBeenCalled();
   });
@@ -311,8 +336,9 @@ describe("ticket shadow observer", () => {
     const opening = f.opener();
     f.observer.channelCreated(f.parent);
     await f.observer.receive(opening);
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, "備份的保留期限是多久？"))).resolves.toBe("drafted");
-    await vi.waitFor(() => expect(f.escalate).toHaveBeenCalledOnce());
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, "備份的保留期限是多久？"))).resolves.toBe("drafted");
+    await flushMicrotasks();
+    expect(f.escalate).toHaveBeenCalledOnce();
     const firstDraft = f.sendDraft.mock.calls[0]![0].content;
 
     f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening], draftThreadId: threadId });
@@ -389,12 +415,12 @@ describe("ticket shadow observer", () => {
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
     const message = f.message({ id: customerId, bot: false }, question);
-    await expect(f.observer.receive(message)).resolves.toBe("drafted");
+    await expect(receiveAndFlush(f.observer, message)).resolves.toBe("drafted");
     await expect(f.started()).resolves.toBe(`${message.id}\n`);
 
     await expect(f.observer.receive(f.message({ id: staffId, bot: false }, "I am looking into this."))).resolves.toBe("ignored");
     const followUp = "Can you check my server status again?";
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, followUp))).resolves.toBe("drafted");
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, followUp))).resolves.toBe("drafted");
 
     expect(f.parent.threads.create).toHaveBeenCalledExactlyOnceWith({
       name: "客服草稿審閱", type: ChannelType.PrivateThread, invitable: false
@@ -413,7 +439,7 @@ describe("ticket shadow observer", () => {
     const f = await fixture();
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
     const id = /^草稿 ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
 
     await expect(f.observer.receive(f.message({ id: staffId, bot: false }, "I am looking into this."))).resolves.toBe("ignored");
@@ -424,7 +450,7 @@ describe("ticket shadow observer", () => {
     expect(f.parent.send).not.toHaveBeenCalled();
   });
 
-  it.each([false, true])("每次只補回最新未回答的訊息，後續掃描略過已處理的訊息（較早已有客服回覆 %s）", async withStaffReply => {
+  it.each([false, true])("掃描時將未回答的訊息合併成一批補回，後續掃描略過已處理的訊息（較早已有客服回覆 %s）", async withStaffReply => {
     const log = captureLog("log");
     const f = await fixture();
     const opening = f.opener();
@@ -433,14 +459,15 @@ describe("ticket shadow observer", () => {
     const latest = f.message({ id: customerId, bot: false }, question);
     f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, older, ...(withStaffReply ? [reply] : []), latest], draftThreadId: undefined });
 
-    await expect(f.observer.scanExisting(f.parent)).resolves.toBe(true);
+    await expect(scanAndFlush(f.observer, f.parent)).resolves.toBe(true);
     await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
     await expect(f.observer.receive(latest)).resolves.toBe("ignored");
     expect(f.readBacklog).toHaveBeenCalledTimes(2);
     expect(f.sendDraft).toHaveBeenCalledOnce();
     expect(f.parent.send).not.toHaveBeenCalled();
-    expect(await f.history()).toMatchObject([{ role: "user", content: question }, { role: "assistant" }]);
-    await expect(f.started()).resolves.toBe(`${latest.id}\n`);
+    const combined = withStaffReply ? question : "I need help with my server.\nWhat is my server status?";
+    expect(await f.history()).toMatchObject([{ role: "user", content: combined }, { role: "assistant" }]);
+    await expect(f.started()).resolves.toBe(withStaffReply ? `${latest.id}\n` : `${older.id}\n${latest.id}\n`);
     expect(log).toHaveBeenCalledWith(JSON.stringify({ event: "shadow_draft", channelId, outcome: "drafted", stage: "publish", source: "backfill" }));
   });
 
@@ -452,12 +479,12 @@ describe("ticket shadow observer", () => {
     const missed = f.message({ id: customerId, bot: false }, "可以補一份備份嗎？");
     f.observer.channelCreated(f.parent);
     await f.observer.receive(opening);
-    await expect(f.observer.receive(answered)).resolves.toBe("drafted");
+    await expect(receiveAndFlush(f.observer, answered)).resolves.toBe("drafted");
     await expect(f.observer.receive(staffReply)).resolves.toBe("ignored");
     f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, answered, staffReply, missed], draftThreadId: threadId });
 
     const observer = restart ? await f.restart(new MockLanguageModelV4({ doGenerate: [mockText("STAFF_HANDOFF")] })) : f.observer;
-    await expect(observer.scanExisting(f.parent)).resolves.toBe(true);
+    await expect(scanAndFlush(observer, f.parent)).resolves.toBe(true);
     await expect(observer.scanExisting(f.parent)).resolves.toBe(false);
     await expect(observer.receive(answered)).resolves.toBe("ignored");
     await expect(observer.receive(missed)).resolves.toBe("ignored");
@@ -475,7 +502,7 @@ describe("ticket shadow observer", () => {
     const messages = [f.opener(), f.message({ id: customerId, bot: false }, question)];
     f.readBacklog.mockResolvedValue({ channel: f.parent, messages, draftThreadId: threadId });
 
-    await expect(f.observer.scanExisting(f.parent)).resolves.toBe(true);
+    await expect(scanAndFlush(f.observer, f.parent)).resolves.toBe(true);
     expect(f.parent.threads.create).not.toHaveBeenCalled();
     expect(f.sendDraft).toHaveBeenCalledOnce();
     expect(f.parent.send).not.toHaveBeenCalled();
@@ -493,13 +520,14 @@ describe("ticket shadow observer", () => {
     const guest = f.message({ id: guestId, bot: false }, "我也需要協助。");
     f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [guest, latest, first, staff], draftThreadId: undefined });
 
-    await expect(f.observer.scanExisting(f.parent)).resolves.toBe(true);
+    await expect(scanAndFlush(f.observer, f.parent)).resolves.toBe(true);
     expect(log).toHaveBeenCalledWith(JSON.stringify({
       event: "shadow_admission", channelId, openerId: customerId, source: "message", outcome: "admitted"
     }));
-    expect(await f.history()).toMatchObject([{ role: "user", content: latest.content }, { role: "assistant" }]);
-    await vi.waitFor(() => expect(f.escalate).toHaveBeenCalledExactlyOnceWith({ guildId, channelId },
-      expect.objectContaining({ question: latest.content })));
+    expect(await f.history()).toMatchObject([{ role: "user", content: "我有備份問題。\n備份會保留多久？" }, { role: "assistant" }]);
+    await flushMicrotasks();
+    expect(f.escalate).toHaveBeenCalledExactlyOnceWith({ guildId, channelId },
+      expect.objectContaining({ question: "我有備份問題。\n備份會保留多久？" }));
     expect(f.sendDraft).toHaveBeenCalledOnce();
     expect(f.parent.send).not.toHaveBeenCalled();
   });
@@ -538,7 +566,7 @@ describe("ticket shadow observer", () => {
     expect(f.model.doGenerateCalls).toEqual([]);
     expect(f.parent.threads.create).not.toHaveBeenCalled();
 
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, "可以再幫我確認伺服器狀態嗎？")))
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, "可以再幫我確認伺服器狀態嗎？")))
       .resolves.toBe("drafted");
     expect(f.parent.threads.create).toHaveBeenCalledOnce();
     expect(f.sendDraft).toHaveBeenCalledOnce();
@@ -556,7 +584,7 @@ describe("ticket shadow observer", () => {
     const answered = f.message({ id: customerId, bot: false }, question);
     f.observer.channelCreated(f.parent);
     await f.observer.receive(opening);
-    await expect(f.observer.receive(answered)).resolves.toBe("drafted");
+    await expect(receiveAndFlush(f.observer, answered)).resolves.toBe("drafted");
     await expect(f.started()).resolves.toBe(`${answered.id}\n`);
     await expect(f.history()).resolves.toMatchObject([{ role: "user", content: question }, { role: "assistant" }]);
     expect(f.parent.threads.create).toHaveBeenCalledOnce();
@@ -599,7 +627,8 @@ describe("ticket shadow observer", () => {
 
     const retired = state === "closed" || state === "lostSend";
     const followUp = "請再幫我確認一次伺服器狀態。";
-    await expect(restarted.receive(f.message({ id: customerId, bot: false }, followUp)))
+    const followUpMessage = f.message({ id: customerId, bot: false }, followUp);
+    await expect(retired ? restarted.receive(followUpMessage) : receiveAndFlush(restarted, followUpMessage))
       .resolves.toBe(retired ? "ignored" : "drafted");
     expect(f.parent.threads.create).not.toHaveBeenCalled();
     expect(f.tempMessage.edit).toHaveBeenCalledOnce();
@@ -636,7 +665,9 @@ describe("ticket shadow observer", () => {
     const receive = f.observer.receive(followUp);
     pending.resolve({ channel: f.parent, messages: [opening, followUp], draftThreadId: threadId });
 
-    const [backfilled, received] = await Promise.all([scan, receive]);
+    const pendingResults = Promise.all([scan, receive]);
+    await flushBurst();
+    const [backfilled, received] = await pendingResults;
     expect([backfilled, received === "drafted"].filter(Boolean)).toHaveLength(1);
     await expect(f.observer.receive(followUp)).resolves.toBe("ignored");
     expect(f.parent.threads.create).not.toHaveBeenCalled();
@@ -660,7 +691,7 @@ describe("ticket shadow observer", () => {
     expect(f.parent.threads.create).not.toHaveBeenCalled();
     await expect(f.started()).rejects.toMatchObject({ code: "ENOENT" });
 
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
     expect(f.readBacklog).toHaveBeenCalledOnce();
     expect(f.sendDraft).toHaveBeenCalledOnce();
     expect(f.parent.send).not.toHaveBeenCalled();
@@ -672,9 +703,11 @@ describe("ticket shadow observer", () => {
     const customer = f.message({ id: customerId, bot: false }, question);
     f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, customer], draftThreadId: undefined });
 
-    await expect(Promise.all([
+    const pending = Promise.all([
       f.observer.scanExisting(f.parent), f.observer.receive(customer), f.observer.scanExisting(f.parent)
-    ])).resolves.toEqual([true, "ignored", false]);
+    ]);
+    await flushBurst();
+    await expect(pending).resolves.toEqual([true, "ignored", false]);
     expect(f.model.doGenerateCalls).toHaveLength(3);
     expect(f.readBacklog).toHaveBeenCalledOnce();
     expect(f.sendDraft).toHaveBeenCalledOnce();
@@ -693,7 +726,7 @@ describe("ticket shadow observer", () => {
     await expect(Promise.all([scan, reply])).resolves.toEqual([false, "ignored"]);
     expect(f.model.doGenerateCalls).toEqual([]);
     expect(f.parent.threads.create).not.toHaveBeenCalled();
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
     expect(f.readBacklog).toHaveBeenCalledOnce();
     expect(f.sendDraft).toHaveBeenCalledOnce();
   });
@@ -723,7 +756,7 @@ describe("ticket shadow observer", () => {
     const f = await fixture();
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
     const id = /^草稿 ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
 
     if (cause === "closure embed") await f.observer.receive(f.closure());
@@ -747,7 +780,7 @@ describe("ticket shadow observer", () => {
     const f = await fixture();
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
     const id = /^草稿 ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
     const review = f.message({ id: staffId, bot: false }, `!draft ${id} edit Staff replacement`, f.thread);
     f.setReviewer(false);
@@ -762,8 +795,8 @@ describe("ticket shadow observer", () => {
   });
 
   it("rejects openings after 30 seconds and ignores other bots, webhooks and messages outside the configured category", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const f = await fixture();
-    vi.useFakeTimers();
     f.parent.name = "ordinary-channel";
     const guestMessage = f.message({ id: guestId, bot: false }, question);
     f.observer.channelCreated({ ...f.parent, parentId: guestId });
@@ -784,7 +817,7 @@ describe("ticket shadow observer", () => {
     const f = await fixture();
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener("99"));
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
     const headers = { authorization: "Bearer " + f.setup.tokens.issue({ guildId, channelId, discordUserId: customerId }) };
     const app = f.observer.app;
     expect((await app.inject({ headers, url: "/v1/me/servers/whmcs-service:99/status" })).statusCode).toBe(404);
@@ -804,7 +837,7 @@ describe("ticket shadow observer", () => {
     const f = await fixture({ model, linked: false });
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, "How do I check server status in the panel?"))).resolves.toBe("drafted");
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, "How do I check server status in the panel?"))).resolves.toBe("drafted");
     expect(f.sendDraft.mock.calls[0]![0].content).toContain(documentation);
     expect(f.panelCalls()).toEqual([]);
     expect(f.providerFetch).toHaveBeenCalledOnce();
@@ -814,7 +847,7 @@ describe("ticket shadow observer", () => {
     const f = await fixture({ allowlist: true });
     await expect(f.observer.admitExisting(f.parent, [f.opener()])).resolves.toBe(true);
     const message = f.message({ id: customerId, bot: false }, question);
-    await expect(f.observer.receive(message)).resolves.toBe("drafted");
+    await expect(receiveAndFlush(f.observer, message)).resolves.toBe("drafted");
     const id = /^草稿 ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
     if (cause === "closure") {
       f.parent.permissionOverwrites.cache.clear();
@@ -829,6 +862,7 @@ describe("ticket shadow observer", () => {
   });
 
   it("兩次轉人工回覆儲存後，查詢討論串成員逾時時會記錄待發佈狀態", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const log = captureLog("log");
     const error = captureLog("error");
     const search = mockCall("search_support_knowledge", { query: "VPS network outage" });
@@ -838,7 +872,6 @@ describe("ticket shadow observer", () => {
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
     log.mockClear();
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 
     const prompt = "VPS 外部網路不通，網卡和預設路由正常。";
     const message = f.message({ id: customerId, bot: false }, prompt);
@@ -854,9 +887,17 @@ describe("ticket shadow observer", () => {
       const receive = f.observer.receive({ ...message, id: (BigInt(message.id) + BigInt(turn)).toString() });
       const failed = expect(receive).rejects.toThrow("無法使用私人草稿審閱討論串");
       try {
+        // 快轉靜默期，讓批次送出（同步觸發計時器，不等待成員查詢逾時）。
+        await flushMicrotasks();
+        vi.advanceTimersByTime(SHADOW_BURST_QUIET_MS);
+        // 讓檔案寫入與客服迴圈推進到討論串成員查詢。
+        for (let i = 0; i < 10; i++) {
+          await vi.advanceTimersByTimeAsync(1);
+          await flushMicrotasks();
+        }
         await listingStarted.promise;
         history.push({ role: "user", content: prompt },
-          { role: "assistant", content: "我不知道，現有資料不足以確認答案，需要人工客服協助。" });
+          { role: "assistant", content: "我不知道，現有資料不足以確認答案，需要人工客服協助。\n\n已嘗試唯讀工具 search_support_knowledge" });
         expect(await f.history()).toEqual(history);
         expect(f.parent.threads.create).toHaveBeenCalledOnce();
         await vi.advanceTimersByTimeAsync(30_000);
@@ -881,7 +922,7 @@ describe("ticket shadow observer", () => {
     f.setReviewer(false);
     f.thread.members.fetch.mockResolvedValue(new Set());
 
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow("無法使用私人草稿審閱討論串");
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, question))).rejects.toThrow("無法使用私人草稿審閱討論串");
     expect(f.parent.threads.create).toHaveBeenCalledOnce();
     expect(f.thread.delete).not.toHaveBeenCalled();
     expect(f.tempMessage.delete).not.toHaveBeenCalled();
@@ -902,7 +943,7 @@ describe("ticket shadow observer", () => {
       { body: { content: `<@${staffId}>` }, files: undefined });
     f.tempMessage.edit.mockRejectedValueOnce(failure);
 
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
     expect(f.tempMessage.edit).toHaveBeenCalledOnce();
     expect(f.thread.delete).not.toHaveBeenCalled();
     expect(f.tempMessage.delete).not.toHaveBeenCalled();
@@ -924,7 +965,7 @@ describe("ticket shadow observer", () => {
     f.reviewerPermissions.set(secondStaffId, new Set([PermissionFlagsBits.ViewChannel]));
     f.thread.members.fetch.mockResolvedValue(new Set([OBSERVER_BOT_ID, secondStaffId]));
 
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
     expect(f.thread.delete).not.toHaveBeenCalled();
     expect(f.tempMessage.delete).not.toHaveBeenCalled();
     expect(f.sendDraft).toHaveBeenCalledOnce();
@@ -944,7 +985,7 @@ describe("ticket shadow observer", () => {
     await f.observer.admitExisting(f.parent, [f.opener()]);
     f.directory.list.mockRejectedValueOnce(new Error("無法取得身分組名單"));
 
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
     // 開啟討論串時掃描名單失敗一次，發佈時再取一次名單。
     expect(f.directory.list).toHaveBeenCalledTimes(2);
     expect(f.sendDraft).toHaveBeenCalledOnce();
@@ -958,7 +999,7 @@ describe("ticket shadow observer", () => {
     f.reviewerPermissions.get(staffId)!.add(PermissionFlagsBits.ManageThreads);
     f.thread.members.fetch.mockResolvedValue(new Set([OBSERVER_BOT_ID]));
 
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow("無法使用私人草稿審閱討論串");
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, question))).rejects.toThrow("無法使用私人草稿審閱討論串");
     expect(f.thread.delete).not.toHaveBeenCalled();
     expect(f.sendDraft).not.toHaveBeenCalled();
     expect(f.parent.send).not.toHaveBeenCalled();
@@ -977,7 +1018,7 @@ describe("ticket shadow observer", () => {
       "POST", "https://discord.example.invalid/synthetic-token", { body: { content: draft }, files: undefined });
     f.sendDraft.mockRejectedValueOnce(failure);
 
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toBe(failure);
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, question))).rejects.toBe(failure);
     expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
       event: "shadow_draft", channelId, outcome: "failed", stage: "publish.send", error: "Discord API 錯誤 50013 (MissingPermissions)"
     }));
@@ -986,18 +1027,84 @@ describe("ticket shadow observer", () => {
   it("withholds publication if the 60-second context expires during thread setup", async () => {
     const log = captureLog("error");
     const f = await fixture();
-    vi.useFakeTimers({ toFake: ["Date"] });
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
     f.parent.threads.create.mockImplementationOnce(() => {
-      vi.setSystemTime(Date.now() + 60_000);
+      // 模擬執行緒建立期間經過 60 秒，簽章憑證過期（全程偽造 Date 會凍結客服迴圈，僅在此處跳轉時間）。
+      const now = Date.now();
+      const spy = vi.spyOn(Date, "now").mockReturnValue(now + 60_000);
+      cleanup.push(() => spy.mockRestore());
       return Promise.resolve(f.thread);
     });
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow("客服單簽章憑證無效或已過期");
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, question))).rejects.toThrow("客服單簽章憑證無效或已過期");
     expect(f.sendDraft).not.toHaveBeenCalled();
     expect(f.parent.send).not.toHaveBeenCalled();
     expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
       event: "shadow_draft", channelId, outcome: "failed", stage: "publish.assertCurrent", error: "客服單簽章憑證無效或已過期"
     }));
+  });
+
+  it("連續收到的客戶訊息靜默 60 秒後合併成一則草稿", async () => {
+    const f = await fixture();
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener());
+    const first = f.message({ id: customerId, bot: false }, "伺服器連不上。");
+    const second = f.message({ id: customerId, bot: false }, "錯誤訊息是 connection refused。");
+    const firstResult = f.observer.receive(first);
+    const secondResult = f.observer.receive(second);
+    await flushBurst();
+    await expect(firstResult).resolves.toBe("drafted");
+    await expect(secondResult).resolves.toBe("drafted");
+    expect(f.sendDraft).toHaveBeenCalledOnce();
+    expect(await f.history()).toMatchObject([
+      { role: "user", content: "伺服器連不上。\n錯誤訊息是 connection refused。" }, { role: "assistant" }
+    ]);
+    await expect(f.started()).resolves.toBe(`${first.id}\n${second.id}\n`);
+  });
+
+  it("間隔超過 60 秒的客戶訊息各自產生草稿", async () => {
+    const turn = [mockCall("get_my_server_status"), mockCall("search_support_knowledge", { query: "server status" }), mockText(draft)];
+    const f = await fixture({ model: new MockLanguageModelV4({ doGenerate: [...turn, ...turn] }) });
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener());
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, "還有什麼進度嗎？"))).resolves.toBe("drafted");
+    expect(f.sendDraft).toHaveBeenCalledTimes(2);
+  });
+
+  it("無法自行回答時，草稿列出具體追問而不是只回我不知道", async () => {
+    const model = new MockLanguageModelV4({ doGenerate: [
+      mockCall("search_support_knowledge", { query: "降級" }),
+      mockText("需要向客戶確認：\n- 請問要降級的伺服器編號是多少？\n- 希望從哪一天開始降級？\nSTAFF_HANDOFF")
+    ] });
+    const f = await fixture({ model });
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener());
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, "我想把伺服器降級，餘額會怎麼算？")))
+      .resolves.toBe("drafted");
+    const content = f.sendDraft.mock.calls[0]![0].content;
+    expect(content).toContain("需要向客戶確認：");
+    expect(content).toContain("- 請問要降級的伺服器編號是多少？");
+    expect(content).toContain("- 希望從哪一天開始降級？");
+    expect(content).not.toContain("我不知道");
+    await flushMicrotasks();
+    expect(f.escalate).toHaveBeenCalledOnce();
+    expect(f.escalate.mock.calls[0]![1]).toMatchObject({
+      questions: "- 請問要降級的伺服器編號是多少？\n- 希望從哪一天開始降級？"
+    });
+  });
+
+  it("真的問不出追問時，草稿仍說明已查過什麼而不是只回我不知道", async () => {
+    const model = new MockLanguageModelV4({ doGenerate: [
+      mockCall("search_support_knowledge", { query: "降級" }), mockText("STAFF_HANDOFF")
+    ] });
+    const f = await fixture({ model });
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener());
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, "我想把伺服器降級，餘額會怎麼算？")))
+      .resolves.toBe("drafted");
+    const content = f.sendDraft.mock.calls[0]![0].content;
+    expect(content).toContain("我不知道，現有資料不足以確認答案，需要人工客服協助。");
+    expect(content).toContain("已嘗試唯讀工具 search_support_knowledge");
   });
 });
