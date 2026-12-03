@@ -91,6 +91,8 @@
 
 **依業主 21:48 的要求**，使用 ptla（Application API 金鑰）的操作以管理權限執行，須加設額外檢查。**切換啟動指令、變更 egg、變更 Docker 映像、解除映像鎖定**是四項常見用途，使用 ptla 時豁免額外關卡，依所選模式走一般流程。例外仍適用 Core 的服務歸屬與操作政策。額外關卡的核准方式尚待設計。sangege 的 `/application` 路由選取 Application API 金鑰，現有模型工具的 Docker 映像更新走 Client API。`859ae1b:core/classes.py:228–229,1195–1202`
 
+**依業主 2026-12-03 21:59 的要求**，使用 ptlc（Client API 金鑰）的操作必須嚴格限制在該客戶自己的伺服器範圍內，範圍內可執行任何操作。sangege 的客服單流程先解析並查得該伺服器的 `identifier`，再將它傳入同一個 `PteroAI` 實例。實例的 Client API 呼叫均以 `self.identifier` 組成單一伺服器路徑，涵蓋電源、WebSocket 憑證、resources、檔案列表／內容／寫入／更名、啟動設定與重裝。`859ae1b:cmds/event.py:93–127,131–145,278–280`、`859ae1b:core/classes.py:223–234,288–290,301–356,412–416,880–901,903–927,1070–1075,1132–1171,1195–1221`
+
 導入需補齊可信任的 Discord 選擇與核准介面、客服單的模式及同意紀錄、Core 的逐項政策與模型審查結果、經驗證的 provider port、操作回讀及收據。Core 驗證開單者、當前客服單版本、接手狀態、已選自有服務及操作的精確輸入，並在執行前重新核對。模式與同意提供流程狀態，模型審查提供操作判斷，最終授權由 Core 執行。T1 重新啟動仍須有已驗證的客戶確認或操作者核准的復原例外，同一客服單及伺服器限一次嘗試，每台伺服器冷卻 120 秒，回讀狀態後才回報已提出請求。T2 仍須持久化、精確綁定交易且可原子消耗的一次性人工核准。T3 跨客戶操作及憑證輪替保留在代理範圍之外。`719e131:apps/support-core/src/services/permission-matrix.ts:18–49`、`719e131:apps/support-core/src/delivery/read-only-routes.ts:143–163,239–243,254–291`、`719e131:apps/support-core/src/services/hosting-support-service.ts:207–228` [操作核准設計](../decisions/0006-approved-provider-mutations-and-learning-loop.md)
 
 ## 基準外的平行工作

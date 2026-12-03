@@ -72,6 +72,7 @@
 - `79b07f0` 已在選單前回覆節點名稱。`859ae1b` 增加完整 UUID，從已配對的清單記錄取得節點 ID，且把節點查詢與主要支援選單的失敗處理隔開。`79b07f0:cmds/event.py:67–94`、`cmds/event.py:93–145`
 - 舊售後流程會先讀取能自動啟停的 Console，再顯示長版免責聲明。新啟動診斷先選模式，再由模型提出唯讀 Console。電源依獨立寫入工具與逐項核准處理。`79b07f0:cmds/event.py:126–137,166–198`、`79b07f0:core/classes.py:418–481`、`cmds/event.py:241–292`、`core/classes.py:403–410,743–761,880–1043`
 - 三種模式的判斷以模型函式為單位。`read_only` 過濾寫入 schema 並在派送時拒絕。`ask` 對 `READ_TOOLS` 和 `WRITE_TOOLS` 都呼叫 `ask_permission()`。`approve_for_me` 自動執行讀取，寫入仍由人逐項按按鈕。修改啟動設定時，用來產生摘要的內部唯讀查詢會先於核准執行。`core/classes.py:401–410,617–654,735–761,814–840`
+- ptlc（Client API）呼叫限於客服單已解析的單一伺服器 `identifier`。`PteroAI` 將它保存為 `self.identifier`，Client API 路徑從該值建立，涵蓋電源、WebSocket、resources、檔案與啟動設定／重裝。`cmds/event.py:93–127,131–145,278–280`、`core/classes.py:223–234,288–290,301–356,412–416,880–901,903–927,1070–1075,1132–1171,1195–1221`
 - 舊整合筆記的按鈕身分風險已部分收斂。售後選單、模式、表單、重裝及逐項核准驗證 Discord 操作者。實際請求仍取用 bot 憑證，元件內容未綁定 Support Core 的所有權、客服單版本或接手狀態。`cmds/event.py:116–126,156–207,264–278`、`core/classes.py:121–139,223–244,412–419,617–654`
 - Pterodactyl HTTP 加入逾時、狀態與 request ID 錯誤投影，Console 有部分結果和快取狀態降級。寫入檔案的提案內容與部分上游錯誤依然可出現在 Discord。WHMCS 錯誤摺疊仍在停用路徑。`core/classes.py:200–213,236–285,641–649,662–664,725–767,903–939`、`cmds/event.py:229–231`
 - `tests/test_ptero_ai.py:215–255,477–558` 的測試原碼檢查讀取差異、寫入核准與電源訊號。`tests/test_ptero_ai.py:358–424,708–843` 涵蓋相關聯的診斷、Forge、安裝等待與結果。`tests/test_discord_flows.py:14–82` 涵蓋開單降級、節點順序與冷卻。本次只查閱測試原碼。ZIP 來源及歷史憑證的說法來自舊筆記。兩份 PteroAI 提交與本工作樹的 Git 檔案清單均無原始 ZIP，無法獨立比對。 [整合筆記](../integrations/pteroai.md)
