@@ -275,7 +275,7 @@ describe("ticket shadow observer", () => {
     expect(f.providerFetch.mock.calls.map(([url]) => requestUrl(url).href)).toContain(`${environment.PTERODACTYL_BASE_URL}/api/application/servers/external/41`);
     expect(f.parent.send).not.toHaveBeenCalled();
     expect(f.parent.threads.create).toHaveBeenCalledExactlyOnceWith({ name: "客服草稿審閱", type: ChannelType.PrivateThread, invitable: false });
-    expect(f.tempMessage.edit).toHaveBeenCalledExactlyOnceWith(`<@&${TICKET_STAFF_ROLE_ID}>`);
+    expect(f.tempMessage.edit).toHaveBeenCalledExactlyOnceWith(`<@${staffId}>`);
     const payload = f.sendDraft.mock.calls[0]![0];
     expect(payload).toMatchObject({ allowedMentions: { parse: [], repliedUser: false } });
     expect(payload.content).toContain(documentation);
@@ -287,7 +287,7 @@ describe("ticket shadow observer", () => {
     expect(f.reportFailure).not.toHaveBeenCalled();
     expect(log.mock.calls).toEqual([
       [JSON.stringify({ event: "shadow_admission", channelId, openerId: customerId, source: "embed", outcome: "admitted" })],
-      [JSON.stringify({ event: "shadow_draft", channelId, outcome: "succeeded", stage: "openThread.roleMention" })],
+      [JSON.stringify({ event: "shadow_draft", channelId, outcome: "succeeded", stage: "openThread.individualMentions", mentioned: 1 })],
       [JSON.stringify({ event: "shadow_draft", channelId, outcome: "drafted", stage: "publish" })]
     ]);
   });
@@ -399,7 +399,7 @@ describe("ticket shadow observer", () => {
     expect(f.parent.threads.create).toHaveBeenCalledExactlyOnceWith({
       name: "客服草稿審閱", type: ChannelType.PrivateThread, invitable: false
     });
-    expect(f.tempMessage.edit).toHaveBeenCalledExactlyOnceWith(`<@&${TICKET_STAFF_ROLE_ID}>`);
+    expect(f.tempMessage.edit).toHaveBeenCalledExactlyOnceWith(`<@${staffId}>`);
     expect(f.sendDraft).toHaveBeenCalledTimes(2);
     expect(f.deleteMessage).not.toHaveBeenCalled();
     expect(f.parent.send).not.toHaveBeenCalled();
@@ -892,14 +892,14 @@ describe("ticket shadow observer", () => {
     }));
   });
 
-  it("身分組提及編輯失敗時記錄安全的錯誤資訊，依實際成員決定是否發佈", async () => {
+  it("逐一提及編輯失敗時記錄安全的錯誤資訊，依實際成員決定是否發佈", async () => {
     const error = captureLog("error");
     const f = await fixture({ allowlist: true });
     await f.observer.admitExisting(f.parent, [f.opener()]);
     const code = RESTJSONErrorCodes.MissingPermissions;
     const failure = new DiscordAPIError({ code, message: `測試錯誤含有 ${customerId} 和 ${question}` }, code, 403,
       "PATCH", `https://discord.example.invalid/channels/${threadId}/messages/1`,
-      { body: { content: `<@&${TICKET_STAFF_ROLE_ID}>` }, files: undefined });
+      { body: { content: `<@${staffId}>` }, files: undefined });
     f.tempMessage.edit.mockRejectedValueOnce(failure);
 
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
@@ -909,7 +909,8 @@ describe("ticket shadow observer", () => {
     expect(f.sendDraft).toHaveBeenCalledOnce();
     expect(f.parent.send).not.toHaveBeenCalled();
     expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
-      event: "shadow_draft", channelId, outcome: "failed", stage: "openThread.roleMention",
+      event: "shadow_draft", channelId, outcome: "failed", stage: "openThread.individualMentions",
+      mentioned: 0,
       error: "Discord API 錯誤 50013 (MissingPermissions)"
     }));
   });
@@ -944,7 +945,8 @@ describe("ticket shadow observer", () => {
     f.directory.list.mockRejectedValueOnce(new Error("無法取得身分組名單"));
 
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
-    expect(f.directory.list).toHaveBeenCalledOnce();
+    // 開啟討論串時掃描名單失敗一次，發佈時再取一次名單。
+    expect(f.directory.list).toHaveBeenCalledTimes(2);
     expect(f.sendDraft).toHaveBeenCalledOnce();
     expect(f.parent.send).not.toHaveBeenCalled();
   });
