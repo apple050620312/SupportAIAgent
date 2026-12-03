@@ -41,6 +41,8 @@ interface Opening {
   readonly scope: TicketScope;
   /** Undefined means there is no service hint. Null means the hint was unusable. */
   readonly serviceHint: string | null | undefined;
+  /** 開單嵌入標題的類別與子類別（例如「售後服務 - 伺服器問題」），供客服迴圈參考；非嵌入開單時沒有。 */
+  readonly categoryLabel: string | undefined;
 }
 type GuildMemberDirectory = Parameters<typeof discordStaffRoleMembers>[0];
 type GuildRoleMember = Awaited<ReturnType<GuildMemberDirectory["fetch"]>>;
@@ -67,6 +69,8 @@ interface ObservedTicket {
   snapshot?: TicketSnapshot;
   selectedServiceRef: string | null;
   retired: boolean;
+  /** 客服在單內的最新回覆內容（截短），供後續草稿參考，避免重複詢問已回答的事。 */
+  lastStaffMessage?: string;
 }
 export type EscalateShadowHandoff = (ticket: RelayTicket, handoff: AgentHandoff) => Promise<void>;
 export type PublishShadowRelayDraft = (ticket: RelayTicket, id: string, text: string) => Promise<void>;
@@ -142,7 +146,13 @@ function openingFrom(message: ObservedMessage, channel: ObservedChannel, guildId
   const serviceHint = id && Number.isSafeInteger(Number(id)) && product?.url === expected.href
     ? `whmcs-service:${id}`
     : product?.title?.startsWith("#") || product?.url?.startsWith(servicePage.href) ? null : undefined;
-  return { messageId: message.id, source: "embed", scope, serviceHint };
+  return { messageId: message.id, source: "embed", scope, serviceHint, categoryLabel: openerCategoryLabel(message.embeds[0]?.title ?? null) };
+}
+
+/** 從開單嵌入標題取出類別與子類別（例如「售後服務 - 伺服器問題」）；格式不符時不回傳。 */
+function openerCategoryLabel(title: string | null): string | undefined {
+  if (!title || !openerTitle.test(title)) return undefined;
+  return title.replace(/^[^\s．]+．\s*/u, "");
 }
 
 /** Shadow composition using Discord as ticket ingress and Core as the account authorization boundary. */
@@ -327,12 +337,20 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     for (const id of ids) markProcessed(ticket, id);
   }
 
-  /** 把一批連續客戶訊息合併成一則提示，依訊息順序串接。 */
-  function combineBurstMessages(pending: { message: ObservedMessage }[]): ObservedMessage {
+  /** 把一批連續客戶訊息合併成一則提示，依訊息順序串接；客服單背景另外帶在 context，不混進客戶訊息。 */
+  function combineBurstMessages(pending: { message: ObservedMessage }[], context?: string): ObservedMessage {
     const sorted = [...pending].sort((a, b) => BigInt(a.message.id) < BigInt(b.message.id) ? -1 : 1);
     const last = sorted[sorted.length - 1]!.message;
     const content = sorted.map(({ message }) => message.content).join("\n").slice(0, SHADOW_BURST_MAX_PROMPT_LENGTH);
-    return { ...last, content };
+    return { ...last, content, ...(context ? { context } : {}) };
+  }
+
+  /** 客服單背景：類別與客服最新回覆，供客服迴圈判讀意圖與避免重複詢問。 */
+  function ticketContext(ticket: ObservedTicket): string | undefined {
+    const parts: string[] = [];
+    if (ticket.opening?.categoryLabel) parts.push(`Category: ${ticket.opening.categoryLabel}`);
+    if (ticket.lastStaffMessage) parts.push(`Latest staff reply: ${ticket.lastStaffMessage}`);
+    return parts.length ? parts.join("\n") : undefined;
   }
 
   function logAdmission(channelId: string, openerId: string | null, source: Opening["source"], outcome: "admitted" | "skipped", reason?: string) {
@@ -426,7 +444,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       checked.add(owner);
       if (isStaff(await verifiedMember(owner))) continue;
       return { messageId: message.id, source: "message", scope: { guildId: setup.guildId, channelId: channel.id, discordUserId: owner },
-        serviceHint: undefined };
+        serviceHint: undefined, categoryLabel: undefined };
     }
   }
 
@@ -462,6 +480,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     const staffByAuthor = new Map<string, boolean>();
     const staffIds: bigint[] = [];
     const earliestCandidate = BigInt(candidates[0]!.id);
+    let latestStaff: { id: bigint; content: string } | undefined;
     for (const message of messages.values()) {
       const author = message.author.id;
       if (author === owner || !humanMessage(message) || deleted.has(message.id) || BigInt(message.id) <= earliestCandidate) continue;
@@ -470,8 +489,15 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
         staff = isStaff(await verifiedMember(author));
         staffByAuthor.set(author, staff);
       }
-      if (staff) staffIds.push(BigInt(message.id));
+      if (staff) {
+        staffIds.push(BigInt(message.id));
+        const content = message.content.trim();
+        if (content && (!latestStaff || BigInt(message.id) > latestStaff.id)) {
+          latestStaff = { id: BigInt(message.id), content: content.slice(0, 200) };
+        }
+      }
     }
+    if (latestStaff) ticket.lastStaffMessage = latestStaff.content;
     const burst: ObservedMessage[] = [];
     for (const candidate of candidates) {
       if (staffIds.some(id => id > BigInt(candidate.id))) {
@@ -610,7 +636,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     }
     if (ticket.retired || observed.get(channelId) !== ticket) { settle("ignored"); return; }
     try {
-      const combined = combineBurstMessages(pending);
+      const combined = combineBurstMessages(pending, ticketContext(ticket));
       const source = pending.every(entry => entry.source === "backfill") ? "backfill" as const : undefined;
       const outcome = await tickets.receive(combined, source);
       settle(outcome === "drafted" || outcome === "sent" ? outcome : outcome === "silenced" ? "silenced" : "ignored");
@@ -729,9 +755,12 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
         await pending;
         if (deleted?.has(message.id)) return "ignored";
       }
-      // 客服回覆時，取消待處理的訊息批次（這些訊息已由客服接手，不再草稿）。
-      if (ticket.burst.length && humanMessage(message) && message.author.id !== ticket.opening?.scope.discordUserId) {
-        if (isStaff(await verifiedMember(message.author.id))) await cancelBurst(ticket);
+      // 客服回覆時，記錄最新回覆內容供後續草稿參考；若有待處理的訊息批次，一併取消（已由客服接手，不再草稿）。
+      if (ticket && humanMessage(message) && message.author.id !== ticket.opening?.scope.discordUserId) {
+        if (isStaff(await verifiedMember(message.author.id))) {
+          if (message.content.trim()) ticket.lastStaffMessage = message.content.trim().slice(0, 200);
+          if (ticket.burst.length) await cancelBurst(ticket);
+        }
         return "ignored";
       }
       return queueBurst(ticket, message);

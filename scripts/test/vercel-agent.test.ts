@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MockLanguageModelV4 } from "ai/test";
-import { FileHistoryStore, READ_ONLY_TOOLS, SYSTEM_PROMPT, answerCompletenessCheck, contentCoverageCheck, evaluateCitationGate, hasAccountBlockerCue, renderPassageIds, retrievalConfidence, repairRequiredTaskDraft, createLiveModel, type DraftVerifier } from "@support-ai-agent/agent-loop";
+import { FileHistoryStore, READ_ONLY_TOOLS, SYSTEM_PROMPT, DRAFT_INTENT_GUIDANCE, answerCompletenessCheck, contentCoverageCheck, evaluateCitationGate, hasAccountBlockerCue, renderPassageIds, retrievalConfidence, repairRequiredTaskDraft, createLiveModel, type DraftVerifier } from "@support-ai-agent/agent-loop";
 import { permissionMatrix } from "../../apps/support-core/dist/src/services/permission-matrix.js";
 import { MarkdownKnowledgeProvider } from "../../apps/support-core/dist/src/adapters/markdown-knowledge-provider.js";
 import { OpenAIEmbeddings, SemanticKnowledgeProvider, corpusDigest } from "../../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
@@ -20,6 +20,28 @@ async function setup(knowledge?: Parameters<typeof createMockSupport>[1], reads?
   const request = { sessionId: MOCK_SCOPE.channelId, ticketToken: await harness.bridge.contextForCustomer(MOCK_SCOPE), prompt: "status" };
   return { root, harness, request, signal: new AbortController().signal };
 }
+
+describe("draft intent guidance", () => {
+  it("covers intent, tools-first, social replies and never-bare handoff", () => {
+    expect(DRAFT_INTENT_GUIDANCE).toContain("SOCIAL_REPLY");
+    expect(DRAFT_INTENT_GUIDANCE).toContain("需要向客戶確認：");
+    expect(DRAFT_INTENT_GUIDANCE).toContain("已確認與缺少的資料：");
+    expect(DRAFT_INTENT_GUIDANCE).toContain("I don't know");
+    expect(DRAFT_INTENT_GUIDANCE).toMatch(/thank-you/i);
+    expect(DRAFT_INTENT_GUIDANCE).toMatch(/read-only tools/i);
+  });
+
+  it("keeps the live prompt free of shadow-only intent guidance and ticket context", async () => {
+    const { root, harness, request, signal } = await setup();
+    const model = new MockLanguageModelV4({ doGenerate: [mockCall("search_support_knowledge", { query: "status" }), mockText(DEMO_ANSWER)] });
+    const result = await demoRunner(harness, root, model).run({ ...request, context: "Category: 售後服務 - 伺服器問題" }, signal);
+    expect(result.reply).toBe(DEMO_ANSWER);
+    const firstPrompt = JSON.stringify(model.doGenerateCalls[0]?.prompt);
+    expect(firstPrompt).not.toContain("SOCIAL_REPLY");
+    expect(firstPrompt).not.toContain("需要向客戶確認");
+    expect(firstPrompt).not.toContain("售後服務");
+  });
+});
 
 describe("reinstall task coverage", () => {
   const prompt = "我刪除全部資料會影響世界嗎？";

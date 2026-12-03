@@ -8,9 +8,11 @@ export interface TicketCustomerMessage {
   readonly guildId: string | null; readonly channelId: string;
   readonly author: { id: string; bot: boolean }; readonly content: string;
   readonly channel?: { readonly parentId?: string | null };
+  /** 客服單背景（類別、客服最新回覆），只供客服迴圈參考，不屬於客戶訊息本身。 */
+  readonly context?: string;
 }
 export interface TicketAgentRunner {
-  run(request: { sessionId: string; ticketToken: string; prompt: string }, signal: AbortSignal): Promise<{ reply: string }>;
+  run(request: { sessionId: string; ticketToken: string; prompt: string; context?: string }, signal: AbortSignal): Promise<{ reply: string }>;
 }
 export type ShadowVerdict = "accepted-as-is" | "accepted-with-edits" | "rejected";
 /** Use a fixed stage and a journal-safe message. Include a staff reviewer's ID for failures that apply only to them. */
@@ -320,7 +322,7 @@ export class DiscordTicketSupport {
       let response: { reply: string };
       stage = "agent.run";
       try {
-        response = await this.agent.run({ sessionId: lease.sessionId, ticketToken, prompt: message.content }, lease.abort.signal);
+        response = await this.agent.run({ sessionId: lease.sessionId, ticketToken, prompt: message.content, ...(message.context ? { context: message.context } : {}) }, lease.abort.signal);
       } catch {
         this.record("agent_turn", lease.abort.signal.aborted ? "denied" : "failed");
         if (lease.abort.signal.aborted || this.#leases.get(message.channelId) !== lease) return "silenced" as const;
