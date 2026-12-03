@@ -1107,4 +1107,50 @@ describe("ticket shadow observer", () => {
     expect(content).toContain("我不知道，現有資料不足以確認答案，需要人工客服協助。");
     expect(content).toContain("已嘗試唯讀工具 search_support_knowledge");
   });
+
+  it("客人只說謝謝時，草稿回覆不客氣而不是我不知道，也不轉人工", async () => {
+    const model = new MockLanguageModelV4({ doGenerate: [
+      mockCall("search_support_knowledge", { query: "謝謝" }),
+      mockText("不客氣，很高興能幫上忙，有問題隨時再找我們。\nSOCIAL_REPLY")
+    ] });
+    const f = await fixture({ model });
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener());
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, "好的謝謝")))
+      .resolves.toBe("drafted");
+    const content = f.sendDraft.mock.calls[0]![0].content;
+    expect(content).toContain("不客氣");
+    expect(content).not.toContain("我不知道");
+    expect(content).not.toContain("需要向客戶確認");
+    expect(content).not.toContain("SOCIAL_REPLY");
+    await flushMicrotasks();
+    expect(f.escalate).not.toHaveBeenCalled();
+  });
+
+  it("謝謝後面還有問題時，把整則當成問題回答而不是只回不客氣", async () => {
+    const turn = [mockCall("get_my_server_status"), mockCall("search_support_knowledge", { query: "server status" }), mockText(draft)];
+    const f = await fixture({ model: new MockLanguageModelV4({ doGenerate: [...turn] }) });
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener());
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, "謝謝，請問 server status 如何？")))
+      .resolves.toBe("drafted");
+    const content = f.sendDraft.mock.calls[0]![0].content;
+    expect(content).toContain("The server is running.");
+    expect(content).not.toContain("SOCIAL_REPLY");
+    await flushMicrotasks();
+    expect(f.escalate).not.toHaveBeenCalled();
+  });
+
+  it("草稿時把客服單類別與客服最新回覆交給客服迴圈參考", async () => {
+    const turn = [mockCall("get_my_server_status"), mockCall("search_support_knowledge", { query: "server status" }), mockText(draft)];
+    const f = await fixture({ model: new MockLanguageModelV4({ doGenerate: [...turn, ...turn] }) });
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener());
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, "伺服器連不上。"))).resolves.toBe("drafted");
+    await expect(f.observer.receive(f.message({ id: staffId, bot: false }, "我看一下 log，稍等"))).resolves.toBe("ignored");
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, "還沒好嗎？"))).resolves.toBe("drafted");
+    const calls = JSON.stringify(f.model.doGenerateCalls);
+    expect(calls).toContain("售後服務 - 伺服器問題");
+    expect(calls).toContain("我看一下 log，稍等");
+  });
 });
