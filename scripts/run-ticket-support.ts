@@ -14,31 +14,31 @@ import { buildApp } from "../apps/support-core/dist/src/app.js";
 import { loadTicketKnowledge, prepareTicketSupport, shadowAutoAdmissionEnabled, TicketSupportSetupError } from "./lib/ticket-support-setup.js";
 import { privateDiscordAudit } from "./lib/discord-support-audit.js";
 
-/** Deprecated baseline launcher. The observer attaches to the management bot in run-discord-management.ts. */
+/** 已停用維護的原版 bot 啟動器。現行觀察器由 run-discord-management.ts 掛載至管理 bot。 */
 async function main() {
-  // Capture before baseline src/index.js replaces process.env with its own config.
+  // 在原版 bot 的 src/index.js 覆寫 process.env 前保留設定。
   const environment = { ...process.env };
   const autoAdmit = shadowAutoAdmissionEnabled(environment);
   if (!autoAdmit && !environment.SHADOW_TICKET_CHANNEL_IDS?.trim()) {
-    console.log("Ticket shadow mode is disabled: auto-admission is off and the channel allowlist is empty");
+    console.log("已暫停客服單草稿模式。自動納入已關閉，頻道允許清單為空。");
     return;
   }
-  const setup = prepareTicketSupport(environment, fetch, true);
+  const setup = prepareTicketSupport(environment);
   const shadowRoot = resolve(".ticket-shadow");
   await mkdir(shadowRoot, { recursive: true, mode: 0o700 });
   const append = (file: string, entry: unknown) =>
     appendFile(resolve(shadowRoot, file), JSON.stringify(entry) + "\n", { mode: 0o600 });
   const runnerModel = createLiveModel(environment);
-  // Load only reviewed local documentation before importing the live baseline.
+  // 載入原版 bot 前先讀取已審閱的本機文件。
   const knowledge = await loadTicketKnowledge(setup.knowledgeRoot, environment);
-  if (!isAbsolute(setup.root)) throw new TicketSupportSetupError("TICKET_BOT_ROOT must be an absolute extracted baseline directory");
+  if (!isAbsolute(setup.root)) throw new TicketSupportSetupError("TICKET_BOT_ROOT 必須是解壓縮後原版 bot 的絕對目錄路徑");
   const root = resolve(setup.root);
   const metadata: unknown = JSON.parse(await readFile(resolve(root, "package.json"), "utf8"));
   if (!metadata || typeof metadata !== "object" || !("main" in metadata) || metadata.main !== "src/index.js") {
-    throw new TicketSupportSetupError("Baseline package must use the inspected src/index.js entry");
+    throw new TicketSupportSetupError("原版 bot 套件必須使用已核對的 src/index.js 入口");
   }
   const baselineRequire = createRequire(resolve(root, "package.json"));
-  // These are the actual shared baseline model/cache, not a second DB connection.
+  // 共用原版 bot 的資料模型與快取，沿用同一個資料庫連線。
   const model = baselineRequire(resolve(root, "src/database/models/ticket.js")) as Parameters<typeof legacyMongooseReader>[0] & Record<string, unknown>;
   const reader = legacyMongooseReader(model);
   type BaselineClient = {
@@ -53,7 +53,7 @@ async function main() {
   const adapter = new LegacyTicketAdapter(reader, { send: () => Promise.reject(new TicketBridgeError()) });
   const restore = installLegacyMutationGuard(model, adapter);
   const bridge = new TicketBridge(adapter, adapter, setup.tokens);
-  // Baseline uses relative paths for handlers/transcripts; leave its source files untouched.
+  // 原版 bot 以相對路徑載入事件處理器與對話記錄。
   process.chdir(root);
   const client = baselineRequire(resolve(root, "src/index.js")) as BaselineClient;
   let detach = () => undefined as void;
@@ -104,16 +104,16 @@ async function main() {
     await app.listen({ host: "127.0.0.1", port: setup.port });
     for (const channelId of setup.channelIds) await tickets.enableChannel(setup.guildId, channelId);
     detach = attachTicketSupportEvents(client, tickets, (code) => console.error(code));
-    console.log("Ticket support ready in draft-only shadow mode");
+    console.log("客服單草稿模式已就緒。");
     const stop = () => { detach(); restore(); void app?.close().finally(() => process.exit(0)); };
     process.once("SIGINT", stop); process.once("SIGTERM", stop);
   } catch {
     detach(); restore(); await app?.close();
-    throw new TicketSupportSetupError("Ticket support startup failed safely; inspect the baseline environment locally");
+    throw new TicketSupportSetupError("客服單草稿模式啟動失敗。請在本機檢查原版 bot 的環境設定。");
   }
 }
 try { await main(); }
 catch (error: unknown) {
-  console.error(error instanceof TicketSupportSetupError ? error.message : "Ticket support setup failed safely");
+  console.error(error instanceof TicketSupportSetupError ? error.message : "客服單草稿模式設定失敗。");
   process.exit(1);
 }

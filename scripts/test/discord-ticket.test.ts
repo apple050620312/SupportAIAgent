@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
-import { LegacyTicketAdapter, TicketBridge, installLegacyMutationGuard, DiscordTicketSupport, attachTicketSupportEvents, createOpenClawTicketRunner, type DiscordTicketSupportOptions, type TicketAgentRunner, type ShadowMode } from "@support-ai-agent/ticket-bridge";
+import { LegacyTicketAdapter, TicketBridge, installLegacyMutationGuard, DiscordTicketSupport, attachTicketSupportEvents, type DiscordTicketSupportOptions, type TicketAgentRunner, type ShadowMode } from "@support-ai-agent/ticket-bridge";
 import { TicketContextTokens } from "@support-ai-agent/trusted-context";
 import { MOCK_SCOPE, MOCK_OTHER_SCOPE } from "../lib/mock-support.js";
 
@@ -307,32 +307,5 @@ describe("Discord shadow drafts", () => {
     expect(f.discard).toHaveBeenCalledTimes(result === "silenced" ? 1 : 0);
     expect(f.run.mock.calls[0]?.[1].aborted).toBe(result === "silenced");
     expect(f.send).not.toHaveBeenCalled();
-  });
-});
-
-describe("bot to OpenClaw native HTTP transport", () => {
-  it("formulates the fixed request with body-only capsule and header-only Gateway auth", async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response('{"reply":"Synthetic reply"}', { headers: { "content-type": "application/json" } }));
-    const runner = createOpenClawTicketRunner("http://127.0.0.1:18789", "synthetic-gateway-key", fetchMock);
-    const request = { sessionId: "synthetic-session", ticketToken: "synthetic-ticket-capsule", prompt: "Synthetic input" };
-    expect(await runner.run(request, new AbortController().signal)).toEqual({ reply: "Synthetic reply" });
-    const [url, init] = fetchMock.mock.calls[0]!;
-    expect(url).toBe("http://127.0.0.1:18789/hosting-support/turn");
-    expect(init?.headers).toMatchObject({ authorization: "Bearer synthetic-gateway-key" });
-    expect(JSON.parse(init?.body as string)).toEqual(request); expect(init?.redirect).toBe("error");
-  });
-  it.each([401, 403, 500])("does not retry HTTP %s or expose raw error", async (status) => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response("synthetic-private-error", { status }));
-    const runner = createOpenClawTicketRunner("https://gateway.example.invalid", "synthetic-key", fetchMock);
-    await expect(runner.run({ sessionId: "synthetic", ticketToken: "synthetic", prompt: "Synthetic" }, new AbortController().signal)).rejects.toThrow("Ticket operation");
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-  it("rejects remote HTTP and stops before network when cancelled", async () => {
-    const fetchMock = vi.fn<typeof fetch>();
-    expect(() => createOpenClawTicketRunner("http://remote.example.invalid", "synthetic", fetchMock)).toThrow();
-    const controller = new AbortController(); controller.abort();
-    await expect(createOpenClawTicketRunner("https://gateway.example.invalid", "synthetic", fetchMock)
-      .run({ sessionId: "synthetic", ticketToken: "synthetic", prompt: "Synthetic" }, controller.signal)).rejects.toThrow();
-    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

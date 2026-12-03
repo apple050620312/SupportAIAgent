@@ -6,7 +6,6 @@ export { LegacyTicketAdapter, legacyMongooseReader, installLegacyMutationGuard }
 export type { LegacyTicketReader, LegacyDiscordTransport } from "./legacy-ticket.js";
 export { DEFAULT_HUMAN_IDLE_MS, DiscordTicketSupport, attachTicketSupportEvents } from "./discord-ticket.js";
 export type { DiscordTicketSupportOptions, ReportShadowDraftFailure, TicketAgentRunner, TicketCustomerMessage, ShadowMode, ShadowThread, ShadowVerdict, ShadowVerdictEntry } from "./discord-ticket.js";
-export { createOpenClawTicketRunner } from "./openclaw-runner.js";
 
 export interface TicketStore {
   read(scope: TicketScope): Promise<TicketSnapshot | null>;
