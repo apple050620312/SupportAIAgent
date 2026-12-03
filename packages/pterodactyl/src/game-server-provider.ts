@@ -2,9 +2,10 @@ import { Value } from "@sinclair/typebox/value";
 import {
   isCanonicalDiscordSnowflake, MutationOperationSchema,
   type ActorContext, type FileContentsResponse, type FileListResponse, type GameServer,
-  type HostingService, type MutationOperation, type ServerResources, type ServerStatus, type StartupConfigResponse
+  type HostingService, type MutationOperation, type RedactedServerLogs, type ServerResources, type ServerStatus, type StartupConfigResponse
 } from "@support-ai-agent/contracts";
 import { count, httpsInstallationBase, positiveId, ProviderReadError, readJson, record, safeLabel } from "@support-ai-agent/provider-http";
+import { recentRedactedLogLines } from "./server-log-lines.js";
 
 export interface ReadOnlyPterodactylConfig {
   readonly baseUrl: string;
@@ -127,6 +128,11 @@ export class PterodactylGameServerProvider {
     });
     const content = await this.readText(response);
     return { path: file, content };
+  }
+
+  async read(server: GameServer, actor: ActorContext): Promise<RedactedServerLogs> {
+    const { content } = await this.readFile(server, "/logs/latest.log", actor);
+    return { trust: "untrusted_data", lines: recentRedactedLogLines(content) };
   }
 
   async getStartupConfig(server: GameServer, actor: ActorContext): Promise<StartupConfigResponse> {

@@ -82,6 +82,8 @@ function prepareProviders(environment: Environment, fetchImpl: typeof fetch) {
         }
       }
     },
+    gameServerFiles: pterodactyl,
+    logs: pterodactyl,
     gameServers: pterodactyl });
   return { support, tokens: new TicketContextTokens(value(environment, "TICKET_CONTEXT_KEY")), whmcsBaseUrl: whmcsConfig.baseUrl };
 }

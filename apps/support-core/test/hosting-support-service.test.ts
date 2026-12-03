@@ -147,6 +147,11 @@ describe("HostingSupportService", () => {
     expect(gameServers.requestedServiceRefs).toEqual([]);
   });
 
+  it("未設定日誌介接器時回報找不到服務", async () => {
+    const { subject } = createService();
+    await expect(subject.getServerLogs(actor, ownedService.serviceRef)).rejects.toBeInstanceOf(ServiceNotFoundError);
+  });
+
   it("fails closed before server lookup for another customer's service", async () => {
     const { subject, gameServers } = createService();
 
