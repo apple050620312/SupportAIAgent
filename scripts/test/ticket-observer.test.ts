@@ -4,11 +4,12 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockLanguageModelV4 } from "ai/test";
-import { ChannelType, DiscordAPIError, Events, PermissionFlagsBits, RESTJSONErrorCodes } from "discord.js";
+import { ChannelType, Collection, DiscordAPIError, Events, PermissionFlagsBits, PermissionsBitField, RESTJSONErrorCodes, type TextChannel } from "discord.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MarkdownKnowledgeProvider } from "../../apps/support-core/dist/src/adapters/markdown-knowledge-provider.js";
 import { SupportKnowledgeService } from "../../apps/support-core/dist/src/services/support-knowledge-service.js";
-import { TICKET_STAFF_ROLE_ID } from "../lib/discord-shadow.js";
+import { DRAFT_THREAD_NAME, TICKET_STAFF_ROLE_ID } from "../lib/discord-shadow.js";
+import { readTicketBacklog } from "../lib/ticket-observer-runtime.js";
 import { attachTicketObserverEvents, createTicketObserver, type TicketObserverEvents } from "../lib/ticket-observer.js";
 import { OBSERVER_BOT_ID, TICKET_BOT_ID, prepareTicketObserver } from "../lib/ticket-support-setup.js";
 import { mockCall, mockText } from "../lib/vercel-agent-demo.js";
@@ -137,31 +138,35 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
     SHADOW_TICKET_CHANNEL_IDS: options.allowlist ? channelId : undefined
   }, providerFetch);
   const readBacklog = vi.fn<Parameters<typeof createTicketObserver>[1]["readBacklog"]>()
-    .mockResolvedValue({ channel: parent, messages: [], hasDraftThread: false });
-  const observer = createTicketObserver(setup, {
-    root, model,
-    verifyDraft: ({ draft, passages, accountReads }) => {
-      const status = accountReads.get_my_server_status;
-      const claimsSupported = !draft.includes("The server is running.") ||
-        (typeof status === "object" && status !== null && "status" in status && status.status === "running");
-      return Promise.resolve({ claimsSupported, complete: claimsSupported, references: passages.map(passage => passage.label) });
-    },
-    knowledge: new SupportKnowledgeService(new MarkdownKnowledgeProvider(root)),
-    fetchChannel: id => Promise.resolve(id === channelId ? parent : id === threadId ? thread : null),
-    readBacklog,
-    guildMembers: directory,
-    coreFetch: async (input, init) => {
-      const response = await observer.app.inject({
-        url: requestUrl(input).pathname, method: init?.method === "POST" ? "POST" : "GET",
-        headers: Object.fromEntries(new Headers(init?.headers)),
-        ...(typeof init?.body === "string" ? { payload: init.body } : {})
-      });
-      return Response.json(response.json(), { status: response.statusCode });
-    }
-  });
+    .mockResolvedValue({ channel: parent, messages: [], draftThreadId: undefined });
   const gateway = new EventEmitter<TicketObserverEvents>();
-  const detach = attachTicketObserverEvents(gateway, observer, reportFailure);
-  cleanup.push(() => observer.app.close(), detach);
+  function startObserver(model: MockLanguageModelV4) {
+    const observer = createTicketObserver(setup, {
+      root, model,
+      verifyDraft: ({ draft, passages, accountReads }) => {
+        const status = accountReads.get_my_server_status;
+        const claimsSupported = !draft.includes("The server is running.") ||
+          (typeof status === "object" && status !== null && "status" in status && status.status === "running");
+        return Promise.resolve({ claimsSupported, complete: claimsSupported, references: passages.map(passage => passage.label) });
+      },
+      knowledge: new SupportKnowledgeService(new MarkdownKnowledgeProvider(root)),
+      fetchChannel: id => Promise.resolve(id === channelId ? parent : id === threadId ? thread : null),
+      readBacklog,
+      guildMembers: directory,
+      coreFetch: async (input, init) => {
+        const response = await observer.app.inject({
+          url: requestUrl(input).pathname, method: init?.method === "POST" ? "POST" : "GET",
+          headers: Object.fromEntries(new Headers(init?.headers)),
+          ...(typeof init?.body === "string" ? { payload: init.body } : {})
+        });
+        return Response.json(response.json(), { status: response.statusCode });
+      }
+    });
+    const detach = attachTicketObserverEvents(gateway, observer, reportFailure);
+    return { observer, close() { detach(); return observer.app.close(); } };
+  }
+  let running = startObserver(model);
+  cleanup.push(() => running.close());
   let nextMessageId = 100000000000000020n;
   const message = (user: { id: string; bot: boolean }, content: string, channel: typeof parent | typeof thread = parent) => ({
     id: (nextMessageId++).toString(), guildId: channel.guildId, channelId: channel.id, channel, author: user, content,
@@ -181,8 +186,13 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
   });
   const historyPath = join(root, "history", createHash("sha256").update(JSON.stringify([guildId, channelId, customerId])).digest("hex") + ".json");
   const startedPath = join(root, "started", channelId);
-  return { observer, setup, providerFetch, model, gateway, parent, thread, directory, readBacklog, message, opener, closure, reportFailure,
+  return { observer: running.observer, setup, providerFetch, model, gateway, parent, thread, directory, readBacklog, message, opener, closure, reportFailure,
     deleteMessage, reviewerPermissions, sendDraft, tempMessage,
+    async restart(model: MockLanguageModelV4) {
+      await running.close();
+      running = startObserver(model);
+      return running.observer;
+    },
     setReviewer: (staff: boolean, id = staffId) => { reviewers.set(id, member(id, staff)); },
     async history(): Promise<unknown> { return JSON.parse(await readFile(historyPath, "utf8")); },
     started: () => readFile(startedPath, "utf8"),
@@ -281,7 +291,7 @@ describe("ticket shadow observer", () => {
     } else if (source === "pinned admission") {
       await expect(f.observer.admitExisting(f.parent, [opening])).resolves.toBe(false);
     } else {
-      f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, message], hasDraftThread: false });
+      f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, message], draftThreadId: undefined });
       await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
     }
     await expect(f.observer.receive(message)).resolves.toBe("ignored");
@@ -339,7 +349,7 @@ describe("ticket shadow observer", () => {
     const older = f.message({ id: customerId, bot: false }, "I need help with my server.");
     const reply = f.message({ id: staffId, bot: false }, "I am looking into this.");
     const latest = f.message({ id: customerId, bot: false }, question);
-    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, older, ...(withStaffReply ? [reply] : []), latest], hasDraftThread: false });
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, older, ...(withStaffReply ? [reply] : []), latest], draftThreadId: undefined });
 
     await expect(f.observer.scanExisting(f.parent)).resolves.toBe(true);
     await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
@@ -355,7 +365,7 @@ describe("ticket shadow observer", () => {
     const error = captureLog("error");
     const f = await fixture();
     const customer = f.message({ id: customerId, bot: false }, question);
-    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [customer], hasDraftThread: false });
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [customer], draftThreadId: undefined });
 
     await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
     expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
@@ -373,7 +383,7 @@ describe("ticket shadow observer", () => {
       const messages: Array<Parameters<typeof f.observer.receive>[0]> = reason === "no customer message" ? [opening] : [opening, customer];
       if (reason === "closure embed") messages.push(f.closure());
       if (reason === "revoked permissions") f.parent.permissionOverwrites.cache.delete(customerId);
-      f.readBacklog.mockResolvedValue({ channel: f.parent, messages, hasDraftThread: reason === "review thread" });
+      f.readBacklog.mockResolvedValue({ channel: f.parent, messages, draftThreadId: reason === "review thread" ? threadId : undefined });
 
       await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
       if (["review thread", "closure embed"].includes(reason)) {
@@ -384,18 +394,119 @@ describe("ticket shadow observer", () => {
     }
   );
 
-  it.each(["saved history", "prior attempt"])("skips startup replay after %s even without a review thread", async reason => {
+  it.each(["歷史紀錄", "開始標記"])("已有%s但沒有審閱討論串時，等下一則客戶訊息才建立討論串", async reason => {
     const f = await fixture();
-    if (reason === "saved history") await f.seedHistory();
+    if (reason === "歷史紀錄") await f.seedHistory();
     else await f.seedStarted();
     const opening = f.opener();
     const customer = f.message({ id: customerId, bot: false }, question);
-    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, customer], hasDraftThread: false });
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, customer], draftThreadId: undefined });
 
     await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
     await expect(f.observer.receive(customer)).resolves.toBe("ignored");
     expect(f.model.doGenerateCalls).toEqual([]);
     expect(f.parent.threads.create).not.toHaveBeenCalled();
+
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, "可以再幫我確認伺服器狀態嗎？")))
+      .resolves.toBe("drafted");
+    expect(f.parent.threads.create).toHaveBeenCalledOnce();
+    expect(f.sendDraft).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["沿用同一個使用中的審閱討論串", "active"],
+    ["沿用同一個已封存的審閱討論串", "archived"],
+    ["關閉的客服單仍停止觀察", "closed"],
+    ["失去發訊權限的客服單仍停止觀察", "lostSend"]
+  ] as const)("模擬重啟後%s", async (_description, state) => {
+    const f = await fixture();
+    const opening = f.opener();
+    const earlier = f.message({ id: customerId, bot: false }, "伺服器連不上。");
+    const answered = f.message({ id: customerId, bot: false }, question);
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(opening);
+    await expect(f.observer.receive(answered)).resolves.toBe("drafted");
+    await expect(f.started()).resolves.toBe("");
+    await expect(f.history()).resolves.toMatchObject([{ role: "user", content: question }, { role: "assistant" }]);
+    expect(f.parent.threads.create).toHaveBeenCalledOnce();
+
+    const reply = f.message({ id: staffId, bot: false }, "我已確認伺服器狀態。");
+    await expect(f.observer.receive(reply)).resolves.toBe("ignored");
+    const backlog = [opening, earlier, answered, reply, ...(state === "closed" ? [f.closure()] : [])];
+    const archived = state === "archived";
+    const existingThreads = new Collection([[f.thread.id, { ...f.thread, name: DRAFT_THREAD_NAME }]]);
+    const discordParent = {
+      ...f.parent,
+      guild: { members: { ...f.directory, me: member(OBSERVER_BOT_ID) } },
+      permissionsFor: () => new PermissionsBitField([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory]),
+      threads: {
+        fetchActive: vi.fn().mockResolvedValue({ threads: archived ? new Collection() : existingThreads }),
+        fetchArchived: vi.fn().mockResolvedValue({ threads: archived ? existingThreads : new Collection(), hasMore: false })
+      },
+      messages: { fetch: vi.fn().mockResolvedValue(new Collection(backlog.map(message => [message.id, message]))) }
+    };
+    f.readBacklog.mockImplementation(() => readTicketBacklog(discordParent as unknown as TextChannel));
+    const model = new MockLanguageModelV4({ doGenerate: [
+      mockCall("get_my_server_status"), mockCall("search_support_knowledge", { query: "server status" }), mockText(draft)
+    ] });
+    const restarted = await f.restart(model);
+    f.parent.threads.create.mockClear();
+    f.sendDraft.mockClear();
+    const log = captureLog("log");
+
+    const overwrites = f.parent.permissionOverwrites.cache;
+    const customerGrant = overwrites.get(customerId)!;
+    if (state === "lostSend") overwrites.delete(customerId);
+    await expect(restarted.scanExisting(f.parent)).resolves.toBe(false);
+    if (state === "lostSend") overwrites.set(customerId, customerGrant);
+    await expect(restarted.receive(earlier)).resolves.toBe("ignored");
+    await expect(restarted.receive(answered)).resolves.toBe("ignored");
+    expect(model.doGenerateCalls).toEqual([]);
+    expect(f.sendDraft).not.toHaveBeenCalled();
+
+    const retired = state === "closed" || state === "lostSend";
+    const followUp = "請再幫我確認一次伺服器狀態。";
+    await expect(restarted.receive(f.message({ id: customerId, bot: false }, followUp)))
+      .resolves.toBe(retired ? "ignored" : "drafted");
+    expect(f.parent.threads.create).not.toHaveBeenCalled();
+    expect(f.tempMessage.edit).toHaveBeenCalledOnce();
+    expect(f.readBacklog).toHaveBeenCalledOnce();
+    expect(f.parent.send).not.toHaveBeenCalled();
+    if (retired) {
+      expect(log).not.toHaveBeenCalled();
+      expect(model.doGenerateCalls).toEqual([]);
+      expect(f.sendDraft).not.toHaveBeenCalled();
+    } else {
+      expect(log).toHaveBeenCalledWith(JSON.stringify({
+        event: "shadow_admission", channelId, openerId: customerId, source: "embed", outcome: "admitted"
+      }));
+      expect(f.sendDraft).toHaveBeenCalledOnce();
+      expect(model.doGenerateCalls.length).toBeGreaterThan(0);
+      const id = /^Draft ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
+      await expect(restarted.receive(f.message({ id: staffId, bot: false }, `!draft ${id} accept`, f.thread)))
+        .resolves.toBe("reviewed");
+      await expect(f.history()).resolves.toMatchObject([
+        { role: "user", content: question }, { role: "assistant" },
+        { role: "user", content: followUp }, { role: "assistant" }
+      ]);
+    }
+  });
+
+  it("啟動掃描與後續客戶訊息同時抵達時，沿用既有討論串且只發佈一次", async () => {
+    const f = await fixture();
+    await f.seedStarted();
+    const opening = f.opener();
+    const followUp = f.message({ id: customerId, bot: false }, question);
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof f.readBacklog>>>();
+    f.readBacklog.mockReturnValueOnce(pending.promise);
+    const scan = f.observer.scanExisting(f.parent);
+    const receive = f.observer.receive(followUp);
+    pending.resolve({ channel: f.parent, messages: [opening, followUp], draftThreadId: threadId });
+
+    await expect(Promise.all([scan, receive])).resolves.toEqual([false, "drafted"]);
+    await expect(f.observer.receive(followUp)).resolves.toBe("ignored");
+    expect(f.parent.threads.create).not.toHaveBeenCalled();
+    expect(f.sendDraft).toHaveBeenCalledOnce();
   });
 
   it("admits a staff-answered ticket at startup and waits for a new customer message", async () => {
@@ -404,7 +515,7 @@ describe("ticket shadow observer", () => {
     const opening = f.opener();
     const answered = f.message({ id: customerId, bot: false }, "I need help with my server.");
     const reply = f.message({ id: staffId, bot: false }, "I have checked this for you.");
-    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, answered, reply], hasDraftThread: false });
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, answered, reply], draftThreadId: undefined });
 
     await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
     expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
@@ -425,7 +536,7 @@ describe("ticket shadow observer", () => {
     const f = await fixture();
     const opening = f.opener();
     const customer = f.message({ id: customerId, bot: false }, question);
-    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, customer], hasDraftThread: false });
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, customer], draftThreadId: undefined });
 
     await expect(Promise.all([
       f.observer.scanExisting(f.parent), f.observer.receive(customer), f.observer.scanExisting(f.parent)
@@ -443,7 +554,7 @@ describe("ticket shadow observer", () => {
     f.readBacklog.mockReturnValueOnce(pending.promise);
     const scan = f.observer.scanExisting(f.parent);
     const reply = f.observer.receive(f.message({ id: staffId, bot: false }, "I am handling this."));
-    pending.resolve({ channel: f.parent, messages: [opening, customer], hasDraftThread: false });
+    pending.resolve({ channel: f.parent, messages: [opening, customer], draftThreadId: undefined });
 
     await expect(Promise.all([scan, reply])).resolves.toEqual([false, "ignored"]);
     expect(f.model.doGenerateCalls).toEqual([]);
@@ -463,7 +574,7 @@ describe("ticket shadow observer", () => {
       return result.promise;
     });
     const customer = f.message({ id: customerId, bot: false }, question);
-    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, customer], hasDraftThread: false });
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, customer], draftThreadId: undefined });
     const receive = f.observer.receive(customer);
     await verifyingOpener.promise;
     await f.observer.receive(f.closure());

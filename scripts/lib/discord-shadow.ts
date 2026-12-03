@@ -97,7 +97,7 @@ function discordDraftErrorMessage(error: unknown): string | undefined {
 
 export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope: TicketScope,
   staff: ReadonlySet<string>, botId: string, roleMembers?: StaffRoleMembers,
-  reportFailure?: ReportShadowDraftFailure): Promise<ShadowThread> {
+  reportFailure?: ReportShadowDraftFailure, existingThreadId?: string): Promise<ShadowThread> {
   async function parent(): Promise<ParentChannel> {
     const channel = await fetchChannel(scope.channelId) as ParentChannel | null;
     if (channel?.type !== 0 || channel.id !== scope.channelId || channel.guildId !== scope.guildId) {
@@ -128,23 +128,29 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
     return thread;
   }
   let openStage = "openThread.checkParticipants";
-  let created: PrivateThread;
+  let threadId: string;
+  let created: PrivateThread | undefined;
   try {
     if (!botId || botId === scope.discordUserId || staff.has(scope.discordUserId)) {
       throw new PrivateDraftThreadError("Bot or reviewer configuration is invalid for this ticket");
     }
-    openStage = "openThread.parent";
-    const channel = await parent();
-    openStage = "openThread.create";
-    created = await channel.threads.create({ name: DRAFT_THREAD_NAME, type: 12, invitable: false });
-    openStage = "openThread.verifyBeforeMention";
-    verifyThread(created, created.id);
+    if (existingThreadId) {
+      threadId = existingThreadId;
+    } else {
+      openStage = "openThread.parent";
+      const channel = await parent();
+      openStage = "openThread.create";
+      created = await channel.threads.create({ name: DRAFT_THREAD_NAME, type: 12, invitable: false });
+      openStage = "openThread.verifyBeforeMention";
+      threadId = verifyThread(created, created.id).id;
+    }
   } catch (error) {
     reportFailure?.(openStage, discordDraftErrorMessage(error));
     throw error;
   }
-  let checkRoster = roleMembers?.roleIds.has(TICKET_STAFF_ROLE_ID) === true;
-  if (checkRoster) {
+  let checkRoster = false;
+  if (created && roleMembers?.roleIds.has(TICKET_STAFF_ROLE_ID)) {
+    checkRoster = true;
     let error: string | undefined;
     try {
       // 沿用客服單機器人的方式，在編輯既有訊息時加入身分組提及。
@@ -161,7 +167,7 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
     } catch { /* 日誌寫入失敗時仍繼續檢查發佈條件。 */ }
   }
   return {
-    id: created.id,
+    id: threadId,
     async publish(id, text, assertCurrent, reportPublishFailure) {
       const sent: Awaited<ReturnType<PrivateThread["send"]>>[] = [];
       const discard = async () => { await Promise.all(sent.map(message => message.delete())); };
@@ -172,7 +178,7 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
           stage = "publish.parent";
           const channel = await parent();
           stage = "publish.verify";
-          const thread = verifyThread(await fetchChannel(created.id) as PrivateThread | null, created.id);
+          const thread = verifyThread(await fetchChannel(threadId) as PrivateThread | null, threadId);
           const members = await thread.members.fetch({ cache: false });
           if (checkRoster) {
             checkRoster = false;

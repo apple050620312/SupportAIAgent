@@ -6,33 +6,42 @@ import { DRAFT_THREAD_NAME } from "./discord-shadow.js";
 import { attachTicketObserverEvents, createTicketObserver } from "./ticket-observer.js";
 import { loadTicketKnowledge, OBSERVER_BOT_ID, TicketSupportSetupError, type prepareTicketObserver } from "./ticket-support-setup.js";
 
-async function readTicketBacklog(channel: TextChannel) {
+export async function readTicketBacklog(channel: TextChannel) {
   const bot = channel.guild.members.me;
   if (!bot || !channel.permissionsFor(bot)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory])) {
     throw new Error("Ticket history is unavailable");
   }
-  const [active, privateArchive, publicArchive] = await Promise.all([
+  const [active, privateArchive] = await Promise.all([
     channel.threads.fetchActive(false),
-    channel.threads.fetchArchived({ type: "private", fetchAll: true, limit: 100 }, false),
-    channel.threads.fetchArchived({ type: "public", limit: 100 }, false)
+    channel.threads.fetchArchived({ type: "private", fetchAll: true, limit: 100 }, false)
   ]);
-  const hasDraftThread = [active, privateArchive, publicArchive].some(page => page.threads.some(thread => thread.name === DRAFT_THREAD_NAME));
-  const messages: Message<true>[] = [];
-  if (!hasDraftThread) {
-    // An incomplete archive cannot establish that a review thread is absent.
-    if (privateArchive.hasMore !== false || publicArchive.hasMore !== false) throw new Error("Ticket thread archive is incomplete");
-    const limit = 100;
-    let before: string | undefined;
-    for (;;) {
-      const page = await channel.messages.fetch({ limit, ...(before ? { before } : {}), cache: false });
-      messages.push(...page.values());
-      if (page.size < limit) break;
-      const oldest = page.lastKey();
-      if (!oldest || (before && BigInt(oldest) >= BigInt(before))) throw new Error("Ticket history did not advance");
-      before = oldest;
+  const draftThreadIds = new Set<string>();
+  for (const { threads } of [active, privateArchive]) {
+    for (const thread of threads.values()) {
+      if (thread.name === DRAFT_THREAD_NAME && thread.type === ChannelType.PrivateThread && thread.invitable === false &&
+          thread.ownerId === OBSERVER_BOT_ID && thread.parentId === channel.id && thread.guildId === channel.guildId) {
+        draftThreadIds.add(thread.id);
+      }
     }
   }
-  return { channel, messages, hasDraftThread };
+  if (draftThreadIds.size > 1) throw new Error("有多個私人審閱討論串，無法確認要沿用哪一個");
+  const [draftThreadId] = draftThreadIds;
+  if (!draftThreadId && privateArchive.hasMore !== false) {
+    throw new Error("私人討論串的封存清單不完整，無法確認是否已有審閱討論串");
+  }
+
+  const messages: Message<true>[] = [];
+  const limit = 100;
+  let before: string | undefined;
+  for (;;) {
+    const page = await channel.messages.fetch({ limit, ...(before ? { before } : {}), cache: false });
+    messages.push(...page.values());
+    if (page.size < limit) break;
+    const oldest = page.lastKey();
+    if (!oldest || (before && BigInt(oldest) >= BigInt(before))) throw new Error("客服單歷史訊息的分頁未前進");
+    before = oldest;
+  }
+  return { channel, messages, draftThreadId };
 }
 
 /** Start the observer on the ready client owned by the Discord launcher. */

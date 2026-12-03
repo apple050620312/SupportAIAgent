@@ -49,6 +49,7 @@ interface ObservedTicket {
   admission?: Promise<boolean>;
   inspection?: { events: InspectionMessages; result: Promise<ObservedMessage | undefined> };
   processedMessages?: Set<string>;
+  draftThreadId: string | undefined;
   started?: boolean;
   snapshot?: TicketSnapshot;
   selectedServiceRef: string | null;
@@ -63,7 +64,7 @@ interface ObserverDependencies {
   readBacklog(id: string): Promise<{
     channel: ObservedChannel;
     messages: readonly ObservedMessage[];
-    hasDraftThread: boolean;
+    draftThreadId: string | undefined;
   }>;
   guildMembers: GuildMemberDirectory;
   coreFetch?: typeof fetch;
@@ -106,7 +107,7 @@ function ownerCanSend(channel: ObservedChannel, owner: string): boolean {
 function openingFrom(message: ObservedMessage, channel: ObservedChannel, guildId: string, servicePage: URL): Opening | null {
   if (!openingEmbed(message) || message.guildId !== guildId || message.channelId !== channel.id) return null;
   const [owner, extra] = message.mentions.users.keys();
-  if (!isCanonicalDiscordSnowflake(owner) || extra !== undefined || !ownerCanSend(channel, owner)) return null;
+  if (!isCanonicalDiscordSnowflake(owner) || extra !== undefined) return null;
   const scope = { guildId, channelId: channel.id, discordUserId: owner };
   // The archived opener identifies a chosen service with a WHMCS service title and link.
   // Panel URLs, client names and WHMCS customer IDs are intentionally never copied.
@@ -236,7 +237,8 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       channelIds: setup.channelIds, autoAdmitGuildId: setup.guildId, autoAdmitCategoryIds: setup.categoryIds,
       assertDeliveryCurrent: ticketToken => { tokens.verify(ticketToken); },
       openThread: (scope, reportFailure) => openDiscordShadowThread(
-        id => id === scope.channelId ? fetchOpenParent(scope) : deps.fetchChannel(id), scope, staff, OBSERVER_BOT_ID, staffRoles, reportFailure),
+        id => id === scope.channelId ? fetchOpenParent(scope) : deps.fetchChannel(id),
+        scope, staff, OBSERVER_BOT_ID, staffRoles, reportFailure, ticketFor(scope)?.draftThreadId),
       recordVerdict: createShadowVerdictRecorder(deps.root)
     }
   });
@@ -255,7 +257,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
 
   function track(channel: ObservedChannel & { parentId: string }): ObservedTicket | undefined {
     if (observed.has(channel.id) || observed.size >= 1_000) return;
-    const ticket: ObservedTicket = { categoryId: channel.parentId, retired: false, selectedServiceRef: null };
+    const ticket: ObservedTicket = { categoryId: channel.parentId, retired: false, selectedServiceRef: null, draftThreadId: undefined };
     observed.set(channel.id, ticket);
     return ticket;
   }
@@ -339,10 +341,10 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
 
   async function inspect(ticket: ObservedTicket, channelId: string, events: InspectionMessages): Promise<ObservedMessage | undefined> {
     const { messages, live, deleted } = events;
-    const { channel, messages: backlog, hasDraftThread } = await deps.readBacklog(channelId);
+    const { channel, messages: backlog, draftThreadId } = await deps.readBacklog(channelId);
     const current = () => observed.get(channelId) === ticket && !ticket.retired;
     if (!current() || channel.id !== channelId || !eligible(channel) || channel.parentId !== ticket.categoryId) return;
-    if (hasDraftThread || backlog.some(closedEmbed)) {
+    if (backlog.some(closedEmbed)) {
       await retire(channelId);
       return;
     }
@@ -358,21 +360,33 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     if (extra) return;
     const opening = openingFrom(embed, channel, setup.guildId, servicePage);
     if (!opening) return;
-    if (autoAdmission && await previouslyStarted(opening.scope)) {
-      await retire(channelId);
-      return;
-    }
-
+    const started = autoAdmission && await previouslyStarted(opening.scope);
     if (!current()) return;
     if (deleted.has(embed.id)) {
       await retire(channelId);
       return;
     }
+    const resume = started || draftThreadId !== undefined;
+    const owner = opening.scope.discordUserId;
+    if (!ownerCanSend(channel, owner)) {
+      if (resume) await retire(channelId);
+      return;
+    }
+    ticket.started = started;
+    ticket.draftThreadId = draftThreadId;
     const processed = new Set<string>();
     ticket.processedMessages = processed;
-    if (!await recordOpening(ticket, channel, opening, () => openers().length === 1) || !events.replay) return;
+    if (!await recordOpening(ticket, channel, opening, () => openers().length === 1)) return;
+    if (resume) {
+      // 將已開始的客服單歷史標記為已處理，掃描期間收到的新事件仍由 Gateway 處理。
+      for (const message of backlog) {
+        if (message.guildId === setup.guildId && message.channelId === channelId && message.author.id === owner &&
+            !live.has(message.id)) processed.add(message.id);
+      }
+      return;
+    }
+    if (!events.replay) return;
 
-    const owner = opening.scope.discordUserId;
     let customer: ObservedMessage | undefined;
     for (const message of messages.values()) {
       if (deleted.has(message.id) || message.author.id !== owner || !humanMessage(message) ||
@@ -446,7 +460,8 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     },
     async admitExisting(channel: ObservedChannel, pinned: readonly ObservedMessage[]): Promise<boolean> {
       if (!setup.channelIds.has(channel.id) || !eligible(channel) || observed.has(channel.id)) return false;
-      const openings = pinned.flatMap(message => openingFrom(message, channel, setup.guildId, servicePage) ?? []);
+      const openings = pinned.flatMap(message => openingFrom(message, channel, setup.guildId, servicePage) ?? [])
+        .filter(opening => ownerCanSend(channel, opening.scope.discordUserId));
       if (openings.length !== 1) return false;
       const ticket = track(channel);
       if (!ticket) return false;
@@ -486,7 +501,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
           ticket.inspection.events.messages.set(message.id, message);
         } else if (ticket?.timer && !ticket.opening) {
           const opening = openingFrom(message, channel, setup.guildId, servicePage);
-          if (opening) await recordOpening(ticket, channel, opening);
+          if (opening && ownerCanSend(channel, opening.scope.discordUserId)) await recordOpening(ticket, channel, opening);
         }
         return "ignored";
       }

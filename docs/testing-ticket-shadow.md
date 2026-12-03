@@ -124,11 +124,10 @@ thread. A channel closure, deletion, category move, removed opener, lost
 customer send permission or Discord disconnect revokes current admission.
 Restart clears draft IDs.
 
-When auto-admission is enabled without an allowlist, the startup scan can
-backfill the latest unanswered customer message from an opening embed. If
-staff have already answered it, the observer waits for a new customer message.
-Tickets with an existing review thread or prior shadow attempt are skipped
-during backfill.
+啟用自動納入且未設定允許清單時，觀察器會在啟動時從開單嵌入訊息辨識客服單。
+首次納入的客服單可以補產最新一則尚未有客服回覆的客戶訊息草稿。已有歷史紀錄、
+開始標記或私人審閱討論串的客服單若仍開啟，會繼續列入觀察。啟動掃描會將已讀取的
+歷史客戶訊息標記為已處理。有既存審閱討論串時，下一則客戶訊息的草稿會沿用該討論串。
 
 Support Core binds provider reads to the authenticated Discord user. It
 resolves WHMCS `GetClientID`, verifies the active client with
