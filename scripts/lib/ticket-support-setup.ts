@@ -68,6 +68,7 @@ function prepareProviders(environment: Environment, fetchImpl: typeof fetch) {
     clientApiKey: value(environment, "PTERODACTYL_CLIENT_API_KEY"), externalIdStrategy: "whmcs-service-id" }, getOnly);
   const support = new HostingSupportService({ identityResolver: identities,
     hostingServices: new WhmcsHostingServiceProvider(whmcsConfig, identities, fetchImpl),
+    gameServerFiles: pterodactyl,
     gameServers: pterodactyl });
   return { support, tokens: new TicketContextTokens(value(environment, "TICKET_CONTEXT_KEY")), whmcsBaseUrl: whmcsConfig.baseUrl };
 }

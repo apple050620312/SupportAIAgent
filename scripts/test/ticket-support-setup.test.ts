@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { prepareTicketSupport } from "../lib/ticket-support-setup.js";
+import { ServiceNotFoundError } from "../../apps/support-core/dist/src/domain/errors.js";
+import { prepareTicketObserver, prepareTicketSupport } from "../lib/ticket-support-setup.js";
 
 function environment(): Record<string, string> { return {
   TICKET_SUPPORT_ACK: "I_HAVE_AUTHORIZATION", TICKET_BASELINE_REVIEW_ACK: "I_HAVE_REVIEWED_BASELINE_CONFIGURATION",
@@ -60,5 +61,86 @@ describe("手動啟動原版 bot 的草稿模式設定", () => {
     const fetchMock = vi.fn<typeof fetch>();
     expect(() => prepareTicketSupport({ ...environment(), SUPPORT_KNOWLEDGE_ROOT: "../../private" }, fetchMock)).toThrow("絕對目錄路徑");
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+const actor = { actor: { discordUserId: "18446744073709551610" }, correlationId: "synthetic" };
+const serviceRef = "whmcs-service:1";
+const serverPath = "/api/client/servers/00000000-0000-4000-8000-000000000001";
+
+function providerFixture() {
+  const env = environment();
+  env.SHADOW_AUTO_ADMIT_CATEGORY_IDS = "18446744073709551611";
+  env.TICKET_STAFF_ROLE_IDS = "18446744073709551612";
+  const fetchMock = vi.fn<typeof fetch>((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.href === `${env.WHMCS_BASE_URL}/includes/api.php` && init?.body instanceof URLSearchParams) {
+      switch (init.body.get("action")) {
+        case "GetClientID":
+          expect(init.body.get("discordid")).toBe(actor.actor.discordUserId);
+          return Promise.resolve(Response.json({ result: "success", clientid: 1 }));
+        case "GetClientsDetails":
+          expect(init.body.get("clientid")).toBe("1");
+          return Promise.resolve(Response.json({ result: "success", client: { id: 1, status: "Active" } }));
+        case "GetClientsProducts":
+          expect(init.body.get("clientid")).toBe("1");
+          return Promise.resolve(Response.json({
+            result: "success", clientid: 1, startnumber: 0, totalresults: 1, numreturned: 1,
+            products: { product: [{ id: 1, clientid: 1, name: "測試伺服器", status: "Active", servername: "Pterodactyl" }] }
+          }));
+      }
+    }
+    expect(url.origin).toBe(env.PTERODACTYL_BASE_URL);
+    expect(init?.method).toBe("GET");
+    switch (url.pathname) {
+      case "/api/application/servers/external/1":
+        return Promise.resolve(Response.json({ object: "server", attributes: {
+          id: 1, external_id: 1, uuid: "00000000-0000-4000-8000-000000000001", name: "測試伺服器",
+          suspended: false, status: null, limits: { memory: 512, disk: 1024 }
+        } }));
+      case `${serverPath}/resources`:
+        return Promise.resolve(Response.json({ object: "stats", attributes: {
+          current_state: "running", is_suspended: false, resources: { memory_bytes: 1024, cpu_absolute: 5.5, disk_bytes: 2048 }
+        } }));
+      case `${serverPath}/files/list`:
+        expect(url.searchParams.get("directory")).toBe("/");
+        return Promise.resolve(Response.json({ data: [{ attributes: { name: "server.properties", is_file: true } }] }));
+      case `${serverPath}/files/contents`:
+        expect(url.searchParams.get("file")).toBe("/server.properties");
+        return Promise.resolve(new Response("max-players=20"));
+      case `${serverPath}/startup`:
+        return Promise.resolve(Response.json({
+          meta: { startup_command: "java -jar server.jar", docker_images: { Java: "ghcr.io/example/java" } },
+          data: [{ attributes: { env_variable: "SERVER_JARFILE", server_value: "server.jar", is_editable: true } }]
+        }));
+      default:
+        throw new Error("未預期的供應商讀取");
+    }
+  });
+  return { ...prepareTicketObserver(env, fetchMock), fetchMock, env };
+}
+
+describe("Pterodactyl 唯讀服務設定", () => {
+  it("透過 Core 讀取自有伺服器的檔案目錄、內容及啟動設定", async () => {
+    const { support } = providerFixture();
+    await expect(support.listMyFiles(actor, serviceRef)).resolves.toEqual({
+      path: "/", entries: [{ name: "server.properties", directory: false }]
+    });
+    await expect(support.readMyFile(actor, serviceRef, "/server.properties")).resolves.toEqual({
+      path: "/server.properties", content: "max-players=20"
+    });
+    await expect(support.getMyStartupConfig(actor, serviceRef)).resolves.toEqual({
+      startupCommand: "java -jar server.jar", dockerImages: ["ghcr.io/example/java"],
+      variables: [{ key: "SERVER_JARFILE", value: "server.jar", editable: true }]
+    });
+  });
+
+  it("在聯絡 Pterodactyl 前拒絕讀取其他客戶的伺服器檔案及啟動設定", async () => {
+    const { support, fetchMock, env } = providerFixture();
+    const foreignRef = "whmcs-service:2";
+    await expect(support.listMyFiles(actor, foreignRef)).rejects.toBeInstanceOf(ServiceNotFoundError);
+    await expect(support.readMyFile(actor, foreignRef, "/server.properties")).rejects.toBeInstanceOf(ServiceNotFoundError);
+    await expect(support.getMyStartupConfig(actor, foreignRef)).rejects.toBeInstanceOf(ServiceNotFoundError);
+    expect(fetchMock.mock.calls.every(([url]) => url === `${env.WHMCS_BASE_URL}/includes/api.php`)).toBe(true);
   });
 });
