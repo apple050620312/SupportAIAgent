@@ -1,6 +1,7 @@
 export type SupportErrorCode =
   | "KNOWLEDGE_NOT_FOUND"
   | "IDENTITY_NOT_LINKED"
+  | "INVOICE_PERMISSION_DENIED"
   | "SERVICE_NOT_FOUND"
   | "SERVICE_NOT_OWNED"
   | "SERVER_NOT_FOUND"
@@ -28,8 +29,16 @@ export class IdentityNotLinkedError extends SupportDomainError {
 export class ServiceNotFoundError extends SupportDomainError {
   readonly code = "SERVICE_NOT_FOUND" as const;
 
+  constructor(message = "找不到指定的託管服務") {
+    super(message);
+  }
+}
+
+export class InvoicePermissionDeniedError extends SupportDomainError {
+  readonly code = "INVOICE_PERMISSION_DENIED" as const;
+
   constructor() {
-    super("找不到指定的託管服務");
+    super("帳單供應商拒絕查詢操作");
   }
 }
 

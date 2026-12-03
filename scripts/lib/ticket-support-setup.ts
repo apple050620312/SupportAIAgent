@@ -1,12 +1,16 @@
 import { resolve } from "node:path";
 import { isCanonicalDiscordSnowflake } from "@support-ai-agent/contracts";
 import { TicketContextTokens } from "@support-ai-agent/trusted-context";
-import { WhmcsCustomerIdentityResolver, VerifiedWhmcsCustomerResolver, WhmcsHostingServiceProvider } from "@support-ai-agent/whmcs";
+import {
+  VerifiedWhmcsCustomerResolver, WhmcsCustomerIdentityResolver, WhmcsHostingServiceProvider,
+  WhmcsInvoicePermissionError, WhmcsInvoiceProvider
+} from "@support-ai-agent/whmcs";
 import { PterodactylGameServerProvider } from "@support-ai-agent/pterodactyl";
 import { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
 import { FileTeachingCorpus, PublishedKnowledgeProvider } from "../../apps/support-core/dist/src/adapters/file-teaching-corpus.js";
 import { OpenAIEmbeddings } from "../../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
 import { FileWorkflowJournal } from "../../apps/support-core/dist/src/adapters/teaching-files.js";
+import { InvoicePermissionDeniedError } from "../../apps/support-core/dist/src/domain/errors.js";
 import type { ProposalRecord } from "../../apps/support-core/dist/src/services/teaching-service.js";
 import { SupportKnowledgeService } from "../../apps/support-core/dist/src/services/support-knowledge-service.js";
 import { supportKnowledgeRoot } from "./knowledge-setup.js";
@@ -66,8 +70,18 @@ function prepareProviders(environment: Environment, fetchImpl: typeof fetch) {
   const pterodactyl = new PterodactylGameServerProvider({ baseUrl: value(environment, "PTERODACTYL_BASE_URL"),
     applicationApiKey: value(environment, "PTERODACTYL_APPLICATION_API_KEY"),
     clientApiKey: value(environment, "PTERODACTYL_CLIENT_API_KEY"), externalIdStrategy: "whmcs-service-id" }, getOnly);
+  const invoices = new WhmcsInvoiceProvider(whmcsConfig, identities, fetchImpl);
   const support = new HostingSupportService({ identityResolver: identities,
     hostingServices: new WhmcsHostingServiceProvider(whmcsConfig, identities, fetchImpl),
+    invoices: {
+      async find(ref, actor) {
+        try { return await invoices.find(ref, actor); }
+        catch (error: unknown) {
+          if (error instanceof WhmcsInvoicePermissionError) throw new InvoicePermissionDeniedError();
+          throw error;
+        }
+      }
+    },
     gameServers: pterodactyl });
   return { support, tokens: new TicketContextTokens(value(environment, "TICKET_CONTEXT_KEY")), whmcsBaseUrl: whmcsConfig.baseUrl };
 }

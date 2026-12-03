@@ -65,7 +65,7 @@ export function registerReadOnlyRoutes(app: FastifyInstance, delivery: ReadOnlyD
         outcome: reply.statusCode < 400 ? "success" : reply.statusCode < 500 ? "denied" : "failed" });
     } catch { app.log.warn("SUPPORT_AUDIT_UNAVAILABLE"); }
   });
-  const contexts = new WeakMap<object, { actor: ActorContext; scope: TicketScope }>();
+  const contexts = new WeakMap<object, { actor: ActorContext; scope: TicketScope; customerRef?: string }>();
   const invocations = new WeakMap<object, { invocationId: string; actor: string | null; customerRef: string | null; tool: ToolName; inputDigest: string; approvalReference: string | null; decision: "pending" | "allow" | "deny" }>();
   app.addHook("onResponse", async (request, reply) => {
     const entry = invocations.get(request);
@@ -83,7 +83,8 @@ export function registerReadOnlyRoutes(app: FastifyInstance, delivery: ReadOnlyD
     }
     if (error instanceof SupportDomainError) {
       if (error.code === "SERVICE_NOT_OWNED") return reply.code(404).send({ code: "SERVICE_NOT_FOUND", message: "找不到指定的託管服務" });
-      const status = error.code === "UPSTREAM_UNAVAILABLE" ? 503 : error.code === "MUTATION_NOT_ALLOWED" ? 403 : error.code === "MUTATION_RATE_LIMITED" ? 429 : 404;
+      const status = error.code === "UPSTREAM_UNAVAILABLE" || error.code === "INVOICE_PERMISSION_DENIED" ? 503
+        : error.code === "MUTATION_NOT_ALLOWED" ? 403 : error.code === "MUTATION_RATE_LIMITED" ? 429 : 404;
       return reply.code(status).send({ code: error.code, message: error.message });
     }
     if (typeof error === "object" && error !== null && "validation" in error) {
@@ -138,6 +139,7 @@ export function registerReadOnlyRoutes(app: FastifyInstance, delivery: ReadOnlyD
       (entry.tool === "search_support_knowledge" || entry.tool === "read_support_article");
     if (!publicKnowledge) {
       const customer = await delivery.support.resolveCustomer(established.actor);
+      established.customerRef = customer.customerRef;
       entry.customerRef = customer.customerRef;
     }
     const grants = delivery.permissions ? await delivery.permissions.grants(established.actor, established.scope) :
@@ -182,9 +184,10 @@ export function registerReadOnlyRoutes(app: FastifyInstance, delivery: ReadOnlyD
   });
   const errors = { 400: errorSchema, 401: errorSchema, 403: errorSchema, 404: errorSchema, 429: errorSchema, 503: errorSchema };
   app.post("/v1/me/invoice", { schema: { body: EmptyToolInputSchema, querystring: noQuery, response: { 200: OwnInvoiceSchema, ...errors } } }, async (request) => {
-    const ref = await delivery.selectedResources?.invoiceForTicket(context(request).scope);
-    if (!ref) throw new ServiceNotFoundError();
-    return delivery.support.getInvoice(context(request).actor, ref);
+    const { actor, scope, customerRef } = context(request);
+    const ref = await delivery.selectedResources?.invoiceForTicket(scope);
+    if (!ref || !customerRef) throw new ServiceNotFoundError();
+    return delivery.support.getInvoice(actor, ref, customerRef);
   });
   app.post("/v1/me/server-logs", { schema: { body: EmptyToolInputSchema, querystring: noQuery, response: { 200: RedactedServerLogsSchema, ...errors } } }, async (request) => {
     const ref = await delivery.selectedResources?.serviceForTicket(context(request).scope);

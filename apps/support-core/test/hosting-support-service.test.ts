@@ -2,9 +2,10 @@ import type {
   ActorContext,
   CustomerIdentity,
   GameServer,
-  HostingService
+  HostingService,
+  OwnInvoice
 } from "@support-ai-agent/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   IdentityNotLinkedError,
   ServerNotFoundError,
@@ -12,6 +13,7 @@ import {
   ServiceNotOwnedError,
   UpstreamUnavailableError
 } from "../src/domain/errors.js";
+import type { InvoiceProvider } from "../src/ports/index.js";
 import { HostingSupportService } from "../src/services/hosting-support-service.js";
 import {
   FakeCustomerIdentityResolver,
@@ -54,6 +56,7 @@ const ownedServer: GameServer = {
 function createService(options?: {
   identityFailure?: Error;
   hostingFailure?: Error;
+  invoices?: InvoiceProvider;
 }) {
   const identityResolver = new FakeCustomerIdentityResolver(
     new Map([[actor.actor.discordUserId, customer]]),
@@ -66,13 +69,45 @@ function createService(options?: {
   const gameServers = new FakeGameServerProvider([ownedServer]);
 
   return {
-    subject: new HostingSupportService({ identityResolver, hostingServices, gameServers }),
+    subject: new HostingSupportService({ identityResolver, hostingServices, gameServers,
+      ...(options?.invoices && { invoices: options.invoices }) }),
     hostingServices,
     gameServers
   };
 }
 
 describe("HostingSupportService", () => {
+  it("透過接上的帳單介接器回傳已驗證客戶的帳單", async () => {
+    const invoice: OwnInvoice = { status: "unpaid", amountMinor: 1995, currency: "TWD" };
+    const find = vi.fn<InvoiceProvider["find"]>().mockResolvedValue({ customerRef: customer.customerRef, invoice });
+    const { subject } = createService({ invoices: { find } });
+
+    await expect(subject.getInvoice(actor, "invoice-latest")).resolves.toEqual(invoice);
+    expect(find).toHaveBeenCalledExactlyOnceWith("invoice-latest", actor);
+  });
+
+  it("帳單介接器未設定時仍拋出 ServiceNotFoundError", async () => {
+    const { subject } = createService();
+    const result = subject.getInvoice(actor, "invoice-latest");
+
+    await expect(result).rejects.toThrow(ServiceNotFoundError);
+    await expect(result).rejects.toThrow("尚未設定帳單介接器");
+  });
+
+  it("已驗證客戶沒有帳單時回報查無帳單", async () => {
+    const { subject } = createService({ invoices: { find: () => Promise.resolve(null) } });
+
+    await expect(subject.getInvoice(actor, "invoice-latest")).rejects.toThrow("此客戶尚無帳單");
+  });
+
+  it("客服單的已驗證帳戶在查詢前改變時停止查詢", async () => {
+    const find = vi.fn<InvoiceProvider["find"]>();
+    const { subject } = createService({ invoices: { find } });
+
+    await expect(subject.getInvoice(actor, "invoice-latest", "customer-internal-2")).rejects.toThrow(ServiceNotFoundError);
+    expect(find).not.toHaveBeenCalled();
+  });
+
   it("resolves a customer through the injected identity resolver", async () => {
     const { subject } = createService();
 

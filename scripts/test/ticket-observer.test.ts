@@ -58,7 +58,9 @@ function requestUrl(input: Parameters<typeof fetch>[0]) {
 
 function json(body: unknown) { return Promise.resolve(Response.json(body)); }
 
-async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean; allowlist?: boolean; paused?: boolean } = {}) {
+async function fixture(options: {
+  model?: MockLanguageModelV4; linked?: boolean; allowlist?: boolean; paused?: boolean; invoicePermissionDenied?: boolean;
+} = {}) {
   const root = await mkdtemp(join(tmpdir(), "ticket-observer-"));
   cleanup.push(() => rm(root, { recursive: true, force: true }));
   await writeFile(join(root, "server-status.md"), `# Server status\n\n${documentation}\n`);
@@ -84,6 +86,15 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
           return json({ result: "success", clientid: 91, startnumber: 0,
             totalresults: products.length, numreturned: products.length, products: { product: products } });
         }
+        case "GetInvoices":
+          expect(body.get("userid")).toBe("91");
+          expect(body.get("status")).toBe("Unpaid");
+          return json({ result: "success", startnumber: 0, totalresults: 1, numreturned: 1,
+            invoices: { invoice: [{ id: 51, userid: 91, status: "Unpaid", currencycode: "TWD", date: "2026-11-30" }] } });
+        case "GetInvoice":
+          expect(body.get("invoiceid")).toBe("51");
+          return json(options.invoicePermissionDenied ? { result: "error", message: "Invalid Permissions: API action is not allowed" }
+            : { result: "success", invoiceid: 51, userid: 91, status: "Unpaid", total: "19.95" });
       }
     }
     expect(url.origin).toBe(environment.PTERODACTYL_BASE_URL);
@@ -211,6 +222,31 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
 }
 
 describe("ticket shadow observer", () => {
+  it("從客服單的可信任脈絡取得自有帳單，並拒絕請求指定帳單 ID", async () => {
+    captureLog("log");
+    const f = await fixture({ allowlist: true });
+    await expect(f.observer.admitExisting(f.parent, [f.opener()])).resolves.toBe(true);
+    const headers = { authorization: `Bearer ${f.setup.tokens.issue({ guildId, channelId, discordUserId: customerId })}` };
+    const read = (payload: object) => f.observer.app.inject({ method: "POST", url: "/v1/me/invoice", headers, payload });
+
+    expect((await read({ invoiceId: 51 })).statusCode).toBe(400);
+    expect(f.providerFetch).not.toHaveBeenCalled();
+    const response = await read({});
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ status: "unpaid", amountMinor: 1995, currency: "TWD" });
+  });
+
+  it("透過既有帳單路由回報 WHMCS 帳單權限遭拒", async () => {
+    captureLog("log");
+    const f = await fixture({ allowlist: true, invoicePermissionDenied: true });
+    await expect(f.observer.admitExisting(f.parent, [f.opener()])).resolves.toBe(true);
+    const headers = { authorization: `Bearer ${f.setup.tokens.issue({ guildId, channelId, discordUserId: customerId })}` };
+
+    const response = await f.observer.app.inject({ method: "POST", url: "/v1/me/invoice", headers, payload: {} });
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({ code: "INVOICE_PERMISSION_DENIED", message: "帳單供應商拒絕查詢操作" });
+  });
+
   it("leaves tickets unadmitted while auto-admission is off and the allowlist is empty", async () => {
     const f = await fixture({ paused: true });
     f.gateway.emit(Events.ChannelCreate, f.parent);

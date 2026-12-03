@@ -4,6 +4,7 @@ import { ChannelType, Events, PermissionFlagsBits } from "discord.js";
 import { createVercelTicketRunner, FileHistoryStore, SupportCoreClient, ticketHistoryKey, type AgentHandoff, type AgentRunnerOptions, type TrustedAgentSession } from "@support-ai-agent/agent-loop";
 import { HostingToolContracts, isCanonicalDiscordSnowflake, type HostingService, type TicketScope, type TicketSnapshot } from "@support-ai-agent/contracts";
 import { DiscordTicketSupport, sameTicket, TicketBridge, TicketBridgeError, type TicketCustomerMessage, type TicketStore } from "@support-ai-agent/ticket-bridge";
+import { WHMCS_LATEST_INVOICE_REF } from "@support-ai-agent/whmcs";
 import { buildApp } from "../../apps/support-core/dist/src/app.js";
 import type { RelayTicket } from "../../apps/support-core/dist/src/services/relay-service.js";
 import type { SupportKnowledgeService } from "../../apps/support-core/dist/src/services/support-knowledge-service.js";
@@ -269,10 +270,10 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     support: setup.support, tokens, tickets: bridge, knowledge: deps.knowledge, publicKnowledgeWithoutCustomer: true,
     selectedResources: {
       serviceForTicket: scope => Promise.resolve(ticketFor(scope)?.selectedServiceRef ?? null),
-      invoiceForTicket: () => Promise.resolve(null)
+      invoiceForTicket: scope => Promise.resolve(ticketFor(scope) ? WHMCS_LATEST_INVOICE_REF : null)
     },
     permissions: {
-      grants: () => Promise.resolve(["customer:read", "server:read", "knowledge:read"]),
+      grants: () => Promise.resolve(["customer:read", "server:read", "invoice:read", "knowledge:read"]),
       restartGate: () => Promise.resolve({ customerConfirmed: false, autonomousRecovery: false })
     },
     invocationAudit: { append: entry => appendFile(join(deps.root, "core-invocations.jsonl"), JSON.stringify(entry) + "\n", { mode: 0o600 }) }

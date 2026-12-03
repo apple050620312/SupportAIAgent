@@ -18,6 +18,8 @@
 
 內部參考格式為 `whmcs:<client ID>` 與 `whmcs-service:<service ID>`。模型介面只接觸服務參考值。正整數 ID 使用安全整數的標準字串格式，Discord snowflake 另採 unsigned 64-bit 字串規則。
 
+帳單介接器以已驗證的客戶 ID 呼叫 `GetInvoices`，依帳單日期取最新的未付款帳單，查無未付款帳單時改取最新的帳單。介接器核對清單與 `GetInvoice` 明細的客戶歸屬，只回傳狀態、幣別與以最小貨幣單位表示的帳單總額。正式環境驗證仍待確認 `SupportAIAgent` 角色具有兩項帳單 API 權限。 [GetInvoices](https://developers.whmcs.com/api-reference/getinvoices/) · [GetInvoice](https://developers.whmcs.com/api-reference/getinvoice/)
+
 ## Pterodactyl 1.15.1
 
 PteroAI 的 `Cmd.ai` 以所選 WHMCS 產品的 `id` 查詢 `/application/servers/external/<service ID>`，再讀取伺服器識別值。該函式在封存程式中已停用，可供核對對應慣例。

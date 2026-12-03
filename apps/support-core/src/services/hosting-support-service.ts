@@ -47,11 +47,14 @@ export class HostingSupportService {
   #restartAt = new Map<string, number>();
   constructor(private readonly dependencies: HostingSupportDependencies) {}
 
-  async getInvoice(actor: ActorContext, invoiceRef: string) {
+  async getInvoice(actor: ActorContext, invoiceRef: string, expectedCustomerRef?: string) {
     const customer = await this.resolveCustomer(actor);
-    if (!this.dependencies.invoices) throw new ServiceNotFoundError();
-    const record = await this.callUpstream("帳單介接器", () => this.dependencies.invoices!.find(invoiceRef, actor));
-    if (!record || record.customerRef !== customer.customerRef) throw new ServiceNotFoundError();
+    if (expectedCustomerRef !== undefined && customer.customerRef !== expectedCustomerRef) throw new ServiceNotFoundError();
+    const { invoices } = this.dependencies;
+    if (!invoices) throw new ServiceNotFoundError("尚未設定帳單介接器");
+    const record = await this.callUpstream("帳單介接器", () => invoices.find(invoiceRef, actor));
+    if (!record) throw new ServiceNotFoundError("此客戶尚無帳單");
+    if (record.customerRef !== customer.customerRef) throw new ServiceNotFoundError();
     if (!Value.Check(OwnInvoiceSchema, record.invoice)) throw new UpstreamUnavailableError("帳單介接器");
     return record.invoice;
   }

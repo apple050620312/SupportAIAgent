@@ -74,7 +74,7 @@ journalctl --utc "_SYSTEMD_INVOCATION_ID=$invocation_id" \
 
 Support Core 以已驗證的 Discord 使用者作為查詢身分。它呼叫 WHMCS 的 `GetClientID` 和 `GetClientsDetails` 確認客戶為有效狀態，再以 `GetClientsProducts` 列出服務。開單訊息中的 WHMCS 服務連結須對應客戶擁有且有效的 Pterodactyl 服務。若無服務提示而只有一項符合條件的服務，可直接選用。有多項時則維持未選擇狀態。Core 核對歸屬後才透過 external ID 查詢 Pterodactyl，且只送出 GET 請求。
 
-Vercel AI SDK 代理透過 Core 取得共用知識和已驗證的伺服器狀態。WHMCS 查詢失敗時，已納入的客服單仍可查詢共用知識。試行的日誌與帳單工具尚無實際資料來源。啟動器讀取已發佈的 Markdown 和既有索引，索引建置由其他指令處理。 [PteroAI 能力盤點](evals/pteroai-capability-audit.md)
+Vercel AI SDK 代理透過 Core 取得共用知識、已驗證的伺服器狀態與自有帳單。帳單查詢的正式環境驗證仍待確認 WHMCS 角色權限。WHMCS 查詢失敗時，已納入的客服單仍可查詢共用知識。試行的日誌工具尚無實際資料來源。啟動器讀取已發佈的 Markdown 和既有索引，索引建置由其他指令處理。 [供應商唯讀契約](integrations/read-only-providers.md) · [PteroAI 能力盤點](evals/pteroai-capability-audit.md)
 
 觀察器透過已驗證的 Discord 事件與開單訊息建立客服單脈絡，納入狀態留在記憶體。帳戶與伺服器資料由 WHMCS 和 Pterodactyl 提供，無須讀取 CoffeeBot 的 MongoDB。離線測試使用模擬的 Gateway、HTTP 供應商與模型驗證流程。 [觀察器程式](../scripts/lib/ticket-observer.ts) · [離線測試](../scripts/test/ticket-observer.test.ts)
 
