@@ -1,7 +1,7 @@
-import { appendFile } from "node:fs/promises";
+import { access, appendFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ChannelType, Events, PermissionFlagsBits } from "discord.js";
-import { createVercelTicketRunner, FileHistoryStore, SupportCoreClient, type AgentRunnerOptions, type TrustedAgentSession } from "@support-ai-agent/agent-loop";
+import { createVercelTicketRunner, FileHistoryStore, SupportCoreClient, ticketHistoryKey, type AgentRunnerOptions, type TrustedAgentSession } from "@support-ai-agent/agent-loop";
 import { HostingToolContracts, isCanonicalDiscordSnowflake, type HostingService, type TicketScope, type TicketSnapshot } from "@support-ai-agent/contracts";
 import { DiscordTicketSupport, sameTicket, TicketBridge, TicketBridgeError, type TicketCustomerMessage, type TicketStore } from "@support-ai-agent/ticket-bridge";
 import { buildApp } from "../../apps/support-core/dist/src/app.js";
@@ -44,13 +44,16 @@ interface InspectionMessages {
   messages: Map<string, ObservedMessage>;
   live: Set<string>;
   deleted: Set<string>;
+  replay: boolean;
 }
 interface ObservedTicket {
   readonly categoryId: string;
   timer?: NodeJS.Timeout;
   opening?: Opening;
   admission?: Promise<void>;
-  inspection?: InspectionMessages & { result: Promise<InspectionResult> };
+  inspection?: { events: InspectionMessages; result: Promise<InspectionResult> };
+  processedMessages?: Set<string>;
+  started?: boolean;
   snapshot?: TicketSnapshot;
   selectedServiceRef: string | null;
   retired: boolean;
@@ -77,6 +80,7 @@ interface TicketObserver {
   app: ReturnType<typeof buildApp>;
   channelCreated(channel: ObservedChannel): void;
   admitExisting(channel: ObservedChannel, pinned: readonly ObservedMessage[]): Promise<boolean>;
+  scanExisting(channel: ObservedChannel): Promise<boolean>;
   channelUpdated(channel: ObservedChannel): Promise<void>;
   channelDeleted(channelId: string): Promise<void>;
   messageDeleted(message: Pick<ObservedMessage, "id" | "channelId">): Promise<void>;
@@ -133,6 +137,9 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
   const staffRoles = discordStaffRoleMembers(deps.guildMembers, setup.staffRoleIds);
   const staff = new Set<string>();
   const core = new SupportCoreClient(`http://127.0.0.1:${setup.port}/`, deps.coreFetch);
+  const history = new FileHistoryStore(join(deps.root, "history"));
+  const startedTickets = join(deps.root, "started");
+  const autoAdmission = setup.autoAdmit && !setup.channelIds.size;
   const { tokens } = setup;
 
   function eligible(channel: ObservedChannel): channel is ObservedChannel & { parentId: string } {
@@ -170,7 +177,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
   }, tokens);
   const runner = createVercelTicketRunner({
     model: deps.model, verifyDraft: deps.verifyDraft, draftOnly: true,
-    history: new FileHistoryStore(join(deps.root, "history")), core,
+    history, core,
     async authenticate({ sessionId, ticketToken }, signal) {
       const { scope, expiresAtMs } = tokens.verifyContext(ticketToken);
       const ticket = ticketFor(scope);
@@ -214,7 +221,24 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       ticket.snapshot = { scope, state: "AI_ACTIVE", revision: 0 };
       return Promise.resolve(ticket.snapshot);
     }
-  }, bridge, runner, staff, undefined, {
+  }, bridge, {
+    async run(request, signal) {
+      if (autoAdmission) {
+        const { scope } = tokens.verifyContext(request.ticketToken);
+        const ticket = ticketFor(scope);
+        if (!ticket || ticket.retired) throw new TicketBridgeError();
+        // Claim the first turn before running it, including runs that end before history is saved.
+        if (!ticket.started) {
+          await mkdir(startedTickets, { recursive: true, mode: 0o700 });
+          signal.throwIfAborted();
+          await writeFile(join(startedTickets, scope.channelId), "", { flag: "wx", mode: 0o600 });
+          ticket.started = true;
+        }
+        signal.throwIfAborted();
+      }
+      return runner.run(request, signal);
+    }
+  }, staff, undefined, {
     hasStaffRole: (guildId, userId) => guildId === setup.guildId ? staffRoles.has(userId) : Promise.resolve(false),
     shadow: {
       channelIds: setup.channelIds, autoAdmitGuildId: setup.guildId, autoAdmitCategoryIds: setup.categoryIds,
@@ -281,15 +305,27 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     return member.roles.cache.has(TICKET_STAFF_ROLE_ID) || [...setup.staffRoleIds].some(id => member.roles.cache.has(id));
   }
 
-  async function inspect(ticket: ObservedTicket, channelId: string, { messages, live, deleted }: InspectionMessages): Promise<InspectionResult> {
-    const { channel, messages: history, hasDraftThread } = await deps.readBacklog(channelId);
+  async function previouslyStarted(scope: TicketScope): Promise<boolean> {
+    try {
+      await access(join(startedTickets, scope.channelId));
+      return true;
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+    }
+    // Older deployments may have saved a turn without having created its review thread.
+    return history.withSession(ticketHistoryKey(scope), messages => Promise.resolve(messages.length > 0));
+  }
+
+  async function inspect(ticket: ObservedTicket, channelId: string, events: InspectionMessages): Promise<InspectionResult> {
+    const { messages, live, deleted } = events;
+    const { channel, messages: backlog, hasDraftThread } = await deps.readBacklog(channelId);
     const current = () => observed.get(channelId) === ticket && !ticket.retired;
     if (!current() || channel.id !== channelId || !eligible(channel) || channel.parentId !== ticket.categoryId) return;
-    if (hasDraftThread || history.some(closedEmbed)) {
+    if (hasDraftThread || backlog.some(closedEmbed)) {
       await retire(channelId);
       return;
     }
-    for (const message of history) {
+    for (const message of backlog) {
       if (message.guildId === setup.guildId && message.channelId === channelId && !messages.has(message.id)) messages.set(message.id, message);
     }
     if (![...messages.values()].some(humanMessage)) return;
@@ -340,10 +376,19 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
         members.set(member.id, member);
         opening = { scope: { guildId: setup.guildId, channelId, discordUserId: member.id }, serviceHint: undefined };
       }
-      if (!current() || !opening) return;
+      if (!opening) return;
       const owner = opening.scope.discordUserId;
+      if (!current()) {
+        if (username !== undefined) logAdmission(channelId, owner, "fallback", "skipped", username, "ticket retired");
+        return;
+      }
       let staffReply: boolean;
       try {
+        if (autoAdmission && await previouslyStarted(opening.scope)) {
+          if (username !== undefined) logAdmission(channelId, owner, "fallback", "skipped", username, "agent already started");
+          await retire(channelId);
+          return;
+        }
         staffReply = isStaff(await memberFor(owner));
         for (const message of messages.values()) {
           if (staffReply) break;
@@ -362,8 +407,12 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
         await retire(channelId);
         return;
       }
-      const customer = [...messages.values()].find(message => live.has(message.id) && !deleted.has(message.id) &&
-        message.author.id === owner && humanMessage(message) && message.content.trim() && message.content.length <= 4000);
+      let customer: ObservedMessage | undefined;
+      for (const message of messages.values()) {
+        if ((!events.replay && !live.has(message.id)) || deleted.has(message.id) ||
+            message.author.id !== owner || !humanMessage(message) || !message.content.trim() || message.content.length > 4000) continue;
+        if (!customer || BigInt(message.id) > BigInt(customer.id)) customer = message;
+      }
       if (!current() || staffReply || !customer) {
         if (username !== undefined) logAdmission(channelId, owner, "fallback", "skipped", username,
           staffReply ? "staff reply" : !current() ? "ticket retired" : "no customer message");
@@ -373,27 +422,45 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
         }
         return;
       }
+      ticket.processedMessages = new Set();
       await recordOpening(ticket, channel, opening, username);
       return customer;
     }
   }
 
-  function inspectOnce(ticket: ObservedTicket, channelId: string, message: ObservedMessage) {
+  function inspectOnce(ticket: ObservedTicket, channelId: string, message?: ObservedMessage) {
     if (ticket.inspection) {
-      ticket.inspection.messages.set(message.id, message);
-      ticket.inspection.live.add(message.id);
+      if (message) {
+        ticket.inspection.events.messages.set(message.id, message);
+        ticket.inspection.events.live.add(message.id);
+      } else {
+        ticket.inspection.events.replay = true;
+      }
       return ticket.inspection.result;
     }
-    const inspection = { messages: new Map([[message.id, message]]), live: new Set([message.id]), deleted: new Set<string>() };
-    const result = inspect(ticket, channelId, inspection).catch(() => {
+    const events = { messages: new Map(message ? [[message.id, message]] : []), live: new Set(message ? [message.id] : []),
+      deleted: new Set<string>(), replay: message === undefined };
+    const result = inspect(ticket, channelId, events).catch(() => {
       console.error(JSON.stringify({ event: "shadow_admission", channelId, outcome: "skipped", reason: "ticket history could not be verified" }));
       return undefined;
     }).finally(() => {
       delete ticket.inspection;
       if (!ticket.timer && !ticket.opening && !ticket.retired && observed.get(channelId) === ticket) observed.delete(channelId);
     });
-    ticket.inspection = { ...inspection, result };
+    ticket.inspection = { events, result };
     return result;
+  }
+
+  async function receiveAdmitted(ticket: ObservedTicket, message: ObservedMessage) {
+    const owner = ticket.opening?.scope.discordUserId;
+    if (!owner || !ownerCanSend(message.channel, owner)) return "ignored";
+    await ticket.admission;
+    if (ticket.retired || observed.get(message.channelId) !== ticket) return "ignored";
+    if (ticket.processedMessages && message.author.id === owner) {
+      if (ticket.processedMessages.has(message.id)) return "ignored";
+      ticket.processedMessages.add(message.id);
+    }
+    return tickets.receive(message);
   }
 
   return {
@@ -416,6 +483,13 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       await recordOpening(ticket, channel, openings[0]!);
       return true;
     },
+    async scanExisting(channel: ObservedChannel): Promise<boolean> {
+      if (!autoAdmission || !eligible(channel)) return false;
+      const ticket = observed.get(channel.id) ?? track(channel);
+      if (!ticket || ticket.opening || ticket.retired || ticket.categoryId !== channel.parentId) return false;
+      const message = await inspectOnce(ticket, channel.id);
+      return typeof message === "object" && await receiveAdmitted(ticket, message) === "drafted";
+    },
     async channelUpdated(channel: ObservedChannel) {
       const ticket = observed.get(channel.id);
       if (!ticket) return;
@@ -425,7 +499,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     channelDeleted: retire,
     async messageDeleted(message: Pick<ObservedMessage, "id" | "channelId">) {
       const ticket = observed.get(message.channelId);
-      ticket?.inspection?.deleted.add(message.id);
+      ticket?.inspection?.events.deleted.add(message.id);
       if (ticket?.opening?.messageId === message.id) await retire(message.channelId);
     },
     async receive(message: ObservedMessage) {
@@ -440,7 +514,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
           if (!ticket) track(channel);
           await retire(channel.id);
         } else if (ticket?.inspection && openingEmbed(message)) {
-          ticket.inspection.messages.set(message.id, message);
+          ticket.inspection.events.messages.set(message.id, message);
         } else if (ticket?.timer && !ticket.opening) {
           const opening = openingFrom(message, channel, setup.guildId, servicePage);
           if (opening) await recordOpening(ticket, channel, opening);
@@ -453,14 +527,11 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
         ticket ??= track(channel);
         if (!ticket) return "ignored";
         const pending = inspectOnce(ticket, channel.id, message);
-        const deleted = ticket.inspection?.deleted;
+        const deleted = ticket.inspection?.events.deleted;
         if (await pending === "staff-takeover") return "staff-takeover";
         if (deleted?.has(message.id)) return "ignored";
       }
-      if (!ticket.opening || !ownerCanSend(channel, ticket.opening.scope.discordUserId)) return "ignored";
-      await ticket.admission;
-      if (ticket.retired) return "ignored";
-      return tickets.receive(message);
+      return receiveAdmitted(ticket, message);
     },
     async revokeAdmissions() {
       await Promise.all([...observed.keys()].map(retire));

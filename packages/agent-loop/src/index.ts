@@ -6,12 +6,12 @@ import {
 } from "@support-ai-agent/contracts";
 import type { TSchema } from "@sinclair/typebox";
 import type { TicketAgentRunner } from "@support-ai-agent/ticket-bridge";
-import { FileHistoryStore } from "./history.js";
+import { FileHistoryStore, ticketHistoryKey } from "./history.js";
 import { SupportCoreClient, type TrustedAgentSession } from "./core.js";
 import { asksToChangeVersion, citation, evaluateCitationGate, hasStartupReinstallStep, missingVersionReinstall, renderPassageIds, type CitationGate, type DraftVerifier } from "./citation-gate.js";
 import { PENDING_POLICY } from "./draft-verifier.js";
 import { ANSWER_LIMIT_MS, DELIVERY_RESERVE_MS, REVIEW_LIMIT_MS, REVIEW_RESERVE_MS, runUntil, TurnTimeout } from "./deadline.js";
-export { FileHistoryStore, SupportCoreClient, citation, evaluateCitationGate, renderPassageIds };
+export { FileHistoryStore, SupportCoreClient, citation, evaluateCitationGate, renderPassageIds, ticketHistoryKey };
 export type { CitationGate, DraftVerifier };
 export type { TrustedAgentSession };
 export { ANSWER_LIMIT_MS, TurnTimeout };
@@ -348,7 +348,7 @@ export function createVercelTicketRunner(options: AgentRunnerOptions): { run(...
     const deadline = Math.min(answerDeadline, session.expiresAtMs);
     await runUntil(deadline, "authorization", outerSignal, () => session.assertCurrent());
     // Ticket is the session key, namespaced/bound to trusted guild+actor to prevent history crossover.
-    const key = JSON.stringify([session.scope.guildId, request.sessionId, session.scope.discordUserId]);
+    const key = ticketHistoryKey(session.scope);
     const delivered = await options.history.withSession(key, async (history, save) => {
       let failedRequiredRead = false; let searched = false; let handoff = false;
       let timedOutStage: TurnTimeout["stage"] | null = null;

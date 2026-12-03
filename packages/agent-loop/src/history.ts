@@ -1,8 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import type { TicketScope } from "@support-ai-agent/contracts";
 
 export interface HistoryMessage { role: "user" | "assistant"; content: string }
+
+export function ticketHistoryKey(scope: TicketScope): string {
+  return JSON.stringify([scope.guildId, scope.channelId, scope.discordUserId]);
+}
+
 /** Interim single-host disk persistence. Postgres/Redis needs a deployment ADR.
  * Lock directories fail closed across processes; stale locks require operator recovery.
  * Store only dialogue, never capsules, provider credentials or raw tool results.

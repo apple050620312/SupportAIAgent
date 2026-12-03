@@ -66,16 +66,32 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
     }
   });
   const handlerFailure = () => console.error("Ticket observer handler unavailable");
-  const revoke = () => { void observer.revokeAdmissions().catch(handlerFailure); };
+  const startupScan = new AbortController();
+  const revoke = () => {
+    startupScan.abort();
+    void observer.revokeAdmissions().catch(handlerFailure);
+  };
   const revokeForGuild = (unavailable: { id: string }) => { if (unavailable.id === setup.guildId) revoke(); };
   let detach: (() => void) | undefined;
   const close = async () => {
+    startupScan.abort();
     client.off(Events.ShardDisconnect, revoke);
     client.off(Events.GuildUnavailable, revokeForGuild);
     client.off(Events.GuildDelete, revokeForGuild);
     if (detach) detach();
     else observer.dispose();
     await observer.app.close();
+  };
+
+  const scanExistingTickets = async () => {
+    const channels = await guild.channels.fetch();
+    for (const channel of channels.values()) {
+      if (startupScan.signal.aborted || !client.isReady() || !guild.available) return;
+      if (channel?.type !== ChannelType.GuildText || !channel.parentId || !setup.categoryIds.has(channel.parentId)) continue;
+      await observer.scanExisting(channel).catch(() => console.error(JSON.stringify({
+        event: "shadow_admission", channelId: channel.id, outcome: "failed", reason: "startup scan could not process ticket"
+      })));
+    }
   };
 
   try {
@@ -100,6 +116,9 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
 
     const admission = setup.autoAdmit || setup.channelIds.size ? "admission enabled" : "admission paused";
     console.log(`Ticket observer ready in draft-only shadow mode for guild ${setup.guildId}. Categories ${[...setup.categoryIds].join(", ")}. Ticket ${admission}.`);
+    if (setup.autoAdmit && !setup.channelIds.size) {
+      void scanExistingTickets().catch(() => console.error("Ticket observer startup scan could not list guild channels"));
+    }
     return close;
   } catch {
     await close().catch(() => undefined);
