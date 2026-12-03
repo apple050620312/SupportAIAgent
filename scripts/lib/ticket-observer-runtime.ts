@@ -6,7 +6,8 @@ import { DRAFT_THREAD_NAME } from "./discord-shadow.js";
 import { attachTicketObserverEvents, createTicketObserver, type EscalateShadowHandoff } from "./ticket-observer.js";
 import { loadTicketKnowledge, OBSERVER_BOT_ID, TicketSupportSetupError, type prepareTicketObserver } from "./ticket-support-setup.js";
 
-// 啟動掃描也辨識改名前已建立的討論串。
+const TICKET_BACKFILL_INTERVAL_MS = 30 * 60_000;
+// 掃描也辨識改名前已建立的討論串。
 const legacyDraftThreadName = "Support draft review";
 const draftHeader = /^(?:草稿|Draft) [0-9a-f-]{36}\n/u;
 
@@ -95,15 +96,17 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
     }
   });
   const handlerFailure = () => console.error("客服單觀察器無法處理事件");
-  const startupScan = new AbortController();
+  let activeScan: AbortController | undefined;
+  let sweepInterval: NodeJS.Timeout | undefined;
   const revoke = () => {
-    startupScan.abort();
+    activeScan?.abort();
     void observer.revokeAdmissions().catch(handlerFailure);
   };
   const revokeForGuild = (unavailable: { id: string }) => { if (unavailable.id === setup.guildId) revoke(); };
   let detach: (() => void) | undefined;
   const close = async () => {
-    startupScan.abort();
+    clearInterval(sweepInterval);
+    activeScan?.abort();
     client.off(Events.ShardDisconnect, revoke);
     client.off(Events.GuildUnavailable, revokeForGuild);
     client.off(Events.GuildDelete, revokeForGuild);
@@ -112,15 +115,23 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
     await observer.app.close();
   };
 
-  const scanExistingTickets = async () => {
+  const scanExistingTickets = async (signal: AbortSignal) => {
     const channels = await guild.channels.fetch();
     for (const channel of channels.values()) {
-      if (startupScan.signal.aborted || !client.isReady() || !guild.available) return;
+      if (signal.aborted || !client.isReady() || !guild.available) return;
       if (channel?.type !== ChannelType.GuildText || !channel.parentId || !setup.categoryIds.has(channel.parentId)) continue;
       await observer.scanExisting(channel).catch(() => console.error(JSON.stringify({
-        event: "shadow_admission", channelId: channel.id, outcome: "failed", reason: "啟動掃描無法處理客服單"
+        event: "shadow_admission", channelId: channel.id, outcome: "failed", reason: "補稿掃描無法處理客服單"
       })));
     }
+  };
+
+  const startScan = () => {
+    if (activeScan || !client.isReady() || !guild.available) return;
+    activeScan = new AbortController();
+    void scanExistingTickets(activeScan.signal)
+      .catch(() => console.error("客服單觀察器的補稿掃描無法列出伺服器頻道"))
+      .finally(() => { activeScan = undefined; });
   };
 
   try {
@@ -146,7 +157,8 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
     const admission = setup.autoAdmit || setup.channelIds.size ? "已啟用" : "已暫停";
     console.log(`客服單觀察器已就緒。Discord 伺服器 ${setup.guildId}，分類 ${[...setup.categoryIds].join(", ")}，客服單納入${admission}。`);
     if (setup.autoAdmit && !setup.channelIds.size) {
-      void scanExistingTickets().catch(() => console.error("客服單觀察器的啟動掃描無法列出伺服器頻道"));
+      startScan();
+      sweepInterval = setInterval(startScan, TICKET_BACKFILL_INTERVAL_MS).unref();
     }
     return { close, publishRelayDraft: observer.publishRelayDraft };
   } catch {
