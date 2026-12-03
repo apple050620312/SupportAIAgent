@@ -128,7 +128,7 @@ export function prepareDiscordManagement(environment: NodeJS.ProcessEnv, model?:
     fetchChannel,
     attach: (client: Client, reportFailure?: () => void) => adapter.attach(client, reportFailure),
     async escalate(client: Client, ticket: RelayTicket, handoff: AgentHandoff) {
-      await adapter.postEscalation(await fetchChannel(client), ticket, handoff.question, handoff.checks);
+      await adapter.postEscalation(await fetchChannel(client), ticket, handoff.question, handoff.checks, handoff.questions);
     }
   };
 }

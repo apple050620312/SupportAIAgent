@@ -14,6 +14,10 @@ import { createShadowVerdictRecorder } from "./shadow-verdict-log.js";
 import { OBSERVER_BOT_ID, TICKET_BOT_ID, type prepareTicketObserver } from "./ticket-support-setup.js";
 
 const OPENING_WINDOW_MS = 30_000;
+/** 連續訊息的靜默等待期：客戶 60 秒內沒有新訊息，才把整批訊息合併成一則草稿。 */
+export const SHADOW_BURST_QUIET_MS = 60_000;
+/** 合併後的單則提示長度上限（與客服迴圈的單則訊息上限一致）。 */
+const SHADOW_BURST_MAX_PROMPT_LENGTH = 4_000;
 const openerTitle = /^(?:🎫．一般客服|💰．帳務支援|🔔．售後服務) - \S/u;
 const closedTitle = "🔒．客服單已關閉";
 
@@ -49,9 +53,13 @@ interface InspectionMessages {
 interface ObservedTicket {
   readonly categoryId: string;
   timer?: NodeJS.Timeout;
+  /** 待合併的連續客戶訊息，靜默滿 SHADOW_BURST_QUIET_MS 後一次處理。 */
+  burstTimer?: NodeJS.Timeout;
+  burst: { message: ObservedMessage; source: "backfill" | undefined }[];
+  burstWaiters: PromiseWithResolvers<"drafted" | "sent" | "silenced" | "ignored">[];
   opening?: Opening;
   admission?: Promise<boolean>;
-  inspection?: { events: InspectionMessages; result: Promise<ObservedMessage | undefined> };
+  inspection?: { events: InspectionMessages; result: Promise<ObservedMessage[]> };
   processedMessages: Set<string>;
   processedThrough: bigint;
   draftThreadId: string | undefined;
@@ -77,6 +85,8 @@ interface ObserverDependencies {
   guildMembers: GuildMemberDirectory;
   coreFetch?: typeof fetch;
   escalate?: EscalateShadowHandoff;
+  /** 覆寫連續訊息的靜默等待期（毫秒），預設 SHADOW_BURST_QUIET_MS；測試用短值加速。 */
+  burstQuietMs?: number;
 }
 interface TicketObserver {
   app: ReturnType<typeof buildApp>;
@@ -277,6 +287,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
   function track(channel: ObservedChannel & { parentId: string }): ObservedTicket | undefined {
     if (observed.has(channel.id) || observed.size >= 1_000) return;
     const ticket: ObservedTicket = { categoryId: channel.parentId, retired: false, selectedServiceRef: null, draftThreadId: undefined,
+      burst: [], burstWaiters: [],
       processedMessages: new Set(), processedThrough: 0n };
     observed.set(channel.id, ticket);
     return ticket;
@@ -285,6 +296,43 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
   function stopWatching(ticket: ObservedTicket) {
     clearTimeout(ticket.timer);
     delete ticket.timer;
+  }
+
+  function clearBurstTimer(ticket: ObservedTicket) {
+    clearTimeout(ticket.burstTimer);
+    delete ticket.burstTimer;
+  }
+
+  /** 捨棄待處理的訊息批次（客服單關閉或觀察器停止時），不產生草稿。 */
+  function dropBurst(ticket: ObservedTicket) {
+    clearBurstTimer(ticket);
+    ticket.burst.splice(0);
+    const waiters = ticket.burstWaiters.splice(0);
+    for (const waiter of waiters) waiter.resolve("ignored");
+  }
+
+  /** 標記整批訊息已處理（重啟後不再補稿），寫入方式與原本單則標記一致。 */
+  async function persistBurstProcessed(ticket: ObservedTicket, channelId: string, ids: string[]): Promise<void> {
+    if (!ids.length) return;
+    for (const id of ids) ticket.processedMessages.add(id);
+    if (autoAdmission) {
+      try {
+        await mkdir(startedTickets, { recursive: true, mode: 0o700 });
+        await appendFile(join(startedTickets, channelId), ids.map(id => `${id}\n`).join(""), { mode: 0o600 });
+      } catch (error) {
+        for (const id of ids) ticket.processedMessages.delete(id);
+        throw error;
+      }
+    }
+    for (const id of ids) markProcessed(ticket, id);
+  }
+
+  /** 把一批連續客戶訊息合併成一則提示，依訊息順序串接。 */
+  function combineBurstMessages(pending: { message: ObservedMessage }[]): ObservedMessage {
+    const sorted = [...pending].sort((a, b) => BigInt(a.message.id) < BigInt(b.message.id) ? -1 : 1);
+    const last = sorted[sorted.length - 1]!.message;
+    const content = sorted.map(({ message }) => message.content).join("\n").slice(0, SHADOW_BURST_MAX_PROMPT_LENGTH);
+    return { ...last, content };
   }
 
   function logAdmission(channelId: string, openerId: string | null, source: Opening["source"], outcome: "admitted" | "skipped", reason?: string) {
@@ -333,6 +381,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     const ticket = observed.get(channelId);
     if (!ticket || ticket.retired) return;
     stopWatching(ticket);
+    dropBurst(ticket);
     ticket.retired = true;
     if (ticket.snapshot) ticket.snapshot = { ...ticket.snapshot, state: "CLOSED", revision: ticket.snapshot.revision + 1 };
     await tickets.retireChannel(channelId);
@@ -381,53 +430,57 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     }
   }
 
-  async function inspect(ticket: ObservedTicket, channelId: string, events: InspectionMessages): Promise<ObservedMessage | undefined> {
+  async function inspect(ticket: ObservedTicket, channelId: string, events: InspectionMessages): Promise<ObservedMessage[]> {
     const { messages, live, deleted } = events;
     const { channel, messages: backlog, draftThreadId, lastDraftId } = await deps.readBacklog(channelId, !ticket.opening);
     const current = () => observed.get(channelId) === ticket && !ticket.retired;
-    if (!current() || channel.id !== channelId) return;
+    if (!current() || channel.id !== channelId) return [];
     for (const message of backlog) {
       if (message.guildId === setup.guildId && message.channelId === channelId && !messages.has(message.id)) messages.set(message.id, message);
     }
     if (!eligible(channel) || channel.parentId !== ticket.categoryId || [...messages.values()].some(closedEmbed)) {
       await retire(channelId);
-      return;
+      return [];
     }
     ticket.draftThreadId ??= draftThreadId;
-    if (await ticket.admission === false || !current()) return;
-    if (!ticket.opening && !await admitFromBacklog(ticket, channel, events, lastDraftId)) return;
+    if (await ticket.admission === false || !current()) return [];
+    if (!ticket.opening && !await admitFromBacklog(ticket, channel, events, lastDraftId)) return [];
     const owner = ticket.opening?.scope.discordUserId;
-    if (!owner || !current()) return;
+    if (!owner || !current()) return [];
     if (!ownerCanSend(channel, owner)) {
       await retire(channelId);
-      return;
+      return [];
     }
-    if (!events.replay) return;
+    if (!events.replay) return [];
 
-    let customer: ObservedMessage | undefined;
-    for (const message of messages.values()) {
-      if (!deleted.has(message.id) && customerPrompt(message, owner) && (!customer || BigInt(message.id) > BigInt(customer.id))) {
-        customer = message;
-      }
-    }
-    // 較新的訊息已處理時，一併略過更早的歷史訊息。
-    if (!customer || BigInt(customer.id) <= ticket.processedThrough) return;
+    // 收集尚未處理的客戶訊息（依 ID 排序）；較新的訊息已處理時，一併略過更早的歷史訊息。
+    const candidates = [...messages.values()]
+      .filter(message => !deleted.has(message.id) && customerPrompt(message, owner) && BigInt(message.id) > ticket.processedThrough)
+      .sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : 1);
+    if (!candidates.length) return [];
     // 客服已回覆的歷史訊息略過補稿，後續客戶訊息仍可處理。
     const staffByAuthor = new Map<string, boolean>();
+    const staffIds: bigint[] = [];
+    const earliestCandidate = BigInt(candidates[0]!.id);
     for (const message of messages.values()) {
       const author = message.author.id;
-      if (author === owner || !humanMessage(message) || deleted.has(message.id) || BigInt(message.id) <= BigInt(customer.id)) continue;
+      if (author === owner || !humanMessage(message) || deleted.has(message.id) || BigInt(message.id) <= earliestCandidate) continue;
       let staff = staffByAuthor.get(author);
       if (staff === undefined) {
         staff = isStaff(await verifiedMember(author));
         staffByAuthor.set(author, staff);
       }
-      if (staff && !deleted.has(message.id)) {
-        if (!live.has(customer.id)) markProcessed(ticket, customer.id);
-        return;
+      if (staff) staffIds.push(BigInt(message.id));
+    }
+    const burst: ObservedMessage[] = [];
+    for (const candidate of candidates) {
+      if (staffIds.some(id => id > BigInt(candidate.id))) {
+        if (!live.has(candidate.id)) markProcessed(ticket, candidate.id);
+      } else if (!deleted.has(candidate.id) && current()) {
+        burst.push({ ...candidate, channel });
       }
     }
-    if (!deleted.has(customer.id) && current()) return { ...customer, channel };
+    return burst;
   }
 
   async function admitFromBacklog(ticket: ObservedTicket, channel: ObservedChannel, events: InspectionMessages, lastDraftId?: string) {
@@ -489,7 +542,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       deleted: new Set<string>(), replay };
     const result = inspect(ticket, channelId, events).catch(() => {
       logAdmission(channelId, null, "embed", "skipped", "無法驗證客服單歷史訊息");
-      return undefined;
+      return [];
     }).finally(() => {
       delete ticket.inspection;
       if (!ticket.timer && !ticket.opening && !ticket.retired && observed.get(channelId) === ticket) observed.delete(channelId);
@@ -498,26 +551,87 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     return result;
   }
 
-  async function receiveAdmitted(ticket: ObservedTicket, message: ObservedMessage, source?: "backfill") {
+  /** 把一則客戶訊息排入待合併的批次（不含 admission 檢查，呼叫端已確認）。 */
+  function enqueueBurstMessage(ticket: ObservedTicket, message: ObservedMessage, source: "backfill" | undefined): boolean {
+    if (ticket.retired || observed.get(message.channelId) !== ticket) return false;
+    if (ticket.processedMessages.has(message.id) || ticket.burst.some(entry => entry.message.id === message.id)) return false;
+    if (source === "backfill" && BigInt(message.id) <= ticket.processedThrough) return false;
+    ticket.burst.push({ message, source });
+    return true;
+  }
+
+  /** 重新計算靜默等待期，並回傳本批訊息共用的處理結果。 */
+  function burstOutcome(ticket: ObservedTicket): Promise<"drafted" | "sent" | "silenced" | "ignored"> {
+    const outcome = Promise.withResolvers<"drafted" | "sent" | "silenced" | "ignored">();
+    ticket.burstWaiters.push(outcome);
+    clearBurstTimer(ticket);
+    ticket.burstTimer = setTimeout(() => { void flushBurst(ticket); }, deps.burstQuietMs ?? SHADOW_BURST_QUIET_MS).unref();
+    return outcome.promise;
+  }
+
+  async function queueBurst(ticket: ObservedTicket, message: ObservedMessage, source: "backfill" | undefined = undefined): Promise<"drafted" | "sent" | "silenced" | "ignored"> {
     const owner = ticket.opening?.scope.discordUserId;
     if (!owner || !customerPrompt(message, owner) || !ownerCanSend(message.channel, owner)) return "ignored";
     if (await ticket.admission === false) return "ignored";
-    if (ticket.retired || observed.get(message.channelId) !== ticket) return "ignored";
-    if (ticket.processedMessages.has(message.id) || (source === "backfill" && BigInt(message.id) <= ticket.processedThrough)) return "ignored";
-    ticket.processedMessages.add(message.id);
-    if (autoAdmission) {
+    if (!enqueueBurstMessage(ticket, message, source)) return "ignored";
+    return burstOutcome(ticket);
+  }
+
+  async function queueBurstMany(ticket: ObservedTicket, messages: ObservedMessage[], source: "backfill" | undefined): Promise<"drafted" | "sent" | "silenced" | "ignored"> {
+    if (await ticket.admission === false) return "ignored";
+    if (ticket.retired || observed.get(messages[0]?.channelId ?? "") !== ticket) return "ignored";
+    let added = false;
+    for (const message of messages) {
+      if (enqueueBurstMessage(ticket, message, source)) added = true;
+    }
+    if (!added) return "ignored";
+    return burstOutcome(ticket);
+  }
+
+  /** 靜默期滿：標記整批訊息已處理，再合併成一則交給客服迴圈。 */
+  async function flushBurst(ticket: ObservedTicket): Promise<void> {
+    clearBurstTimer(ticket);
+    const pending = ticket.burst.splice(0);
+    const waiters = ticket.burstWaiters.splice(0);
+    const settle = (result: "drafted" | "sent" | "silenced" | "ignored") => { for (const waiter of waiters) waiter.resolve(result); };
+    const fail = (error: unknown) => {
+      const reason = error instanceof Error ? error : new Error("客服單批次處理失敗");
+      for (const waiter of waiters) waiter.reject(reason);
+    };
+    if (!pending.length || ticket.retired) { settle("ignored"); return; }
+    const scope = ticket.opening?.scope;
+    if (!scope || await ticket.admission === false || observed.get(scope.channelId) !== ticket) { settle("ignored"); return; }
+    const channelId = scope.channelId;
+    try {
+      await persistBurstProcessed(ticket, channelId, pending.map(({ message }) => message.id));
+    } catch (error) {
+      fail(error);
+      return;
+    }
+    if (ticket.retired || observed.get(channelId) !== ticket) { settle("ignored"); return; }
+    try {
+      const combined = combineBurstMessages(pending);
+      const source = pending.every(entry => entry.source === "backfill") ? "backfill" as const : undefined;
+      const outcome = await tickets.receive(combined, source);
+      settle(outcome === "drafted" || outcome === "sent" ? outcome : outcome === "silenced" ? "silenced" : "ignored");
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  /** 客服已接手待處理的訊息：標記為已處理，不再為它們產生草稿。 */
+  async function cancelBurst(ticket: ObservedTicket): Promise<void> {
+    clearBurstTimer(ticket);
+    const pending = ticket.burst.splice(0);
+    const waiters = ticket.burstWaiters.splice(0);
+    if (pending.length && ticket.opening) {
       try {
-        // 在執行代理前保存訊息 ID，重啟後仍可避免重複處理同一則訊息。
-        await mkdir(startedTickets, { recursive: true, mode: 0o700 });
-        await appendFile(join(startedTickets, message.channelId), `${message.id}\n`, { mode: 0o600 });
-      } catch (error) {
-        ticket.processedMessages.delete(message.id);
-        throw error;
+        await persistBurstProcessed(ticket, pending[0]!.message.channelId, pending.map(({ message }) => message.id));
+      } catch {
+        // 標記失敗時，後續掃描仍會依客服回覆略過這些訊息。
       }
     }
-    markProcessed(ticket, message.id);
-    if (ticket.retired || observed.get(message.channelId) !== ticket) return "ignored";
-    return tickets.receive(message, source);
+    for (const waiter of waiters) waiter.resolve("ignored");
   }
 
   return {
@@ -565,9 +679,9 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
         return false;
       }
       const sweep = async () => {
-        const message = await inspectOnce(ticket, channel.id, true);
-        if (!message) return false;
-        const result = await receiveAdmitted(ticket, message, "backfill");
+        const messages = await inspectOnce(ticket, channel.id, true);
+        if (!messages.length) return false;
+        const result = await queueBurstMany(ticket, messages, "backfill");
         return result === "drafted" || result === "sent";
       };
       ticket.sweep = sweep();
@@ -615,13 +729,21 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
         await pending;
         if (deleted?.has(message.id)) return "ignored";
       }
-      return receiveAdmitted(ticket, message);
+      // 客服回覆時，取消待處理的訊息批次（這些訊息已由客服接手，不再草稿）。
+      if (ticket.burst.length && humanMessage(message) && message.author.id !== ticket.opening?.scope.discordUserId) {
+        if (isStaff(await verifiedMember(message.author.id))) await cancelBurst(ticket);
+        return "ignored";
+      }
+      return queueBurst(ticket, message);
     },
     async revokeAdmissions() {
       await Promise.all([...observed.keys()].map(retire));
     },
     dispose() {
-      for (const ticket of observed.values()) clearTimeout(ticket.timer);
+      for (const ticket of observed.values()) {
+        clearTimeout(ticket.timer);
+        dropBurst(ticket);
+      }
       observed.clear();
       tickets.dispose();
     }

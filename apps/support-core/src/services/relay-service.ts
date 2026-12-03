@@ -14,6 +14,8 @@ interface StaffEntry {
 
 interface ShadowRelay {
   readonly checks: string;
+  /** 轉人工時向客戶追問的具體問題，每行一則。 */
+  readonly questions?: string;
   readonly draftPublished?: true;
   readonly standingPolicy?: string | null;
   readonly outcome?: StaffEntry;
@@ -48,13 +50,14 @@ export class AdminRelayService {
     private readonly shadowGuildId?: string
   ) {}
 
-  async open(ticket: RelayTicket, question: string, checks?: string): Promise<RelayRecord> {
+  async open(ticket: RelayTicket, question: string, checks?: string, questions?: string): Promise<RelayRecord> {
     const guildId = checks === undefined ? this.policy.config.guildId : this.shadowGuildId;
     if (!guildId || ticket.guildId !== guildId || ticket.channelId === this.policy.config.channelId ||
         !isCanonicalDiscordSnowflake(ticket.channelId)) throw new TeachingError("forbidden");
     const record: RelayRecord = { id: randomUUID(), ticket: { guildId, channelId: ticket.channelId },
       question: bounded(question, checks === undefined ? 3_000 : 4_000), openedAt: this.now().toISOString(),
-      ...(checks === undefined ? {} : { shadow: { checks: bounded(checks, 240) } }) };
+      ...(checks === undefined ? {} : { shadow: { checks: bounded(checks, 240),
+        ...(questions?.trim() ? { questions: bounded(questions.trim(), 1_200) } : {}) } }) };
     for (;;) {
       const rows = await this.journal.read();
       if (record.shadow) {
