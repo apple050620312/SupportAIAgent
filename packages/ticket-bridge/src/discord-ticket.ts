@@ -60,9 +60,12 @@ function safeTicketError(error: unknown): string | undefined {
   if (error instanceof TicketBridgeError) return "客服單操作無法使用或未獲授權";
 }
 
+type DraftSource = "backfill";
+
 function logShadowDraft(channelId: string, outcome: "drafted" | "silenced" | "failed" | "pending",
-  stage: string, error?: string, reviewerId?: string): void {
-  const line = JSON.stringify({ event: "shadow_draft", channelId, outcome, stage, error, reviewerId });
+  stage: string, error?: string, reviewerId?: string, source?: DraftSource): void {
+  const line = JSON.stringify({ event: "shadow_draft", channelId, outcome, stage, error, reviewerId,
+    ...(source ? { source } : {}) });
   try {
     if (outcome === "failed") console.error(line);
     else console.log(line);
@@ -252,7 +255,7 @@ export class DiscordTicketSupport {
     this.record("ticket_admitted", "success");
   }
 
-  async receive(message: TicketCustomerMessage): Promise<ReceiveResult> {
+  async receive(message: TicketCustomerMessage, source?: DraftSource): Promise<ReceiveResult> {
     if (message.author.bot || !isCanonicalDiscordSnowflake(message.author.id)) return "ignored";
     if (this.#newChannels.has(message.channelId)) await this.admitNewChannel(message.guildId, message.channelId, message.channel?.parentId);
     const lease = this.#leases.get(message.channelId);
@@ -281,7 +284,7 @@ export class DiscordTicketSupport {
     const logDraft = (outcome: "drafted" | "silenced" | "failed" | "pending",
       details = { stage, error: errorMessage }, reviewerId?: string) => {
       if (!shadow) return;
-      logShadowDraft(lease.scope.channelId, outcome, details.stage, details.error, reviewerId);
+      logShadowDraft(lease.scope.channelId, outcome, details.stage, details.error, reviewerId, source);
     };
     const reportFailure: ReportShadowDraftFailure = (failedStage, error, reviewerId) => {
       if (reviewerId) {
