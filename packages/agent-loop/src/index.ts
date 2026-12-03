@@ -31,13 +31,18 @@ const HANDOFF_NOTES_HEADER = "已確認與缺少的資料：";
 const SOCIAL_REPLY_MARKER = "SOCIAL_REPLY";
 /** 模型只回傳標記、未寫致謝正文時的預設回覆。 */
 const DEFAULT_SOCIAL_ACKNOWLEDGMENT = "不客氣，很高興能幫上忙，有問題隨時再找我們。";
-/** 影子草稿的意圖判讀指引：先看懂客人想幹嘛，再決定怎麼回（見 createVercelTicketRunner）。 */
-export const DRAFT_INTENT_GUIDANCE = `Before drafting a reply, identify what the customer wants from the message and the ticket context, then reply in the manner that fits that intent:
+/** 影子草稿的開放式指引：先看懂客人的情況再回，列出的是例子不是分類（見 createVercelTicketRunner）。 */
+export const DRAFT_INTENT_GUIDANCE = `Before drafting a reply, understand the customer's situation from the message and the ticket context, then respond in the way that helps them most. Use your own judgment — that is the point of using a language model, not a decision tree. The situations below are EXAMPLES of what a customer might bring, not an exhaustive list, and not a classification to force the message into. If the situation does not fit any example, still respond helpfully based on what you understand:
 - A question or a request for help: answer it. First use the available read-only tools to gather the relevant facts — search the knowledge base for documented guidance, and read the customer's own server status, logs, or invoice when the request touches their account state — and ground the reply in what the tools returned, citing passage IDs for documented facts. Give the supported answer and a concrete next step.
+- A customer who is confused and needs step-by-step guidance: explain clearly, one step at a time, in the order they should do it.
+- A customer who is frustrated or upset: acknowledge how they feel first, then help — say what you checked and what happens next. Do not get defensive and do not dismiss the frustration.
+- A question with several parts: address each part, one by one. Do not answer only the first part and ignore the rest.
+- A customer who changes their request mid-conversation: follow the latest request, and note the change briefly so it is clear what you are now doing.
+- A customer who gives only partial information: ask for the specific missing piece, not a generic request for more details.
+- A request you cannot fulfil (there are no write tools): explain plainly what you cannot do, offer the closest alternative, and say what staff will do and what detail staff needs.
+- A customer who provides information with no question: acknowledge it and confirm what happens next.
+- A customer who is testing or joking: respond naturally and briefly. Do not get confused and do not treat a joke as a support request.
 - A thank-you, farewell, or other social or closing message with no question and no request for help: reply with a brief polite acknowledgment (one or two short sentences) and end the reply with a separate line containing exactly ${SOCIAL_REPLY_MARKER}. Do not list clarifying questions and do not hand off.
-- A complaint or a report of something broken: acknowledge the problem, say what you checked (server status, logs), and either give the supported answer or ask for the specific detail that would unblock it.
-- An action request you cannot perform (there are no write tools): explain plainly what staff will do and ask for the specific detail staff needs.
-- An unclear message: ask the one specific clarifying question that would make it actionable.
 If the message also contains a question (for example, a thank-you followed by a new question), answer the question normally instead of treating the whole message as a closing.
 When you cannot fully answer a question, do not reply with only "I don't know". State what you checked and what is still missing, then list the specific clarifying questions you would ask the customer under a line reading exactly "${HANDOFF_QUESTIONS_HEADER}", one question per line starting with "- ". Make each question specific to this customer's request (the plan, amount, dates, or action they want), never a generic request for more details. These questions help staff resolve the ticket faster, even for issues you cannot handle yourself. If you genuinely cannot identify any useful question, write what you checked and what is still missing under a line reading exactly "${HANDOFF_NOTES_HEADER}" instead, one item per line starting with "- ". End the reply with a separate line containing exactly STAFF_HANDOFF. Never hand off with only STAFF_HANDOFF and no questions or notes.
 Use the ticket context (category, prior messages, prior drafts) — do not ask for information already given and do not repeat a question already asked. Write like a helpful support agent, not a form letter.`;
