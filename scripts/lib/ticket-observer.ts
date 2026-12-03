@@ -275,13 +275,13 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
 
   function recordOpening(ticket: ObservedTicket, channel: ObservedChannel, opening: Opening, isUnique = () => true) {
     const owner = opening.scope.discordUserId;
-    // Put the opening in place so concurrent messages wait for verification and an opener deletion can revoke it.
+    // 先記錄開單訊息，讓其他訊息等待驗證，並可在開單訊息遭刪除時撤銷資格。
     ticket.opening = opening;
     const admit = async () => {
       const member = await verifiedMember(owner);
       if (ticket.retired || observed.get(channel.id) !== ticket || !ownerCanSend(channel, owner) || !isUnique()) return false;
       if (isStaff(member)) {
-        logAdmission(channel.id, owner, "skipped", "staff opener");
+        logAdmission(channel.id, owner, "skipped", "開單者具有客服身分組");
         await retire(channel.id);
         return false;
       }
@@ -296,7 +296,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       return true;
     };
     ticket.admission = admit().catch(() => {
-      logAdmission(channel.id, owner, "skipped", "ticket opener could not be admitted");
+      logAdmission(channel.id, owner, "skipped", "無法驗證開單者並納入客服單");
       return false;
     }).then(admitted => {
       delete ticket.admission;
@@ -324,7 +324,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
 
   async function verifiedMember(user: string): Promise<GuildRoleMember> {
     const member = await deps.guildMembers.fetch({ user, force: true, cache: false });
-    if (member.id !== user || member.user.bot) throw new Error("Ticket participant could not be verified");
+    if (member.id !== user || member.user.bot) throw new Error("無法驗證客服單參與者");
     return member;
   }
 
@@ -335,7 +335,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     } catch (error) {
       if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
     }
-    // Older deployments may have saved a turn without having created its review thread.
+    // 先前的部署可能已儲存對話，但尚未建立審閱討論串。
     return history.withSession(ticketHistoryKey(scope), messages => Promise.resolve(messages.length > 0));
   }
 
@@ -354,7 +354,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     const openers = () => [...messages.values()].filter(openingEmbed);
     const [embed, extra] = openers();
     if (!embed) {
-      logAdmission(channelId, null, "skipped", "no opening embed");
+      logAdmission(channelId, null, "skipped", "找不到開單嵌入訊息");
       return;
     }
     if (extra) return;
@@ -394,7 +394,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       if (!customer || BigInt(message.id) > BigInt(customer.id)) customer = message;
     }
     if (!customer) return;
-    // A newer staff reply suppresses replay of answered history. The gateway still handles live customer messages.
+    // 客服人員已回覆的歷史訊息略過補稿。Gateway 仍會處理即時客戶訊息。
     const staffByAuthor = new Map<string, boolean>();
     for (const message of messages.values()) {
       const author = message.author.id;
@@ -425,7 +425,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     const events = { messages: new Map(message ? [[message.id, message]] : []), live: new Set(message ? [message.id] : []),
       deleted: new Set<string>(), replay: message === undefined };
     const result = inspect(ticket, channelId, events).catch(() => {
-      logAdmission(channelId, null, "skipped", "ticket history could not be verified");
+      logAdmission(channelId, null, "skipped", "無法驗證客服單歷史訊息");
       return undefined;
     }).finally(() => {
       delete ticket.inspection;

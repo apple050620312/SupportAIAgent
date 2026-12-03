@@ -256,24 +256,18 @@ export function repairRequiredTaskDraft(answer: string, prompt: string, evidence
   }
   if (START_SERVER_QUESTION.test(prompt) && !ACTIVATION_NOTICE.test(normalized)) {
     const start = evidence.find(match => match.source === START_SERVER_SOURCE && ACTIVATION_NOTICE.test(match.excerpt));
-    if (start) append(/\p{Script=Han}/u.test(prompt)
-      ? "若是首次購買，請等服務開通後收到控制面板帳號建立通知，再依通知設定帳號。"
-      : "For a first purchase, wait for the control panel account creation notice after service activation and follow it to set up your account.", start);
+    if (start) append("若是首次購買，請等服務開通後收到控制面板帳號建立通知，再依通知設定帳號。", start);
   }
   if (hasIncompleteInstallerDeployment(prompt) && !WAITS_FOR_TECHNICIAN.test(normalized) &&
       evidence.some(match => match.source === SUPPORT_FLOW_SOURCE && repaired.includes(citation(match)))) {
     const wait = evidence.find(match => match.source === DUPLICATE_TICKETS_SOURCE && WAITS_FOR_TECHNICIAN.test(match.excerpt));
-    if (wait) append(/\p{Script=Han}/u.test(prompt)
-      ? "開單後，請在同一張工單等待技術人員回覆。"
-      : "After opening a ticket, wait for technical staff to reply in that same ticket.", wait);
+    if (wait) append("開單後，請在同一張工單等待技術人員回覆。", wait);
   }
   const citesAutomaticSwitch = evidence.some(match => match.source === ROUTE_SOURCE && repaired.includes(citation(match)));
   if (citesAutomaticSwitch && /google\s*(?:public\s*)?dns/iu.test(normalized) &&
       !/較快|较快|更快|更早|\b(?:faster|quicker|sooner)\b/iu.test(normalized)) {
     const dns = evidence.find(match => match.source === DNS_SOURCE && /部分 ISP[^。\n]+較快[^。\n]+更新後的 DNS/u.test(match.excerpt));
-    if (dns) append(/\p{Script=Han}/u.test(prompt)
-      ? "相較於部分 ISP 的預設 DNS，Google DNS 通常較快取得更新後的 DNS 記錄，實際時間仍受 TTL 與 DNS 快取等因素影響。"
-      : "Google DNS usually picks up updated DNS records sooner than some ISPs' default resolvers. Actual timing depends on TTL and DNS caches.", dns);
+    if (dns) append("相較於部分 ISP 的預設 DNS，Google DNS 通常較快取得更新後的 DNS 記錄，實際時間仍受 TTL 與 DNS 快取等因素影響。", dns);
   }
   return repaired;
 }
@@ -373,7 +367,6 @@ export function createVercelTicketRunner(options: AgentRunnerOptions): { run(...
         return text;
       };
       const prompt = clean(request.prompt);
-      const chinese = /\p{Script=Han}/u.test(prompt);
       const focusSupportPolicy = hasSupportFlowSymptom(prompt, options.deploymentPolicyFocus);
       const installerDeployment = options.deploymentPolicyFocus !== false && hasIncompleteInstallerDeployment(prompt);
       const versionChange = asksToChangeVersion(prompt);
@@ -617,7 +610,7 @@ export function createVercelTicketRunner(options: AgentRunnerOptions): { run(...
           if (!session.selectedServiceRef || !/^whmcs-service:[1-9][0-9]{0,15}$/.test(session.selectedServiceRef)) throw new Error();
           const result = await read(`v1/me/servers/${encodeURIComponent(session.selectedServiceRef)}/status`, undefined, HostingToolContracts.get_my_server_status.output, signal) as { status: ServerStatus };
           if (requiredReads.includes("get_my_server_status")) {
-            verifiedStatuses.set("get_my_server_status", chinese ? `後端回報的伺服器狀態：${result.status}。` : `Backend server status: ${result.status}.`);
+            verifiedStatuses.set("get_my_server_status", `後端回報的伺服器狀態為 ${result.status}。`);
           }
           return result;
         }),
@@ -625,7 +618,7 @@ export function createVercelTicketRunner(options: AgentRunnerOptions): { run(...
         get_invoice: makeTool("get_invoice", EmptyToolInputSchema, "Read own invoice selected by the trusted ticket; no IDs accepted.", async (_input, signal) => {
           const result = await read("v1/me/invoice", {}, OwnInvoiceSchema, signal) as OwnInvoice;
           if (requiredReads.includes("get_invoice")) {
-            verifiedStatuses.set("get_invoice", chinese ? `後端回報的帳單狀態：${result.status}。` : `Backend invoice status: ${result.status}.`);
+            verifiedStatuses.set("get_invoice", `後端回報的帳單狀態為 ${result.status}。`);
           }
           return result;
         })
@@ -709,7 +702,7 @@ export function createVercelTicketRunner(options: AgentRunnerOptions): { run(...
           supportedPartial = reply;
         }
         if (acceptable && fitsHandoff) {
-          if (policyConflict) console.warn("Support KB policy conflicts with ticket history. Staff review flagged.");
+          if (policyConflict) console.warn("客服知識庫的政策與客服單紀錄有衝突，請客服人員審閱。");
         }
         // Optional account reads provide context. A failed read must not discard a
         // complete, cited KB procedure. Escalate only when the draft is incomplete
@@ -729,22 +722,18 @@ export function createVercelTicketRunner(options: AgentRunnerOptions): { run(...
       }
       return runUntil(deadline, "delivery", outerSignal, async signal => {
         if (handoff && !options.draftOnly) {
-          // Lifecycle handoff is T0, invoked through the Core matrix.
-          await call("v1/me/handoff", { summary: "Read-only assistant could not verify an answer.", reason: "Insufficient verified evidence or unavailable read tool", attemptedSteps: ["Attempted bounded read-only assistance"] }, HostingToolContracts.handoff_to_staff.output, signal);
+          // 人工接手屬於 T0，由 Support Core 依權限矩陣執行。
+          await call("v1/me/handoff", { summary: "唯讀客服助理無法確認答案。", reason: "已驗證的資料不足，或唯讀工具無法使用。", attemptedSteps: ["已嘗試透過授權的唯讀工具查詢。"] }, HostingToolContracts.handoff_to_staff.output, signal);
         } else {
           await session.assertCurrent();
         }
         signal.throwIfAborted();
         if (handoff) {
-          const insufficientEvidence = chinese
-            ? ["我不知道，現有資料不足以確認答案，", "需要人工客服協助。", "已轉交人工客服。"]
-            : ["I don't know; I don't have enough verified information. ", "Support staff will need to review this.", "I've handed this to support staff."];
+          const handoffText = options.draftOnly ? "需要人工客服協助。" : "已轉交人工客服。";
           const partial = supportedPartial || clean([...verifiedStatuses.values()].join("\n"));
-          reply = partial
-            ? partial + "\n\n" + insufficientEvidence[options.draftOnly ? 1 : 2]!
-            : insufficientEvidence[0]! + insufficientEvidence[options.draftOnly ? 1 : 2]!;
+          reply = partial ? `${partial}\n\n${handoffText}` : `我不知道，現有資料不足以確認答案，${handoffText}`;
         }
-        if (reply.length > 6000) throw new Error("Agent reply too large");
+        if (reply.length > 6000) throw new Error("客服助理回覆超出長度上限");
         await persistReply(reply);
         if (!handoff || options.draftOnly) await session.assertCurrent();
         return { reply, citationGate, answerComplete, contentCoverage, handoffMarkerPresent, handoffMarkerOverridden: handoffMarkerPresent && !handoff, admittedEvidence, timedOutStage };

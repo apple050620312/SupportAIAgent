@@ -4,7 +4,7 @@ import { DiscordManagementConfigError, managementIntents, prepareDiscordManageme
 import { attachTicketObserver } from "./lib/ticket-observer-runtime.js";
 import { prepareTicketObserver, TicketSupportSetupError } from "./lib/ticket-support-setup.js";
 
-const startupFailure = "Discord management gateway startup failed";
+const startupFailure = "Discord 管理 bot 的 Gateway 啟動失敗";
 
 export async function startDiscordManagement(environment: NodeJS.ProcessEnv) {
   let management: ReturnType<typeof prepareDiscordManagement>;
@@ -12,7 +12,7 @@ export async function startDiscordManagement(environment: NodeJS.ProcessEnv) {
     management = prepareDiscordManagement(environment);
   } catch (error) {
     if (error instanceof DiscordManagementConfigError) throw error;
-    throw new DiscordManagementConfigError("Invalid Discord management model, embeddings or knowledge settings");
+    throw new DiscordManagementConfigError("Discord 管理 bot 的模型、嵌入向量或知識庫設定無效");
   }
 
   const observerSetup = environment.TICKET_OBSERVER_ENABLED === "true" ? prepareTicketObserver(environment) : undefined;
@@ -20,11 +20,11 @@ export async function startDiscordManagement(environment: NodeJS.ProcessEnv) {
     intents: [...managementIntents, GatewayIntentBits.GuildMembers],
     partials: [Partials.Message]
   } : { intents: managementIntents });
-  const reportGatewayError = () => console.error("Discord management gateway error");
+  const reportGatewayError = () => console.error("Discord 管理 bot 的 Gateway 發生錯誤");
   client.on(Events.Error, reportGatewayError);
   client.on(Events.ShardError, reportGatewayError);
-  if (!observerSetup) client.once(Events.ClientReady, () => console.log("Discord management ready"));
-  const detach = management.attach(client, () => console.error("Discord management handler failed"));
+  if (!observerSetup) client.once(Events.ClientReady, () => console.log("Discord 管理 bot 已就緒。"));
+  const detach = management.attach(client, () => console.error("Discord 管理 bot 無法處理事件"));
   let closeObserver: (() => Promise<void>) | undefined;
   const close = async () => {
     detach();
@@ -40,9 +40,9 @@ export async function startDiscordManagement(environment: NodeJS.ProcessEnv) {
     if (observerSetup) {
       if (!client.isReady()) throw new Error(startupFailure);
       const channel = await management.fetchChannel(client, true).catch(() => {
-        throw new DiscordManagementConfigError("Discord management channel is unavailable");
+        throw new DiscordManagementConfigError("無法存取 Discord 管理頻道");
       });
-      console.log(`Discord management ready in guild ${channel.guildId}. Channel ${channel.id} reachable.`);
+      console.log(`Discord 管理 bot 已就緒。伺服器 ${channel.guildId} 的管理頻道 ${channel.id} 可存取。`);
       closeObserver = await attachTicketObserver(client, observerSetup, environment);
     }
   } catch (error) {
@@ -59,14 +59,14 @@ if (import.meta.main) {
   try {
     if (process.env.TICKET_OBSERVER_ENABLED === "true") {
       try { process.loadEnvFile(".env.ticket-support"); }
-      catch { throw new TicketSupportSetupError("Could not load the observer settings from .env.ticket-support"); }
+      catch { throw new TicketSupportSetupError("無法從 .env.ticket-support 載入客服單觀察器設定"); }
     }
     const close = await startDiscordManagement(process.env);
     const shutdown = () => {
       process.off("SIGINT", shutdown);
       process.off("SIGTERM", shutdown);
       void close().catch(() => {
-        console.error("Discord management shutdown failed");
+        console.error("Discord 管理 bot 關閉失敗");
         process.exitCode = 1;
       });
     };

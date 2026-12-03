@@ -44,8 +44,8 @@ it("rejects missing and invalid management configuration before gateway login", 
   await expect(startDiscordManagement({ ...env, TEACHING_DISCORD_STAFF_ROLE_IDS: "invalid" })).rejects.toThrow("TEACHING_DISCORD_STAFF_ROLE_IDS");
   await expect(startDiscordManagement({ ...env, TEACHING_DISCORD_BOT_TOKEN: " " })).rejects.toThrow("TEACHING_DISCORD_BOT_TOKEN");
   await expect(startDiscordManagement({ ...env, OPENAI_API_KEY: " " })).rejects.toThrow("OPENAI_API_KEY");
-  await expect(startDiscordManagement({ ...env, EMBEDDING_PROVIDER: "sub2api" })).rejects.toThrow("Invalid Discord management model, embeddings or knowledge settings");
-  await expect(startDiscordManagement({ ...env, AGENT_LIVE_MODEL: undefined })).rejects.toThrow("Invalid Discord management model, embeddings or knowledge settings");
+  await expect(startDiscordManagement({ ...env, EMBEDDING_PROVIDER: "sub2api" })).rejects.toThrow("Discord 管理 bot 的模型、嵌入向量或知識庫設定無效");
+  await expect(startDiscordManagement({ ...env, AGENT_LIVE_MODEL: undefined })).rejects.toThrow("Discord 管理 bot 的模型、嵌入向量或知識庫設定無效");
   expect(login).not.toHaveBeenCalled();
 });
 
@@ -71,7 +71,7 @@ it("attaches management handlers before login and logs only fixed failure messag
     client.emit(Events.ShardError, error, 0);
     client.emit(Events.MessageCreate, {} as ClientEvents[Events.MessageCreate][0]);
     await vi.waitFor(() => expect(logger.mock.calls).toEqual([
-      ["Discord management gateway error"], ["Discord management gateway error"], ["Discord management handler failed"]
+      ["Discord 管理 bot 的 Gateway 發生錯誤"], ["Discord 管理 bot 的 Gateway 發生錯誤"], ["Discord 管理 bot 無法處理事件"]
     ]));
   } finally {
     await close();
@@ -83,7 +83,7 @@ it("attaches management handlers before login and logs only fixed failure messag
 it("detaches and destroys the client after a rejected login", async () => {
   const login = vi.spyOn(Client.prototype, "login").mockRejectedValue(new Error("Internal Discord error details"));
   const destroy = vi.spyOn(Client.prototype, "destroy");
-  await expect(startDiscordManagement(launcherDeployment())).rejects.toThrow(/^Discord management gateway startup failed$/u);
+  await expect(startDiscordManagement(launcherDeployment())).rejects.toThrow(/^Discord 管理 bot 的 Gateway 啟動失敗$/u);
   expect(destroy).toHaveBeenCalledOnce();
   const client = login.mock.contexts[0] as Client;
   expect(client.listenerCount(Events.MessageCreate)).toBe(0);
@@ -135,7 +135,7 @@ it("attaches both adapters to one login with the combined intents", async () => 
       guildId: env.TEST_TICKET_GUILD_ID, categoryIds: new Set(env.SHADOW_AUTO_ADMIT_CATEGORY_IDS.split(",")),
       autoAdmit: false, channelIds: new Set()
     }), env);
-    expect(logger).toHaveBeenCalledWith(expect.stringContaining(`Channel ${env.TEACHING_DISCORD_CHANNEL_ID} reachable`));
+    expect(logger).toHaveBeenCalledWith(expect.stringContaining(`管理頻道 ${env.TEACHING_DISCORD_CHANNEL_ID} 可存取`));
   } finally {
     await close();
   }

@@ -2,7 +2,7 @@ import type { TicketScope } from "@support-ai-agent/contracts";
 import type { ReportShadowDraftFailure, ShadowThread } from "@support-ai-agent/ticket-bridge";
 import { DiscordAPIError, HTTPError, PermissionFlagsBits, RESTJSONErrorCodes } from "discord.js";
 
-export const DRAFT_THREAD_NAME = "Support draft review";
+export const DRAFT_THREAD_NAME = "客服草稿審閱";
 export const TICKET_STAFF_ROLE_ID = "1211252450066169948";
 
 type FetchChannel = (id: string) => Promise<unknown>;
@@ -50,7 +50,7 @@ export function discordStaffRoleMembers(members: GuildMemberDirectory, roleIds: 
           if (matches(member)) reviewers.set(member.id, member);
         }
         if (page.size < limit) return reviewers;
-        if (!lastId || lastId === after) throw new Error("Staff role member listing did not advance");
+        if (!lastId || lastId === after) throw new Error("客服身分組成員清單的分頁未前進");
         after = lastId;
       }
     }
@@ -80,12 +80,12 @@ interface PrivateThread {
 }
 
 class PrivateDraftThreadError extends Error {
-  constructor(readonly diagnostic: string) { super("Private draft thread unavailable"); }
+  constructor(readonly diagnostic: string) { super("無法使用私人草稿審閱討論串"); }
 }
 
 function discordDraftErrorMessage(error: unknown): string | undefined {
   if (error instanceof PrivateDraftThreadError) return error.diagnostic;
-  // Discord REST errors can include request bodies and URLs. Use only known codes or an HTTP status.
+  // 只記錄已知的 Discord REST 錯誤代碼或 HTTP 狀態，避免洩露請求內容與 URL。
   if (error instanceof DiscordAPIError && typeof error.code === "number") {
     const name = RESTJSONErrorCodes[error.code];
     if (name) return `Discord API 錯誤 ${error.code} (${name})`;
@@ -101,17 +101,17 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
   async function parent(): Promise<ParentChannel> {
     const channel = await fetchChannel(scope.channelId) as ParentChannel | null;
     if (channel?.type !== 0 || channel.id !== scope.channelId || channel.guildId !== scope.guildId) {
-      throw new PrivateDraftThreadError("Ticket parent channel could not be verified");
+      throw new PrivateDraftThreadError("無法驗證客服單上層頻道");
     }
     const customer = await channel.guild.members.fetch({ user: scope.discordUserId, force: true });
     if ([...(roleMembers?.roleIds ?? [])].some(id => customer.roles.cache.has(id))) {
       throw new PrivateDraftThreadError("客服單建立者具有審閱人員身分組");
     }
     const permissions = channel.permissionsFor(customer);
-    // Manage Threads and Administrator can see private threads without an invitation.
-    if (!permissions) throw new PrivateDraftThreadError("Ticket customer permissions could not be verified");
+    // 具備 Manage Threads 或 Administrator 權限的成員可直接檢視私人討論串。
+    if (!permissions) throw new PrivateDraftThreadError("無法確認客戶在客服單的權限");
     if (permissions.has(PermissionFlagsBits.ManageThreads) || permissions.has(PermissionFlagsBits.Administrator)) {
-      throw new PrivateDraftThreadError("Ticket customer can access private threads");
+      throw new PrivateDraftThreadError("客服單客戶可以存取私人討論串");
     }
     return channel;
   }
@@ -123,7 +123,7 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
   function verifyThread(thread: PrivateThread | null, threadId: string) {
     if (thread?.type !== 12 || thread.id !== threadId || thread.parentId !== scope.channelId ||
         thread.guildId !== scope.guildId || thread.invitable !== false || thread.ownerId !== botId) {
-      throw new PrivateDraftThreadError("Private review thread metadata did not match the ticket");
+      throw new PrivateDraftThreadError("私人審閱討論串的資料與客服單不符");
     }
     return thread;
   }
@@ -132,7 +132,7 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
   let created: PrivateThread | undefined;
   try {
     if (!botId || botId === scope.discordUserId || staff.has(scope.discordUserId)) {
-      throw new PrivateDraftThreadError("Bot or reviewer configuration is invalid for this ticket");
+      throw new PrivateDraftThreadError("此客服單的 bot 或審閱人員設定無效");
     }
     if (existingThreadId) {
       threadId = existingThreadId;
@@ -171,7 +171,7 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
     async publish(id, text, assertCurrent, reportPublishFailure) {
       const sent: Awaited<ReturnType<PrivateThread["send"]>>[] = [];
       const discard = async () => { await Promise.all(sent.map(message => message.delete())); };
-      let remaining = `Draft ${id}\nReview here with \`!draft ${id} accept\`, \`!draft ${id} edit <replacement>\`, or \`!draft ${id} reject\`.\n\n${text.replaceAll("<@&", "<\\@&")}`;
+      let remaining = `草稿 ${id}\n請在此討論串使用 \`!draft ${id} accept\`、\`!draft ${id} edit <replacement>\` 或 \`!draft ${id} reject\` 審閱草稿。\n\n${text.replaceAll("<@&", "<\\@&")}`;
       let stage = "publish";
       try {
         while (remaining) {
@@ -191,10 +191,10 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
           }
           let staffCanView = false;
           for (const memberId of members.keys()) {
-            if (memberId === scope.discordUserId) throw new PrivateDraftThreadError("Ticket customer is a private thread member");
+            if (memberId === scope.discordUserId) throw new PrivateDraftThreadError("客服單客戶已加入私人審閱討論串");
             if (memberId === botId) continue;
             const reviewer = await currentReviewer(channel, memberId);
-            if (!reviewer) throw new PrivateDraftThreadError("Thread member is not a verified staff reviewer");
+            if (!reviewer) throw new PrivateDraftThreadError("討論串成員未通過客服審閱身分驗證");
             staffCanView ||= channel.permissionsFor(reviewer)?.has(PermissionFlagsBits.ViewChannel) === true;
           }
           if (!staffCanView) {

@@ -284,7 +284,7 @@ describe("Discord shadow drafts", () => {
       expect(f.openThread).not.toHaveBeenCalled();
       expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
         event: "shadow_draft", channelId: MOCK_SCOPE.channelId, outcome: "silenced",
-        stage: "assertCurrent", error: "Draft lease was invalidated"
+        stage: "assertCurrent", error: "草稿的發佈資格已撤銷"
       }));
     } finally { log.mockRestore(); }
   });

@@ -9,7 +9,7 @@ const ClaimSchema = Type.Object({
 }, { additionalProperties: false });
 
 export class InvalidTicketContextError extends Error {
-  constructor() { super("Invalid or expired trusted ticket context"); this.name = "InvalidTicketContextError"; }
+  constructor() { super("客服單簽章憑證無效或已過期"); this.name = "InvalidTicketContextError"; }
 }
 
 /** Signing key belongs only to the trusted Ticket Bot and Support Core, never the model. */

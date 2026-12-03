@@ -18,14 +18,14 @@ export class DiscordManagementConfigError extends Error {}
 
 function idOf(environment: NodeJS.ProcessEnv, name: string): string {
   const value = environment[name];
-  if (!isCanonicalDiscordSnowflake(value)) throw new DiscordManagementConfigError(`Missing or invalid ${name}`);
+  if (!isCanonicalDiscordSnowflake(value)) throw new DiscordManagementConfigError(`未設定 ${name} 或格式無效`);
   return value;
 }
 
 function idsOf(environment: NodeJS.ProcessEnv, name: string): string[] {
   const raw = environment[name]?.trim();
   const ids = raw ? raw.split(",").map(id => id.trim()) : [];
-  if (!ids.every(isCanonicalDiscordSnowflake)) throw new DiscordManagementConfigError(`Invalid ${name}`);
+  if (!ids.every(isCanonicalDiscordSnowflake)) throw new DiscordManagementConfigError(`${name} 格式無效`);
   return ids;
 }
 
@@ -38,7 +38,7 @@ export function loadManagementDiscordConfig(environment: NodeJS.ProcessEnv) {
   const staffRoleIds = new Set([adminRoleId, ...idsOf(environment, "TEACHING_DISCORD_STAFF_ROLE_IDS")]);
   const botToken = environment.TEACHING_DISCORD_BOT_TOKEN?.trim();
   if (!botToken || botToken.startsWith("REPLACE_")) {
-    throw new DiscordManagementConfigError("Missing TEACHING_DISCORD_BOT_TOKEN deployment secret");
+    throw new DiscordManagementConfigError("必須設定 TEACHING_DISCORD_BOT_TOKEN");
   }
   return { guildId, channelId, ownerUserId, adminRoleId, staffUserIds, staffRoleIds, botToken };
 }
@@ -79,12 +79,12 @@ function modelPorts(model: LanguageModel): { proposeEdit: ProposeTeachingEdit; p
   };
 }
 
-/** Compose Core services and handlers for the management launcher or a trusted host. */
+/** 組合管理 bot 與其他可信任主程式使用的 Core 服務及事件處理器。 */
 export function prepareDiscordManagement(environment: NodeJS.ProcessEnv, model?: LanguageModel) {
   const { botToken, adminRoleId, ...config } = loadManagementDiscordConfig(environment);
   const policy = new ManagementPolicy(config);
   const root = supportKnowledgeRoot(environment);
-  if (!environment.OPENAI_API_KEY?.trim()) throw new DiscordManagementConfigError("Missing OPENAI_API_KEY deployment secret");
+  if (!environment.OPENAI_API_KEY?.trim()) throw new DiscordManagementConfigError("必須設定 OPENAI_API_KEY");
   const corpus = new FileTeachingCorpus(root, resolve(environment.KB_INDEX_PATH || ".kb-index/passages.json"), new OpenAIEmbeddings(environment));
   const teaching = new TeachingService(policy, new FileWorkflowJournal<ProposalRecord>(root, "teaching"), corpus);
   const ports = modelPorts(model ?? createLiveModel(environment));
@@ -97,7 +97,7 @@ export function prepareDiscordManagement(environment: NodeJS.ProcessEnv, model?:
   }));
   async function fetchChannel(client: Client, force = false) {
     const channel = await client.channels.fetch(config.channelId, { force });
-    if (channel?.type !== ChannelType.GuildText || channel.guildId !== config.guildId) throw new Error("Management channel is unavailable");
+    if (channel?.type !== ChannelType.GuildText || channel.guildId !== config.guildId) throw new Error("無法存取管理頻道");
     return channel;
   }
 

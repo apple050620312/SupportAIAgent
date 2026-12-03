@@ -26,7 +26,7 @@ export interface TicketMessenger {
 }
 
 export class TicketBridgeError extends Error {
-  constructor() { super("Ticket operation unavailable or unauthorized"); this.name = "TicketBridgeError"; }
+  constructor() { super("客服單操作無法使用或未獲授權"); this.name = "TicketBridgeError"; }
 }
 
 export function sameTicket(a: TicketScope, b: TicketScope): boolean {

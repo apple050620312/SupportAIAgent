@@ -56,8 +56,8 @@ type Lease = { scope: TicketScope; sessionId: string; abort: AbortController; qu
 type ReceiveResult = "ignored" | "sent" | "silenced" | "staff-takeover" | "drafted" | "reviewed";
 
 function safeTicketError(error: unknown): string | undefined {
-  if (error instanceof InvalidTicketContextError) return "Invalid or expired trusted ticket context";
-  if (error instanceof TicketBridgeError) return "Ticket operation unavailable or unauthorized";
+  if (error instanceof InvalidTicketContextError) return "客服單簽章憑證無效或已過期";
+  if (error instanceof TicketBridgeError) return "客服單操作無法使用或未獲授權";
 }
 
 /** Drive ticket sessions from an authenticated Discord stream and a host-owned admission source. */
@@ -222,11 +222,11 @@ export class DiscordTicketSupport {
       try {
         if (outcome === "failed") console.error(line);
         else console.log(line);
-      } catch { /* Logging cannot change ticket delivery. */ }
+      } catch { /* 日誌寫入失敗時仍繼續處理客服單。 */ }
     };
     const reportFailure: ReportShadowDraftFailure = (failedStage, error, reviewerId) => {
       if (reviewerId) {
-        logDraft("failed", { stage: failedStage, error: error ?? `${failedStage} failed` }, reviewerId);
+        logDraft("failed", { stage: failedStage, error: error ?? `${failedStage} 階段失敗` }, reviewerId);
         return;
       }
       stage = failedStage;
@@ -297,7 +297,7 @@ export class DiscordTicketSupport {
             stage = "publish.discard";
             await discard();
             stage = "assertPublished";
-            errorMessage = safeTicketError(error) ?? "Draft is no longer current";
+            errorMessage = safeTicketError(error) ?? "客服單狀態已變更，草稿失效";
             return "silenced" as const;
           }
           lease.drafts.set(id, { snapshot, discard });
@@ -305,7 +305,7 @@ export class DiscordTicketSupport {
           return "drafted" as const;
         } catch (error) {
           if (lease.abort.signal.aborted) {
-            errorMessage ??= stage === "assertCurrent" ? "Draft lease was invalidated" : safeTicketError(error) ?? `${stage} failed`;
+            errorMessage ??= stage === "assertCurrent" ? "草稿的發佈資格已撤銷" : safeTicketError(error) ?? `${stage} 階段失敗`;
             return "silenced" as const;
           }
           throw error;
@@ -335,7 +335,7 @@ export class DiscordTicketSupport {
       return result;
     } catch (error) {
       if (shadow) {
-        errorMessage ??= safeTicketError(error) ?? `${stage} failed`;
+        errorMessage ??= safeTicketError(error) ?? `${stage} 階段失敗`;
         logDraft("failed");
       }
       throw error;

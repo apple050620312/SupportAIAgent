@@ -1,60 +1,28 @@
-# Discord observer shadow pilot
+# Discord 客服草稿試行
 
-超大 GPT (`1527630462590128128`) uses one Discord client and one gateway
-login for management in the admin guild (`1369659107375841340`) and ticket
-observation in the main guild (`1209854332741222490`). The observer drafts
-only in a private, non-invitable review thread inside each admitted ticket.
-Staff send approved replies themselves. CoffeeBot still handles production
-tickets.
+超大 GPT（`1527630462590128128`）使用同一個 Discord client 與 Gateway 登入，在管理伺服器（`1369659107375841340`）處理管理流程，在主伺服器（`1209854332741222490`）觀察客服單。SupportAIAgent 在已納入客服單的私人審閱討論串發佈草稿，客服人員審閱後自行回覆。CoffeeBot 繼續處理正式客服單。
 
-## Before the first live run
+## 首次啟用前
 
-1. Confirm 超大 GPT is in the main guild. The owner confirmed membership on
-   2026-12-01.
-2. Check **Message Content Intent** and **Server Members Intent** for the
-   application in the Discord Developer Portal. Message Content exposes the
-   ticket text, embeds and review commands. Server Members supports staff-role
-   enumeration and private thread membership verification. The launcher also
-   requests the standard Guilds and Guild Messages intents.
-3. Verify the bot's effective permissions on newly generated text channels in
-   each category, including the ticket bot's channel-specific overwrites.
+1. 確認超大 GPT 已加入主伺服器。操作者已於 2026-12-01 確認。
+2. 在 Discord Developer Portal 核對 **Message Content Intent** 與 **Server Members Intent**。前者用於讀取客服單文字、嵌入訊息和審閱指令，後者用於列出客服身分組成員及驗證討論串成員。啟動器還會要求 **Guilds** 與 **Guild Messages**。
+3. 核對 bot 在各分類新建文字頻道的實際權限，包括客服單 bot 對個別頻道的權限覆寫。
 
-   | Ticket category | ID |
+   | 客服單分類 | ID |
    | --- | --- |
-   | General | `1503929149625209033` |
-   | Billing | `1503929210748801148` |
-   | After-sales | `1503929271301967943` |
+   | 一般支援 | `1503929149625209033` |
+   | 帳務支援 | `1503929210748801148` |
+   | 售後支援 | `1503929271301967943` |
 
-   授予 **View Channel** 和 **Read Message History** 以讀取開單嵌入訊息與客戶訊息。
-   授予 **Create Private Threads**、**Send Messages in Threads** 和 **Manage Threads**
-   以建立及查詢私人審閱討論串並發佈草稿。上層頻道維持禁止 **Send Messages**。
-   客服單機器人建立頻道時若使用個別權限覆寫，類別授予的權限可能不會生效。
-   觀察器須在頻道建立時就能存取，才能接收自動納入所需的開單事件。
-4. Verify staff role `1211252450066169948` and its reviewers' **View Channel**,
-   **Read Message History**, and **Send Messages in Threads** permissions on
-   those tickets. Reserve **Administrator** and effective **Manage Threads**
-   for trusted staff and the observer. Guild ownership and these permissions
-   can bypass private thread membership. Give reviewers parent access through
-   the staff role so losing it also removes access to earlier drafts.
-5. Have the owner check and rotate the hard-coded Pterodactyl key in the
-   CoffeeBot baseline and confirm the observer's configured Panel credentials
-   are current.
+   授予 **View Channel** 和 **Read Message History** 以讀取開單嵌入訊息與客戶訊息。授予 **Create Private Threads**、**Send Messages in Threads** 和 **Manage Threads** 以建立及查詢私人審閱討論串並發佈草稿。上層頻道維持禁止 **Send Messages**。個別頻道的權限覆寫可能影響分類所授予的權限。觀察器從頻道建立時就須能存取，才能接收開單事件。
+4. 核對客服身分組 `1211252450066169948` 成員的 **View Channel**、**Read Message History** 與 **Send Messages in Threads** 權限。伺服器擁有者與具備 **Administrator** 或 **Manage Threads** 權限者可檢視私人討論串。將這些權限限於可信任的客服人員與觀察器。透過客服身分組授予上層頻道的權限，移除身分組時也能撤銷既有草稿的存取權。
+5. 由操作者檢查並輪替 CoffeeBot 原版程式內的 Pterodactyl 金鑰，確認觀察器設定的 Panel 憑證仍有效。
 
-## Start and verify the service
+## 啟動與驗證服務
 
-Run the observer through `support-ai-discord-management.service`. Its existing
-wrapper runs `pnpm start:discord-management`, the unified launcher, from the
-repository root. The wrapper reads the mode-600 Discord token at runtime from
-`~/.config/support-ai-agent/discord-bot-token` and uses the existing sub2api key
-wrapper and Discord REST preload. The standalone `pnpm start:ticket-observer`
-command and `scripts/run-ticket-observer.ts` launcher were removed. Reserve
-this bot token for the systemd process.
+透過 `support-ai-discord-management.service` 執行觀察器。啟動腳本在專案根目錄執行 `pnpm start:discord-management`，讀取權限為 `0600` 的 `~/.config/support-ai-agent/discord-bot-token`，並沿用 sub2api 金鑰載入腳本和 Discord REST 預載設定。這個 bot token 供該 systemd 程序專用。 [服務復原手冊](discord-management-recovery.md)
 
-Rebuild recovery, including the scheduler job and verification steps, is
-documented in the [service recovery runbook](discord-management-recovery.md).
-
-The saved unit is `~/.config/support-ai-agent/support-ai-discord-management.service`.
-Set these entries in its `[Service]` section for a live health check.
+若要先檢查連線與存取權限，在 `~/.config/support-ai-agent/support-ai-discord-management.service` 的 `[Service]` 區段填入以下設定。
 
 ```ini
 Environment=TICKET_OBSERVER_ENABLED=true
@@ -62,128 +30,64 @@ Environment=SHADOW_AUTO_ADMIT=false
 Environment=SHADOW_TICKET_CHANNEL_IDS=
 ```
 
-With `TICKET_OBSERVER_ENABLED=true`, the launcher loads the existing mode-600
-`.env.ticket-support`. The unit's admission settings override that file. The
-health check starts both adapters, checks the management text channel and all
-three ticket categories, and leaves ticket admission paused.
+啟動器會載入權限為 `0600` 的 `.env.ticket-support`，服務單元的納入設定優先。健康檢查啟動管理與觀察兩個介面，確認可讀取管理頻道與三個客服分類，此時客服單納入維持暫停。
 
 ```bash
-# Restore registration if the /etc overlay was rebuilt.
+# 若 /etc 的 overlay 已重建，先恢復服務註冊。
 systemctl enable ~/.config/support-ai-agent/support-ai-discord-management.service
 systemctl daemon-reload
 systemctl restart support-ai-discord-management.service
 systemctl status support-ai-discord-management.service --no-pager
 invocation_id=$(systemctl show support-ai-discord-management.service -p InvocationID --value)
 journalctl --utc "_SYSTEMD_INVOCATION_ID=$invocation_id" \
-  --grep='^Discord management ready|^Ticket observer ready' --no-pager
+  --grep='^Discord 管理 bot 已就緒|^客服單觀察器已就緒' --no-pager
 ```
 
-Expect `Discord management ready` with reachable channel `1577250837955350628`
-and `Ticket observer ready` with the three category IDs and `Ticket admission paused`.
-Those checks read channel metadata. Permissions on generated tickets and the
-real opening event still need verification. To restore management-only
-operation, remove `TICKET_OBSERVER_ENABLED` from the unit, reload and restart.
+在就緒日誌確認管理頻道 `1577250837955350628` 可存取、三個客服分類 ID 正確，且顯示「客服單納入已暫停」。新建客服單的實際權限及開單事件另行核對。若要恢復只有管理功能，移除服務單元的 `TICKET_OBSERVER_ENABLED` 後重新載入及重啟。
 
-Once the owner clears the checklist and authorizes the live run, set
-`SHADOW_AUTO_ADMIT=true` and leave `SHADOW_TICKET_CHANNEL_IDS` empty in
-`.env.ticket-support` to admit new tickets in all three configured categories.
-Remove both admission overrides from the unit, then repeat the reload, restart
-and verification above. The observer's readiness line should end with
-`Ticket admission enabled.` To pause admission again, restore both overrides
-and repeat the reload and restart.
+操作者確認權限並授權後，在 `.env.ticket-support` 設定 `SHADOW_AUTO_ADMIT=true`、將 `SHADOW_TICKET_CHANNEL_IDS` 留空，以納入三個分類的新客服單。從服務單元移除兩項覆寫，再重新載入、重啟並確認日誌顯示「客服單納入已啟用」。要暫停納入時，恢復覆寫後重新載入及重啟。
 
-Use `SHADOW_AUTO_ADMIT=false` and `SHADOW_TICKET_CHANNEL_IDS` in
-`.env.ticket-support` for a pilot limited to specific tickets.
+若只試行個別客服單，在 `.env.ticket-support` 設定 `SHADOW_AUTO_ADMIT=false` 並填入 `SHADOW_TICKET_CHANNEL_IDS`。
 
-## Observer settings
+## 觀察器設定
 
-| Existing setting | Observer use |
+| 設定 | 用途 |
 | --- | --- |
-| `TEST_TICKET_GUILD_ID` | Main guild ID `1209854332741222490`. |
-| `SHADOW_AUTO_ADMIT` | Defaults to `true` and watches new text channels. `false` with an empty allowlist pauses all admission. |
-| `SHADOW_AUTO_ADMIT_CATEGORY_IDS` | Required comma-separated category IDs from the table above. |
-| `SHADOW_TICKET_CHANNEL_IDS` | Optional comma-separated list. When set, it limits admission to those channels. Existing listed tickets must have an identifiable pinned opening message and still grant the customer access to write. |
-| `TICKET_STAFF_ROLE_IDS` | Required comma-separated reviewer role IDs. The pilot role is `1211252450066169948`. |
-| `TICKET_CONTEXT_KEY` | Signs the existing 60-second ticket context. |
-| `TICKET_SUPPORT_ACK`, `GETCLIENTID_REVIEW_ACK`, `PTERODACTYL_EXTERNAL_ID_ACK` | Existing support authorization, identity contract and service mapping settings. |
-| `WHMCS_BASE_URL`, `WHMCS_API_IDENTIFIER`, `WHMCS_API_SECRET` | WHMCS installation URL and read credentials. |
-| `PTERODACTYL_BASE_URL`, `PTERODACTYL_APPLICATION_API_KEY`, `PTERODACTYL_CLIENT_API_KEY` | Panel installation URL and the keys used for external-ID mapping and resources. The installation URL is `https://panel.coffeehost.net`. |
-| `AGENT_LIVE_MODEL`, `MODEL_PROVIDER`, `MODEL_ID` | Enable the live model with `AGENT_LIVE_MODEL=1`. The pilot uses `MODEL_PROVIDER=sub2api`. `MODEL_ID` selects the model when set. |
-| `SUPPORT_CORE_PORT` | Optional loopback port, default `3001`. |
-| `SUPPORT_KNOWLEDGE_ROOT`, `KB_INDEX_PATH`, `EMBEDDING_PROVIDER` | Existing shared knowledge settings. Local Markdown is available without embeddings. Semantic retrieval, when configured, uses official OpenAI embeddings. |
+| `TEST_TICKET_GUILD_ID` | 主伺服器 ID `1209854332741222490`。 |
+| `SHADOW_AUTO_ADMIT` | 預設 `true`，觀察新建文字頻道。設為 `false` 且允許清單為空時暫停納入。 |
+| `SHADOW_AUTO_ADMIT_CATEGORY_IDS` | 必填。填入上表以逗號分隔的分類 ID。 |
+| `SHADOW_TICKET_CHANNEL_IDS` | 選填。以逗號分隔頻道 ID。已存在的客服單須有可辨識的置頂開單訊息，客戶也須仍可發送訊息。 |
+| `TICKET_STAFF_ROLE_IDS` | 必填。以逗號分隔審閱者身分組 ID。試行使用 `1211252450066169948`。 |
+| `TICKET_CONTEXT_KEY` | 簽發有效期 60 秒的客服單憑證。 |
+| `TICKET_SUPPORT_ACK`、`GETCLIENTID_REVIEW_ACK`、`PTERODACTYL_EXTERNAL_ID_ACK` | 客服單授權、身分契約與服務對應的確認設定。 |
+| `WHMCS_BASE_URL`、`WHMCS_API_IDENTIFIER`、`WHMCS_API_SECRET` | WHMCS 安裝根網址與唯讀憑證。 |
+| `PTERODACTYL_BASE_URL`、`PTERODACTYL_APPLICATION_API_KEY`、`PTERODACTYL_CLIENT_API_KEY` | Panel 安裝根網址 `https://panel.coffeehost.net`，以及用於查詢 external ID 與資源的金鑰。 |
+| `AGENT_LIVE_MODEL`、`MODEL_PROVIDER`、`MODEL_ID` | 設定 `AGENT_LIVE_MODEL=1` 啟用線上模型。試行使用 `MODEL_PROVIDER=sub2api`，可用 `MODEL_ID` 指定模型。 |
+| `SUPPORT_CORE_PORT` | 選填。本機連接埠預設 `3001`。 |
+| `SUPPORT_KNOWLEDGE_ROOT`、`KB_INDEX_PATH`、`EMBEDDING_PROVIDER` | 共用知識庫設定。可直接使用本機 Markdown，或用官方 OpenAI 嵌入向量進行語意搜尋。 |
 
-## Ticket and account reads
+## 客服單與帳戶查詢
 
-On channel creation the observer waits up to 30 seconds for a CoffeeBot
-(`1484835764184547368`) opening embed and a single customer mention. Only
-messages from that customer can trigger a draft. The observer checks the
-customer's direct channel permissions and the parent category again before
-starting a turn and publishing the draft. After staff reply in the parent,
-the next customer message produces another draft in the same private review
-thread. A channel closure, deletion, category move, removed opener, lost
-customer send permission or Discord disconnect revokes current admission.
-Restart clears draft IDs.
+頻道建立後，觀察器最多等待 30 秒，查找 CoffeeBot（`1484835764184547368`）發送且只提及一位客戶的開單嵌入訊息。只有該客戶的訊息可以觸發草稿。生成與發佈前都會核對客戶在頻道的直接權限及上層分類。客服人員回覆後，下一則客戶訊息仍會在同一個討論串產生草稿。關閉或刪除頻道、移動分類、刪除開單訊息、客戶失去發訊權限或 Discord 斷線，都會撤銷當前資格。重啟會清除待審草稿 ID。
 
-啟用自動納入且未設定允許清單時，觀察器會在啟動時從開單嵌入訊息辨識客服單。
-首次納入的客服單可以補產最新一則尚未有客服回覆的客戶訊息草稿。已有歷史紀錄、
-開始標記或私人審閱討論串的客服單若仍開啟，會繼續列入觀察。啟動掃描會將已讀取的
-歷史客戶訊息標記為已處理。有既存審閱討論串時，下一則客戶訊息的草稿會沿用該討論串。
+啟用自動納入且允許清單為空時，觀察器在啟動時辨識既有客服單。首次納入時可為客服尚未回覆的最新客戶訊息補產草稿。已有歷史紀錄、開始標記或私人審閱討論串的客服單若仍開啟，會繼續列入觀察，已讀取的歷史客戶訊息會標記為已處理。下一則客戶訊息的草稿會沿用既有討論串，包括仍使用舊名稱的討論串。
 
-Support Core binds provider reads to the authenticated Discord user. It
-resolves WHMCS `GetClientID`, verifies the active client with
-`GetClientsDetails`, then lists the client's products with
-`GetClientsProducts`. An opener's WHMCS service link selects a server only
-when it matches an owned, active Pterodactyl product. Without a service hint,
-one eligible product can be selected. Multiple matches leave the server
-unselected. Core rechecks ownership before resolving the service by external
-ID in Pterodactyl. The observer's Pterodactyl transport accepts only GET.
+Support Core 以已驗證的 Discord 使用者作為查詢身分。它呼叫 WHMCS 的 `GetClientID` 和 `GetClientsDetails` 確認客戶為有效狀態，再以 `GetClientsProducts` 列出服務。開單訊息中的 WHMCS 服務連結須對應客戶擁有且有效的 Pterodactyl 服務。若無服務提示而只有一項符合條件的服務，可直接選用。有多項時則維持未選擇狀態。Core 核對歸屬後才透過 external ID 查詢 Pterodactyl，且只送出 GET 請求。
 
-The same Vercel runner retrieves shared knowledge and uses the verified
-server status where available. Knowledge remains available for admitted
-tickets during WHMCS lookup failure. Redacted logs and invoice reads are
-unavailable in this pilot. The published Markdown and existing index are
-read through Support Core. This launcher does not build embeddings.
-[PteroAI capability audit](evals/pteroai-capability-audit.md)
+Vercel AI SDK 代理透過 Core 取得共用知識和已驗證的伺服器狀態。WHMCS 查詢失敗時，已納入的客服單仍可查詢共用知識。試行的日誌與帳單工具尚無實際資料來源。啟動器讀取已發佈的 Markdown 和既有索引，索引建置由其他指令處理。 [PteroAI 能力盤點](evals/pteroai-capability-audit.md)
 
-The observer does not need the ticket bot's MongoDB. Its ticket context comes
-from authenticated Discord events and the opening embed, and its admission
-state lives in memory. WHMCS and Pterodactyl provide account and server data.
-The offline observer test exercises the entire path with a mocked gateway,
-HTTP providers and model. [Observer implementation](../scripts/lib/ticket-observer.ts)
-[Offline test](../scripts/test/ticket-observer.test.ts)
+觀察器透過已驗證的 Discord 事件與開單訊息建立客服單脈絡，納入狀態留在記憶體。帳戶與伺服器資料由 WHMCS 和 Pterodactyl 提供，無須讀取 CoffeeBot 的 MongoDB。離線測試使用模擬的 Gateway、HTTP 供應商與模型驗證流程。 [觀察器程式](../scripts/lib/ticket-observer.ts) · [離線測試](../scripts/test/ticket-observer.test.ts)
 
-## Review a draft
+## 審閱草稿
 
-機器人建立私人審閱討論串後，先送出「正在初始化討論串...」，再把同一則訊息
-編輯成 `<@&1211252450066169948>` 並保留在討論串內。這個順序用於避免發送提及通知。請在
-`TICKET_STAFF_ROLE_IDS` 設定這個身分組。每次發佈前，觀察器會向 Discord
-查詢討論串的實際成員。至少一位經驗證的客服人員已加入且可以檢視上層頻道時，
-才會發佈草稿。`shadow_draft` 的 `openThread.roleMention` 記錄編輯結果，
-`openThread.reviewers` 會在取得身分組名單時記錄未加入的成員 ID。
-若沒有符合條件的客服人員，`publish.reviewers` 會記錄失敗及客服單頻道 ID，
-並保留討論串。
+機器人建立「客服草稿審閱」私人討論串後，先送出「正在初始化討論串...」，再把同一則訊息編輯成 `<@&1211252450066169948>` 並保留。這個順序用於避免發送提及通知。請在 `TICKET_STAFF_ROLE_IDS` 設定這個身分組。每次發佈前，觀察器會向 Discord 查詢討論串成員。至少一位通過驗證且可檢視上層頻道的客服人員已加入時，才會發佈草稿。`openThread.roleMention` 記錄編輯結果，`openThread.reviewers` 在取得身分組名單時記錄未加入的成員 ID。`publish.reviewers` 在無符合條件者時記錄發佈失敗及客服單頻道 ID，並保留討論串。
 
-In the ticket's private review thread, staff use `!draft <id> accept`,
-`!draft <id> edit <replacement>`, or `!draft <id> reject`. The commands record
-a score. When admission is revoked, the observer invalidates pending drafts
-and attempts to remove their messages. Staff can remove stale
-threads left in Discord after a process exits.
+在私人討論串依草稿 ID 使用 `!draft <id> accept`（直接採用）、`!draft <id> edit <replacement>`（修改後採用）或 `!draft <id> reject`（拒絕）。客服單資格撤銷時，觀察器會讓待審草稿失效並嘗試移除草稿訊息。程序結束後，客服人員可移除過期的討論串。
 
-`.ticket-shadow/verdicts.jsonl` records the timestamp, ticket channel ID,
-verdict, and staff ID. It excludes draft and replacement text. Report
-accepted as-is, accepted with edits and rejected counts. The acceptance rate
-is the sum of both accepted counts divided by the number of logged verdicts.
+`.ticket-shadow/verdicts.jsonl` 保存時間、客服單頻道 ID、審閱結果與客服人員 ID，草稿及改寫文字不會寫入此檔。分別統計直接採用、修改後採用及拒絕的筆數。採用率為前兩項加總除以審閱總數。
 
-Run `pnpm eval:mock` for offline verification. The observer suite covers
-channel creation, opener authentication, Core ownership checks, KB retrieval,
-GET-only Panel calls, private thread delivery, expiry, and verdict logging.
-The live Discord event shape and effective permissions still need owner
-verification.
+使用 `pnpm eval:mock` 離線驗證頻道建立、開單身分、服務歸屬、知識庫搜尋、Panel 唯讀 GET、私人草稿發佈、憑證過期與審閱紀錄。正式 Discord 事件及有效權限由操作者核對。
 
-## Deprecated loader
+## 原版 bot 測試入口
 
-`pnpm start:ticket-support` and `scripts/run-ticket-support.ts` retain the
-superseded loader that imports CoffeeBot's baseline and uses its token and
-Mongoose model. Use the unified systemd service for the current pilot. Its
-observer takes ticket context from Discord events and account data from
-Support Core. [Deprecated loader](../scripts/run-ticket-support.ts)
+`pnpm start:ticket-support` 提供原版 CoffeeBot 的手動測試入口，會載入原 bot 的 token 與 Mongoose 模型。現行試行使用上方的 systemd 服務。 [原版 bot 啟動器](../scripts/run-ticket-support.ts)

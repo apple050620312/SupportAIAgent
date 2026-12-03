@@ -13,7 +13,7 @@ describe("trusted ticket capsules", () => {
     const token = tokens.issue(MOCK_SCOPE);
     expect(tokens.verify(token)).toEqual(MOCK_SCOPE);
     now = 1060;
-    expect(() => tokens.verify(token)).toThrow("Invalid or expired");
+    expect(() => tokens.verify(token)).toThrow("客服單簽章憑證無效或已過期");
     expect(JSON.stringify(tokens)).not.toContain(key);
   });
   it("rejects tampering and tokens signed by another bot key", () => {
@@ -138,7 +138,7 @@ describe("ticket bridge lifecycle", () => {
       const send = vi.fn().mockRejectedValueOnce(new Error("synthetic send failure")).mockResolvedValue(undefined);
       const bridge = new TicketBridge(demo.store, { send, sendIfCurrent: vi.fn() }, demo.tokens);
       const request = { summary: "Synthetic issue", reason: "Staff needed", attemptedSteps: [] };
-      await expect(bridge.handoff(MOCK_SCOPE, request)).rejects.toThrow("Ticket operation unavailable");
+      await expect(bridge.handoff(MOCK_SCOPE, request)).rejects.toThrow("客服單操作無法使用或未獲授權");
       expect(demo.snapshots.get(MOCK_SCOPE.channelId)?.state).toBe("HUMAN_NEEDED");
       await bridge.handoff(MOCK_SCOPE, request);
       expect(send.mock.calls[0]?.[2]).toEqual(send.mock.calls[1]?.[2]);

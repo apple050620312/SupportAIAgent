@@ -79,12 +79,12 @@ describe("Discord shadow reviewer roles", () => {
 
     const review = await open();
     await expect(review.publish("draft-id", "測試草稿", () => Promise.resolve(), reportFailure))
-      .rejects.toThrow("Private draft thread unavailable");
+      .rejects.toThrow("無法使用私人草稿審閱討論串");
     expect(parent.threads.create).toHaveBeenCalledOnce();
     expect(directory.fetch).toHaveBeenCalledExactlyOnceWith({ user: reviewerId, force: true, cache: false });
     expect(thread.delete).not.toHaveBeenCalled();
     expect(thread.send).toHaveBeenCalledExactlyOnceWith("正在初始化討論串...");
-    expect(reportFailure).toHaveBeenCalledExactlyOnceWith("publish.verify", "Thread member is not a verified staff reviewer");
+    expect(reportFailure).toHaveBeenCalledExactlyOnceWith("publish.verify", "討論串成員未通過客服審閱身分驗證");
   });
 
   it("客服人員失去身分組後，停止發佈後續草稿", async () => {
@@ -96,7 +96,7 @@ describe("Discord shadow reviewer roles", () => {
     expect(directory.fetch).toHaveBeenCalledWith({ user: reviewerId, force: true, cache: false });
 
     directory.fetch.mockResolvedValue(member(reviewerId));
-    await expect(review.publish("next-id", "後續草稿", assertCurrent)).rejects.toThrow("Private draft thread unavailable");
+    await expect(review.publish("next-id", "後續草稿", assertCurrent)).rejects.toThrow("無法使用私人草稿審閱討論串");
     expect(thread.send).toHaveBeenCalledTimes(2);
   });
 });

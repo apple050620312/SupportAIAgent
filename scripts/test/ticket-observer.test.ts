@@ -235,13 +235,13 @@ describe("ticket shadow observer", () => {
     expect(f.providerFetch.mock.calls.some(([, init]) => (init?.body as URLSearchParams | undefined)?.get("action") === "GetClientsProducts")).toBe(true);
     expect(f.providerFetch.mock.calls.map(([url]) => requestUrl(url).href)).toContain(`${environment.PTERODACTYL_BASE_URL}/api/application/servers/external/41`);
     expect(f.parent.send).not.toHaveBeenCalled();
-    expect(f.parent.threads.create).toHaveBeenCalledExactlyOnceWith({ name: "Support draft review", type: ChannelType.PrivateThread, invitable: false });
+    expect(f.parent.threads.create).toHaveBeenCalledExactlyOnceWith({ name: "客服草稿審閱", type: ChannelType.PrivateThread, invitable: false });
     expect(f.tempMessage.edit).toHaveBeenCalledExactlyOnceWith(`<@&${TICKET_STAFF_ROLE_ID}>`);
     const payload = f.sendDraft.mock.calls[0]![0];
     expect(payload).toMatchObject({ allowedMentions: { parse: [], repliedUser: false } });
     expect(payload.content).toContain(documentation);
     expect(payload.content).toContain("running");
-    const id = /^Draft ([0-9a-f-]+)/.exec(payload.content)![1]!;
+    const id = /^草稿 ([0-9a-f-]+)/.exec(payload.content)![1]!;
     f.gateway.emit(Events.MessageCreate, f.message({ id: staffId, bot: false }, `!draft ${id} accept`, f.thread));
     await expect(receive.mock.results[1]?.value).resolves.toBe("reviewed");
     expect(await f.verdicts()).toContain('"verdict":"accepted-as-is"');
@@ -266,7 +266,7 @@ describe("ticket shadow observer", () => {
 
     await expect(f.observer.receive(customer)).resolves.toBe("ignored");
     expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
-      event: "shadow_admission", channelId, openerId: null, source: "embed", outcome: "skipped", reason: "no opening embed"
+      event: "shadow_admission", channelId, openerId: null, source: "embed", outcome: "skipped", reason: "找不到開單嵌入訊息"
     }));
     expect(f.directory.fetch).not.toHaveBeenCalled();
     expect(f.providerFetch).not.toHaveBeenCalled();
@@ -296,7 +296,7 @@ describe("ticket shadow observer", () => {
     }
     await expect(f.observer.receive(message)).resolves.toBe("ignored");
     expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
-      event: "shadow_admission", channelId, openerId: customerId, source: "embed", outcome: "skipped", reason: "staff opener"
+      event: "shadow_admission", channelId, openerId: customerId, source: "embed", outcome: "skipped", reason: "開單者具有客服身分組"
     }));
     expect(log).not.toHaveBeenCalled();
     expect(f.model.doGenerateCalls).toEqual([]);
@@ -316,7 +316,7 @@ describe("ticket shadow observer", () => {
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, followUp))).resolves.toBe("drafted");
 
     expect(f.parent.threads.create).toHaveBeenCalledExactlyOnceWith({
-      name: "Support draft review", type: ChannelType.PrivateThread, invitable: false
+      name: "客服草稿審閱", type: ChannelType.PrivateThread, invitable: false
     });
     expect(f.tempMessage.edit).toHaveBeenCalledExactlyOnceWith(`<@&${TICKET_STAFF_ROLE_ID}>`);
     expect(f.sendDraft).toHaveBeenCalledTimes(2);
@@ -333,7 +333,7 @@ describe("ticket shadow observer", () => {
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
-    const id = /^Draft ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
+    const id = /^草稿 ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
 
     await expect(f.observer.receive(f.message({ id: staffId, bot: false }, "I am looking into this."))).resolves.toBe("ignored");
     expect(f.model.doGenerateCalls).toHaveLength(3);
@@ -369,7 +369,7 @@ describe("ticket shadow observer", () => {
 
     await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
     expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
-      event: "shadow_admission", channelId, openerId: null, source: "embed", outcome: "skipped", reason: "no opening embed"
+      event: "shadow_admission", channelId, openerId: null, source: "embed", outcome: "skipped", reason: "找不到開單嵌入訊息"
     }));
     expect(f.model.doGenerateCalls).toEqual([]);
     expect(f.parent.threads.create).not.toHaveBeenCalled();
@@ -434,7 +434,7 @@ describe("ticket shadow observer", () => {
     await expect(f.observer.receive(reply)).resolves.toBe("ignored");
     const backlog = [opening, earlier, answered, reply, ...(state === "closed" ? [f.closure()] : [])];
     const archived = state === "archived";
-    const existingThreads = new Collection([[f.thread.id, { ...f.thread, name: DRAFT_THREAD_NAME }]]);
+    const existingThreads = new Collection([[f.thread.id, { ...f.thread, name: archived ? "Support draft review" : DRAFT_THREAD_NAME }]]);
     const discordParent = {
       ...f.parent,
       guild: { members: { ...f.directory, me: member(OBSERVER_BOT_ID) } },
@@ -482,7 +482,7 @@ describe("ticket shadow observer", () => {
       }));
       expect(f.sendDraft).toHaveBeenCalledOnce();
       expect(model.doGenerateCalls.length).toBeGreaterThan(0);
-      const id = /^Draft ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
+      const id = /^草稿 ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
       await expect(restarted.receive(f.message({ id: staffId, bot: false }, `!draft ${id} accept`, f.thread)))
         .resolves.toBe("reviewed");
       await expect(f.history()).resolves.toMatchObject([
@@ -590,7 +590,7 @@ describe("ticket shadow observer", () => {
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
-    const id = /^Draft ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
+    const id = /^草稿 ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
 
     if (cause === "closure embed") await f.observer.receive(f.closure());
     if (cause === "channel deletion") await f.observer.channelDeleted(channelId);
@@ -612,7 +612,7 @@ describe("ticket shadow observer", () => {
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
-    const id = /^Draft ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
+    const id = /^草稿 ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
     const review = f.message({ id: staffId, bot: false }, `!draft ${id} edit Staff replacement`, f.thread);
     f.setReviewer(false);
     await expect(f.observer.receive(review)).resolves.toBe("ignored");
@@ -679,7 +679,7 @@ describe("ticket shadow observer", () => {
     await expect(f.observer.admitExisting(f.parent, [f.opener()])).resolves.toBe(true);
     const message = f.message({ id: customerId, bot: false }, question);
     await expect(f.observer.receive(message)).resolves.toBe("drafted");
-    const id = /^Draft ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
+    const id = /^草稿 ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
     if (cause === "closure") {
       f.parent.permissionOverwrites.cache.clear();
       await f.observer.channelUpdated(f.parent);
@@ -716,7 +716,7 @@ describe("ticket shadow observer", () => {
         return reviewers.promise;
       });
       const receive = f.observer.receive({ ...message, id: (BigInt(message.id) + BigInt(turn)).toString() });
-      const failed = expect(receive).rejects.toThrow("Private draft thread unavailable");
+      const failed = expect(receive).rejects.toThrow("無法使用私人草稿審閱討論串");
       try {
         await listingStarted.promise;
         history.push({ role: "user", content: prompt },
@@ -745,7 +745,7 @@ describe("ticket shadow observer", () => {
     f.setReviewer(false);
     f.thread.members.fetch.mockResolvedValue(new Set());
 
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow("Private draft thread unavailable");
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow("無法使用私人草稿審閱討論串");
     expect(f.parent.threads.create).toHaveBeenCalledOnce();
     expect(f.thread.delete).not.toHaveBeenCalled();
     expect(f.tempMessage.delete).not.toHaveBeenCalled();
@@ -798,7 +798,7 @@ describe("ticket shadow observer", () => {
     }));
     const payload = f.sendDraft.mock.calls[0]![0];
     expect(payload.content).toContain(documentation);
-    const id = /^Draft ([0-9a-f-]+)/.exec(payload.content)![1]!;
+    const id = /^草稿 ([0-9a-f-]+)/.exec(payload.content)![1]!;
     await expect(f.observer.receive(f.message({ id: secondStaffId, bot: false }, `!draft ${id} accept`, f.thread))).resolves.toBe("reviewed");
   });
 
@@ -820,7 +820,7 @@ describe("ticket shadow observer", () => {
     f.reviewerPermissions.get(staffId)!.add(PermissionFlagsBits.ManageThreads);
     f.thread.members.fetch.mockResolvedValue(new Set([OBSERVER_BOT_ID]));
 
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow("Private draft thread unavailable");
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow("無法使用私人草稿審閱討論串");
     expect(f.thread.delete).not.toHaveBeenCalled();
     expect(f.sendDraft).not.toHaveBeenCalled();
     expect(f.parent.send).not.toHaveBeenCalled();
@@ -855,11 +855,11 @@ describe("ticket shadow observer", () => {
       vi.setSystemTime(Date.now() + 60_000);
       return Promise.resolve(f.thread);
     });
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow(/expired trusted ticket context/);
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow("客服單簽章憑證無效或已過期");
     expect(f.sendDraft).not.toHaveBeenCalled();
     expect(f.parent.send).not.toHaveBeenCalled();
     expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
-      event: "shadow_draft", channelId, outcome: "failed", stage: "publish.assertCurrent", error: "Invalid or expired trusted ticket context"
+      event: "shadow_draft", channelId, outcome: "failed", stage: "publish.assertCurrent", error: "客服單簽章憑證無效或已過期"
     }));
   });
 });

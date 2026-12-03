@@ -6,10 +6,13 @@ import { DRAFT_THREAD_NAME } from "./discord-shadow.js";
 import { attachTicketObserverEvents, createTicketObserver } from "./ticket-observer.js";
 import { loadTicketKnowledge, OBSERVER_BOT_ID, TicketSupportSetupError, type prepareTicketObserver } from "./ticket-support-setup.js";
 
+// 啟動掃描也辨識改名前已建立的討論串。
+const legacyDraftThreadName = "Support draft review";
+
 export async function readTicketBacklog(channel: TextChannel) {
   const bot = channel.guild.members.me;
   if (!bot || !channel.permissionsFor(bot)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory])) {
-    throw new Error("Ticket history is unavailable");
+    throw new Error("無法讀取客服單歷史訊息");
   }
   const [active, privateArchive] = await Promise.all([
     channel.threads.fetchActive(false),
@@ -18,7 +21,8 @@ export async function readTicketBacklog(channel: TextChannel) {
   const draftThreadIds = new Set<string>();
   for (const { threads } of [active, privateArchive]) {
     for (const thread of threads.values()) {
-      if (thread.name === DRAFT_THREAD_NAME && thread.type === ChannelType.PrivateThread && thread.invitable === false &&
+      if ((thread.name === DRAFT_THREAD_NAME || thread.name === legacyDraftThreadName) &&
+          thread.type === ChannelType.PrivateThread && thread.invitable === false &&
           thread.ownerId === OBSERVER_BOT_ID && thread.parentId === channel.id && thread.guildId === channel.guildId) {
         draftThreadIds.add(thread.id);
       }
@@ -44,20 +48,20 @@ export async function readTicketBacklog(channel: TextChannel) {
   return { channel, messages, draftThreadId };
 }
 
-/** Start the observer on the ready client owned by the Discord launcher. */
+/** 在 Discord 管理 bot 就緒後啟用客服單觀察器。 */
 export async function attachTicketObserver(client: Client<true>, setup: ReturnType<typeof prepareTicketObserver>, environment: NodeJS.ProcessEnv) {
-  if (client.user.id !== OBSERVER_BOT_ID) throw new TicketSupportSetupError("Discord token must belong to 超大 GPT");
+  if (client.user.id !== OBSERVER_BOT_ID) throw new TicketSupportSetupError("Discord token 必須屬於超大 GPT");
   const guild = client.guilds.cache.get(setup.guildId);
-  if (!guild?.available) throw new TicketSupportSetupError("The configured ticket guild is unavailable to 超大 GPT");
+  if (!guild?.available) throw new TicketSupportSetupError("超大 GPT 無法存取設定的客服 Discord 伺服器");
   const fetchChannel = (id: string) => {
-    if (!client.isReady() || !guild.available) return Promise.reject(new Error("Discord ticket guild unavailable"));
+    if (!client.isReady() || !guild.available) return Promise.reject(new Error("無法存取客服 Discord 伺服器"));
     return client.channels.fetch(id, { force: true });
   };
 
   const categories = await Promise.all([...setup.categoryIds].map(id => fetchChannel(id))).catch(() => []);
   if (categories.length !== setup.categoryIds.size ||
       categories.some(channel => channel?.type !== ChannelType.GuildCategory || channel.guildId !== setup.guildId)) {
-    throw new TicketSupportSetupError("A configured ticket category is unavailable to 超大 GPT");
+    throw new TicketSupportSetupError("超大 GPT 無法存取設定的客服分類");
   }
   const model = createLiveModel(environment);
   const verifyDraft = createLiveDraftVerifier(environment);
@@ -70,11 +74,11 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
     async readBacklog(id) {
       const channel = await fetchChannel(id);
       if (channel?.type !== ChannelType.GuildText || channel.guildId !== setup.guildId ||
-          !channel.parentId || !setup.categoryIds.has(channel.parentId)) throw new Error("Ticket channel is unavailable");
+          !channel.parentId || !setup.categoryIds.has(channel.parentId)) throw new Error("無法存取客服單頻道");
       return readTicketBacklog(channel);
     }
   });
-  const handlerFailure = () => console.error("Ticket observer handler unavailable");
+  const handlerFailure = () => console.error("客服單觀察器無法處理事件");
   const startupScan = new AbortController();
   const revoke = () => {
     startupScan.abort();
@@ -98,7 +102,7 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
       if (startupScan.signal.aborted || !client.isReady() || !guild.available) return;
       if (channel?.type !== ChannelType.GuildText || !channel.parentId || !setup.categoryIds.has(channel.parentId)) continue;
       await observer.scanExisting(channel).catch(() => console.error(JSON.stringify({
-        event: "shadow_admission", channelId: channel.id, outcome: "failed", reason: "startup scan could not process ticket"
+        event: "shadow_admission", channelId: channel.id, outcome: "failed", reason: "啟動掃描無法處理客服單"
       })));
     }
   };
@@ -119,18 +123,18 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
         const freshChannel = await fetchChannel(channelId);
         if (!freshChannel || pins.hasMore || !await observer.admitExisting(freshChannel, pins.items.map(pin => pin.message))) throw new Error();
       } catch {
-        console.error("A listed ticket could not be admitted from its pinned opener");
+        console.error("無法透過置頂的開單訊息納入指定的客服單");
       }
     }
 
-    const admission = setup.autoAdmit || setup.channelIds.size ? "admission enabled" : "admission paused";
-    console.log(`Ticket observer ready in draft-only shadow mode for guild ${setup.guildId}. Categories ${[...setup.categoryIds].join(", ")}. Ticket ${admission}.`);
+    const admission = setup.autoAdmit || setup.channelIds.size ? "已啟用" : "已暫停";
+    console.log(`客服單觀察器已就緒。Discord 伺服器 ${setup.guildId}，分類 ${[...setup.categoryIds].join(", ")}，客服單納入${admission}。`);
     if (setup.autoAdmit && !setup.channelIds.size) {
-      void scanExistingTickets().catch(() => console.error("Ticket observer startup scan could not list guild channels"));
+      void scanExistingTickets().catch(() => console.error("客服單觀察器的啟動掃描無法列出伺服器頻道"));
     }
     return close;
   } catch {
     await close().catch(() => undefined);
-    throw new TicketSupportSetupError("Ticket observer startup failed. Check gateway access, intents and the local Support Core port.");
+    throw new TicketSupportSetupError("客服單觀察器啟動失敗。請檢查 Gateway 存取權限、Discord Intents 與本機 Support Core 連接埠。");
   }
 }

@@ -58,15 +58,15 @@ export function createLiveDraftVerifier(env: NodeJS.ProcessEnv = process.env, mi
 }
 
 function liveProvider(env: NodeJS.ProcessEnv) {
-  if (env.AGENT_LIVE_MODEL !== "1") throw new Error("Live model requires AGENT_LIVE_MODEL=1");
+  if (env.AGENT_LIVE_MODEL !== "1") throw new Error("使用線上模型須設定 AGENT_LIVE_MODEL=1");
   const provider = (env.MODEL_PROVIDER ?? "sub2api").toLowerCase();
   const config = provider === "openai"
     ? { baseURL: "https://api.openai.com/v1", apiKey: env.OPENAI_API_KEY }
     : provider === "sub2api"
       ? { baseURL: "https://sub2api.coffeehost.net/v1", apiKey: env.SUB2API_API_KEY }
       : undefined;
-  if (!config) throw new Error("MODEL_PROVIDER must be sub2api or openai");
+  if (!config) throw new Error("MODEL_PROVIDER 必須設為 sub2api 或 openai");
   const apiKey = config.apiKey;
-  if (!apiKey?.trim()) throw new Error("Live model API key missing");
+  if (!apiKey?.trim()) throw new Error("必須設定線上模型的 API 金鑰");
   return createOpenAI({ baseURL: config.baseURL, apiKey });
 }
