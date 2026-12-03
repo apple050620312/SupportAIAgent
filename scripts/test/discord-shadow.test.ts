@@ -57,17 +57,27 @@ describe("Discord shadow reviewer roles", () => {
 
   it("先送出無提及的暫時訊息，再編輯同一則訊息提及客服身分組並保留它", async () => {
     const { tempMessage, thread, parent, open } = shadowFixture();
+    const members = new Set([botId]);
+    thread.members.fetch.mockResolvedValue(members);
+    tempMessage.edit.mockImplementation(() => {
+      members.add(reviewerId);
+      return Promise.resolve();
+    });
+
+    expect(members.has(reviewerId)).toBe(false);
     const review = await open();
     expect(parent.threads.create).toHaveBeenCalledBefore(thread.send);
     expect(thread.send).toHaveBeenCalledExactlyOnceWith("正在初始化討論串...");
     expect(thread.send.mock.calls[0]![0]).not.toContain("<@&");
     expect(thread.send).toHaveBeenCalledBefore(tempMessage.edit);
     expect(tempMessage.edit).toHaveBeenCalledExactlyOnceWith(`<@&${roleId}>`);
+    expect(members.has(reviewerId)).toBe(true);
 
     const discard = await review.publish("draft-id", `測試草稿 <@&${roleId}>`, () => Promise.resolve());
     expect(tempMessage.edit).toHaveBeenCalledBefore(thread.members.fetch);
     expect(thread.members.fetch).toHaveBeenCalledExactlyOnceWith({ cache: false });
     const [payload] = thread.send.mock.calls[1]!;
+    expect(payload).toMatchObject({ allowedMentions: { parse: [], repliedUser: false }, flags: 4 });
     expect(typeof payload === "string" ? payload : payload.content).not.toContain("<@&");
     await discard();
     expect(tempMessage.delete).not.toHaveBeenCalled();
