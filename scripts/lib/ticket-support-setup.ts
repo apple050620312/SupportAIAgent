@@ -69,6 +69,7 @@ function prepareProviders(environment: Environment, fetchImpl: typeof fetch) {
   const support = new HostingSupportService({ identityResolver: identities,
     hostingServices: new WhmcsHostingServiceProvider(whmcsConfig, identities, fetchImpl),
     gameServerFiles: pterodactyl,
+    logs: pterodactyl,
     gameServers: pterodactyl });
   return { support, tokens: new TicketContextTokens(value(environment, "TICKET_CONTEXT_KEY")), whmcsBaseUrl: whmcsConfig.baseUrl };
 }

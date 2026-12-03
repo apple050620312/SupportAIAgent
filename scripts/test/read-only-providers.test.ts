@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { WhmcsCustomerIdentityResolver, VerifiedWhmcsCustomerResolver, WhmcsHostingServiceProvider } from "@support-ai-agent/whmcs";
 import { PterodactylGameServerProvider } from "@support-ai-agent/pterodactyl";
-import type { ActorContext, HostingService } from "@support-ai-agent/contracts";
+import type { ActorContext, GameServer, HostingService } from "@support-ai-agent/contracts";
 import { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
 
 const actor: ActorContext = { actor: { discordUserId: "18446744073709551615" }, correlationId: "synthetic" };
@@ -163,6 +163,77 @@ describe("Pterodactyl 1.15.1 read-only provider", () => {
     const result = await new PterodactylGameServerProvider(pteroConfig, fetchMock).findForOwnedService(owned, actor);
     expect(result?.status).toBe("unknown");
     expect(result?.resources).not.toHaveProperty("memoryLimitBytes");
+  });
+});
+
+describe("Pterodactyl 伺服器日誌", () => {
+  const server: GameServer = {
+    serverRef: "pterodactyl:" + uuid, serviceRef: owned.serviceRef, displayName: owned.displayName, status: "running"
+  };
+
+  function logProvider(content: string) {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(content));
+    return { fetchMock, provider: new PterodactylGameServerProvider(pteroConfig, fetchMock) };
+  }
+
+  it("唯讀取得最新日誌並遮蔽憑證、個資與玩家聊天", async () => {
+    const { provider, fetchMock } = logProvider([
+      "[12:34:56] 伺服器啟動",
+      "token=synthetic-token",
+      "\u001b[31mDB_PASSWORD=\"synthetic password with spaces\"\u001b[0m",
+      '"apiKey": "synthetic-api-key",',
+      "Authorization: Bearer synthetic-bearer-token",
+      "-----BEGIN PRIVATE KEY-----",
+      "synthetic-private-key-material",
+      "-----END PRIVATE KEY-----",
+      "使用 ptlc_synthetic_key 連線失敗",
+      "信件寄送至 player@example.invalid 失敗",
+      "連線來自 198.51.100.4 及 [2001:db8::7]",
+      "無法連線至 postgres://synthetic-user:synthetic-password@db.example.invalid",
+      "[12:34:57] [Server thread/INFO]: SyntheticPlayer joined the game",
+      "[12:34:58] [Server thread/INFO]: <SyntheticPlayer> 測試聊天內容",
+      "[12:34:59] [Server thread/INFO]: SyntheticPlayer issued server command: /login synthetic-login-password",
+      ""
+    ].join("\r\n"));
+
+    await expect(provider.read(server, actor)).resolves.toEqual({
+      trust: "untrusted_data",
+      lines: [
+        "[12:34:56] 伺服器啟動",
+        "token=[REDACTED]",
+        "DB_PASSWORD=[REDACTED]",
+        '"apiKey": [REDACTED]',
+        "Authorization: [REDACTED]",
+        "[REDACTED]",
+        "使用 [REDACTED] 連線失敗",
+        "信件寄送至 [REDACTED] 失敗",
+        "連線來自 [REDACTED] 及 [[REDACTED]]",
+        "無法連線至 postgres://[REDACTED]@db.example.invalid",
+        "[12:34:57] [Server thread/INFO]: [REDACTED] joined the game",
+        "[12:34:58] [Server thread/INFO]: [REDACTED]",
+        "[12:34:59] [Server thread/INFO]: [REDACTED]"
+      ]
+    });
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      pteroConfig.baseUrl + "api/client/servers/" + uuid + "/files/contents?file=%2Flogs%2Flatest.log",
+      expect.objectContaining({ method: "GET", redirect: "error" })
+    );
+  });
+
+  it("按原順序回傳最新 100 行，忽略檔案結尾的換行", async () => {
+    const lines = Array.from({ length: 110 }, (_, index) => "測試日誌 " + index);
+    const { provider } = logProvider(lines.join("\n") + "\n");
+    await expect(provider.read(server, actor)).resolves.toEqual({
+      trust: "untrusted_data", lines: lines.slice(-100)
+    });
+  });
+
+  it("限制每行長度及 UTF-8 總位元組數，保留最新一行", async () => {
+    const lines = Array.from({ length: 25 }, (_, index) => index + " " + "測".repeat(600));
+    const { provider } = logProvider(lines.join("\n"));
+    const result = await provider.read(server, actor);
+    expect(result.lines).toEqual(lines.slice(-10).map(line => line.slice(0, 512)));
+    expect(Buffer.byteLength(result.lines.join("\n"))).toBeLessThanOrEqual(16_384);
   });
 });
 

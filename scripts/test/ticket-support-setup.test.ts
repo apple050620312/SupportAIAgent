@@ -106,6 +106,9 @@ function providerFixture() {
         expect(url.searchParams.get("directory")).toBe("/");
         return Promise.resolve(Response.json({ data: [{ attributes: { name: "server.properties", is_file: true } }] }));
       case `${serverPath}/files/contents`:
+        if (url.searchParams.get("file") === "/logs/latest.log") {
+          return Promise.resolve(new Response("伺服器啟動\npassword=synthetic-log-password\n"));
+        }
         expect(url.searchParams.get("file")).toBe("/server.properties");
         return Promise.resolve(new Response("max-players=20"));
       case `${serverPath}/startup`:
@@ -135,12 +138,20 @@ describe("Pterodactyl 唯讀服務設定", () => {
     });
   });
 
-  it("在聯絡 Pterodactyl 前拒絕讀取其他客戶的伺服器檔案及啟動設定", async () => {
+  it("透過 Core 讀取自有伺服器已遮蔽的日誌", async () => {
+    const { support } = providerFixture();
+    await expect(support.getServerLogs(actor, serviceRef)).resolves.toEqual({
+      trust: "untrusted_data", lines: ["伺服器啟動", "password=[REDACTED]"]
+    });
+  });
+
+  it("在聯絡 Pterodactyl 前拒絕讀取其他客戶的伺服器資料", async () => {
     const { support, fetchMock, env } = providerFixture();
     const foreignRef = "whmcs-service:2";
     await expect(support.listMyFiles(actor, foreignRef)).rejects.toBeInstanceOf(ServiceNotFoundError);
     await expect(support.readMyFile(actor, foreignRef, "/server.properties")).rejects.toBeInstanceOf(ServiceNotFoundError);
     await expect(support.getMyStartupConfig(actor, foreignRef)).rejects.toBeInstanceOf(ServiceNotFoundError);
+    await expect(support.getServerLogs(actor, foreignRef)).rejects.toBeInstanceOf(ServiceNotFoundError);
     expect(fetchMock.mock.calls.every(([url]) => url === `${env.WHMCS_BASE_URL}/includes/api.php`)).toBe(true);
   });
 });
