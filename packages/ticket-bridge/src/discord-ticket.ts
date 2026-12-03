@@ -193,11 +193,15 @@ export class DiscordTicketSupport {
     const lease = this.#leases.get(message.channelId);
     if (!lease) return this.review(message);
     if (message.guildId !== lease.scope.guildId || lease.retired) return "ignored";
-    const staff = (this.#shadow || message.author.id !== lease.scope.discordUserId) &&
+    const shadow = this.#shadow;
+    const owner = message.author.id === lease.scope.discordUserId;
+    if (shadow && !owner) return "ignored";
+    const staff = (shadow || !owner) &&
         (this.staffUserIds.has(message.author.id) ||
           (this.#hasStaffRole && await this.#hasStaffRole(lease.scope.guildId, message.author.id)));
     if (lease.retired || this.#leases.get(message.channelId) !== lease) return "ignored";
     if (staff) {
+      if (shadow) return "ignored";
       // Abort before reading ticket state. Customer generation does not hold the send gate.
       this.invalidate(lease);
       lease.lastStaffActivity = Date.now();
@@ -205,8 +209,7 @@ export class DiscordTicketSupport {
       this.record("human_takeover", "success");
       return "staff-takeover";
     }
-    if (message.author.id !== lease.scope.discordUserId || !message.content.trim() || message.content.length > 4000 || lease.queued >= 16) return "ignored";
-    const shadow = this.#shadow;
+    if (!owner || !message.content.trim() || message.content.length > 4000 || lease.queued >= 16) return "ignored";
     let stage = "prepare";
     let errorMessage: string | undefined;
     let agentFailed = false;

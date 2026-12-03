@@ -37,7 +37,6 @@ interface Opening {
 }
 type GuildMemberDirectory = Parameters<typeof discordStaffRoleMembers>[0];
 type GuildRoleMember = Awaited<ReturnType<GuildMemberDirectory["fetch"]>>;
-type InspectionResult = ObservedMessage | "staff-takeover" | undefined;
 interface InspectionMessages {
   messages: Map<string, ObservedMessage>;
   live: Set<string>;
@@ -48,8 +47,8 @@ interface ObservedTicket {
   readonly categoryId: string;
   timer?: NodeJS.Timeout;
   opening?: Opening;
-  admission?: Promise<void>;
-  inspection?: { events: InspectionMessages; result: Promise<InspectionResult> };
+  admission?: Promise<boolean>;
+  inspection?: { events: InspectionMessages; result: Promise<ObservedMessage | undefined> };
   processedMessages?: Set<string>;
   started?: boolean;
   snapshot?: TicketSnapshot;
@@ -273,16 +272,40 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     else console.log(line);
   }
 
-  async function recordOpening(ticket: ObservedTicket, channel: ObservedChannel, opening: Opening) {
-    stopWatching(ticket);
+  function recordOpening(ticket: ObservedTicket, channel: ObservedChannel, opening: Opening, isUnique = () => true) {
+    const owner = opening.scope.discordUserId;
+    // Put the opening in place so concurrent messages wait for verification and an opener deletion can revoke it.
     ticket.opening = opening;
-    if (setup.channelIds.size) {
-      ticket.admission = tickets.enableChannel(setup.guildId, channel.id);
-      await ticket.admission;
-    } else {
-      tickets.observeChannelCreated(channel);
-    }
-    logAdmission(channel.id, opening.scope.discordUserId, "admitted");
+    const admit = async () => {
+      const member = await verifiedMember(owner);
+      if (ticket.retired || observed.get(channel.id) !== ticket || !ownerCanSend(channel, owner) || !isUnique()) return false;
+      if (isStaff(member)) {
+        logAdmission(channel.id, owner, "skipped", "staff opener");
+        await retire(channel.id);
+        return false;
+      }
+      stopWatching(ticket);
+      if (setup.channelIds.size) await tickets.enableChannel(setup.guildId, channel.id);
+      else tickets.observeChannelCreated(channel);
+      if (ticket.retired) {
+        await tickets.retireChannel(channel.id);
+        return false;
+      }
+      logAdmission(channel.id, owner, "admitted");
+      return true;
+    };
+    ticket.admission = admit().catch(() => {
+      logAdmission(channel.id, owner, "skipped", "ticket opener could not be admitted");
+      return false;
+    }).then(admitted => {
+      delete ticket.admission;
+      if (!admitted) {
+        delete ticket.opening;
+        if (!ticket.timer && !ticket.inspection && !ticket.retired && observed.get(channel.id) === ticket) observed.delete(channel.id);
+      }
+      return admitted;
+    });
+    return ticket.admission;
   }
 
   async function retire(channelId: string): Promise<void> {
@@ -298,6 +321,12 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     return member.roles.cache.has(TICKET_STAFF_ROLE_ID) || [...setup.staffRoleIds].some(id => member.roles.cache.has(id));
   }
 
+  async function verifiedMember(user: string): Promise<GuildRoleMember> {
+    const member = await deps.guildMembers.fetch({ user, force: true, cache: false });
+    if (member.id !== user || member.user.bot) throw new Error("Ticket participant could not be verified");
+    return member;
+  }
+
   async function previouslyStarted(scope: TicketScope): Promise<boolean> {
     try {
       await access(join(startedTickets, scope.channelId));
@@ -309,7 +338,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     return history.withSession(ticketHistoryKey(scope), messages => Promise.resolve(messages.length > 0));
   }
 
-  async function inspect(ticket: ObservedTicket, channelId: string, events: InspectionMessages): Promise<InspectionResult> {
+  async function inspect(ticket: ObservedTicket, channelId: string, events: InspectionMessages): Promise<ObservedMessage | undefined> {
     const { messages, live, deleted } = events;
     const { channel, messages: backlog, hasDraftThread } = await deps.readBacklog(channelId);
     const current = () => observed.get(channelId) === ticket && !ticket.retired;
@@ -328,12 +357,6 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       return;
     }
     if (extra) return;
-    if (deleted.has(embed.id)) {
-      await retire(channelId);
-      return;
-    }
-    if (![...messages.values()].some(humanMessage)) return;
-
     const opening = openingFrom(embed, channel, setup.guildId, servicePage);
     if (!opening) return;
     if (autoAdmission && await previouslyStarted(opening.scope)) {
@@ -341,39 +364,39 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       return;
     }
 
-    const members = new Map<string, GuildRoleMember>();
-    async function memberFor(user: string) {
-      const member = members.get(user) ?? await deps.guildMembers.fetch({ user, force: true, cache: false });
-      if (member.id !== user || member.user.bot) throw new Error("Ticket participant could not be verified");
-      members.set(user, member);
-      return member;
-    }
-
-    const owner = opening.scope.discordUserId;
-    let staffReply = isStaff(await memberFor(owner));
-    for (const message of messages.values()) {
-      if (staffReply) break;
-      if (humanMessage(message) && message.author.id !== owner) staffReply = isStaff(await memberFor(message.author.id));
-    }
-    if (!current() || openers().length !== 1) return;
+    if (!current()) return;
     if (deleted.has(embed.id)) {
       await retire(channelId);
       return;
     }
-    if (staffReply) {
-      await retire(channelId);
-      return "staff-takeover";
-    }
+    const processed = new Set<string>();
+    ticket.processedMessages = processed;
+    if (!await recordOpening(ticket, channel, opening, () => openers().length === 1) || !events.replay) return;
+
+    const owner = opening.scope.discordUserId;
     let customer: ObservedMessage | undefined;
     for (const message of messages.values()) {
-      if ((!events.replay && !live.has(message.id)) || deleted.has(message.id) ||
-          message.author.id !== owner || !humanMessage(message) || !message.content.trim() || message.content.length > 4000) continue;
+      if (deleted.has(message.id) || message.author.id !== owner || !humanMessage(message) ||
+          !message.content.trim() || message.content.length > 4000) continue;
       if (!customer || BigInt(message.id) > BigInt(customer.id)) customer = message;
     }
     if (!customer) return;
-    ticket.processedMessages = new Set();
-    await recordOpening(ticket, channel, opening);
-    return customer;
+    // A newer staff reply suppresses replay of answered history. The gateway still handles live customer messages.
+    const staffByAuthor = new Map<string, boolean>();
+    for (const message of messages.values()) {
+      const author = message.author.id;
+      if (author === owner || !humanMessage(message) || deleted.has(message.id) || BigInt(message.id) <= BigInt(customer.id)) continue;
+      let staff = staffByAuthor.get(author);
+      if (staff === undefined) {
+        staff = isStaff(await verifiedMember(author));
+        staffByAuthor.set(author, staff);
+      }
+      if (staff && !deleted.has(message.id)) {
+        if (!live.has(customer.id)) processed.add(customer.id);
+        return;
+      }
+    }
+    if (!deleted.has(customer.id)) return customer;
   }
 
   function inspectOnce(ticket: ObservedTicket, channelId: string, message?: ObservedMessage) {
@@ -401,10 +424,10 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
 
   async function receiveAdmitted(ticket: ObservedTicket, message: ObservedMessage) {
     const owner = ticket.opening?.scope.discordUserId;
-    if (!owner || !ownerCanSend(message.channel, owner)) return "ignored";
-    await ticket.admission;
+    if (!owner || message.author.id !== owner || !humanMessage(message) || !ownerCanSend(message.channel, owner)) return "ignored";
+    if (await ticket.admission === false) return "ignored";
     if (ticket.retired || observed.get(message.channelId) !== ticket) return "ignored";
-    if (ticket.processedMessages && message.author.id === owner) {
+    if (ticket.processedMessages) {
       if (ticket.processedMessages.has(message.id)) return "ignored";
       ticket.processedMessages.add(message.id);
     }
@@ -419,7 +442,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       if (!ticket) return;
       ticket.timer = setTimeout(() => {
         delete ticket.timer;
-        if (!ticket.inspection) observed.delete(channel.id);
+        if (!ticket.inspection && !ticket.admission) observed.delete(channel.id);
       }, OPENING_WINDOW_MS).unref();
     },
     async admitExisting(channel: ObservedChannel, pinned: readonly ObservedMessage[]): Promise<boolean> {
@@ -428,15 +451,14 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       if (openings.length !== 1) return false;
       const ticket = track(channel);
       if (!ticket) return false;
-      await recordOpening(ticket, channel, openings[0]!);
-      return true;
+      return recordOpening(ticket, channel, openings[0]!);
     },
     async scanExisting(channel: ObservedChannel): Promise<boolean> {
       if (!autoAdmission || !eligible(channel)) return false;
       const ticket = observed.get(channel.id) ?? track(channel);
       if (!ticket || ticket.opening || ticket.retired || ticket.categoryId !== channel.parentId) return false;
       const message = await inspectOnce(ticket, channel.id);
-      return typeof message === "object" && await receiveAdmitted(ticket, message) === "drafted";
+      return !!message && await receiveAdmitted(ticket, message) === "drafted";
     },
     async channelUpdated(channel: ObservedChannel) {
       const ticket = observed.get(channel.id);
@@ -476,7 +498,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
         if (!ticket) return "ignored";
         const pending = inspectOnce(ticket, channel.id, message);
         const deleted = ticket.inspection?.events.deleted;
-        if (await pending === "staff-takeover") return "staff-takeover";
+        await pending;
         if (deleted?.has(message.id)) return "ignored";
       }
       return receiveAdmitted(ticket, message);

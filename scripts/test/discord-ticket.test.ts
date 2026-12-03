@@ -172,8 +172,10 @@ describe("Discord shadow drafts", () => {
       await vi.waitFor(() => expect(f.publish).toHaveBeenCalledOnce());
       expect(failure).not.toHaveBeenCalled();
       expect(f.send).not.toHaveBeenCalled();
-      expect(await f.controller.receive(f.staff)).toBe("staff-takeover");
-      expect(await f.controller.receive(f.message)).toBe("silenced");
+      expect(await f.controller.receive(f.staff)).toBe("ignored");
+      expect(await f.controller.receive(f.message)).toBe("drafted");
+      expect(f.openThread).toHaveBeenCalledOnce();
+      expect(f.publish).toHaveBeenCalledTimes(2);
     } finally { detach(); }
   });
 
@@ -229,7 +231,7 @@ describe("Discord shadow drafts", () => {
     expect(f.send).not.toHaveBeenCalled();
   });
 
-  it("gates verdicts and takeover on the reviewer's current role in the ticket guild", async () => {
+  it("gates verdicts on the reviewer's current role in the ticket guild", async () => {
     const reviewerId = "18446744073709551609";
     let assigned = true;
     const hasStaffRole = vi.fn((guildId: string, userId: string) => Promise.resolve(
@@ -250,21 +252,16 @@ describe("Discord shadow drafts", () => {
     assigned = true;
     expect(await f.controller.receive(review)).toBe("reviewed");
     expect(f.recordVerdict).toHaveBeenCalledWith(expect.objectContaining({ staffId: reviewerId }));
-    expect(await f.controller.receive(staff)).toBe("staff-takeover");
-    expect(await f.bridge.read(MOCK_SCOPE)).toMatchObject({ state: "HUMAN_ACTIVE" });
+    expect(await f.controller.receive(staff)).toBe("ignored");
+    expect(await f.bridge.read(MOCK_SCOPE)).toMatchObject({ state: "AI_ACTIVE" });
     expect(f.send).not.toHaveBeenCalled();
   });
 
-  it.each(["staff replies", "ticket closes"])("discards an unreviewed draft when %s", async (event) => {
+  it("discards an unreviewed draft when the ticket closes", async () => {
     const f = shadowFixture();
     await f.controller.enableChannel(MOCK_SCOPE.guildId, MOCK_SCOPE.channelId);
     expect(await f.controller.receive(f.message)).toBe("drafted");
-    if (event === "staff replies") {
-      expect(await f.controller.receive(f.staff)).toBe("staff-takeover");
-      expect(await f.bridge.read(MOCK_SCOPE)).toMatchObject({ state: "HUMAN_ACTIVE" });
-    } else {
-      await f.adapter.guardLegacyMutation(() => { f.row.closed = true; return Promise.resolve(); });
-    }
+    await f.adapter.guardLegacyMutation(() => { f.row.closed = true; return Promise.resolve(); });
     expect(f.discard).toHaveBeenCalledOnce();
     const id = f.publish.mock.calls[0]?.[0];
     expect(await f.controller.receive({ ...f.staff, channelId: f.threadId, content: `!draft ${id} accept` })).toBe("ignored");
@@ -273,13 +270,13 @@ describe("Discord shadow drafts", () => {
     expect(f.send).not.toHaveBeenCalled();
   });
 
-  it("logs silencing before thread creation when staff takes over during generation", async () => {
+  it("logs silencing before thread creation when a ticket closes during generation", async () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
     try {
       const f = shadowFixture();
       await f.controller.enableChannel(MOCK_SCOPE.guildId, MOCK_SCOPE.channelId);
       f.run.mockImplementationOnce(async () => {
-        await f.controller.receive(f.staff);
+        await f.controller.retireChannel(MOCK_SCOPE.channelId);
         return { reply: "Stale synthetic draft" };
       });
 
@@ -292,16 +289,23 @@ describe("Discord shadow drafts", () => {
     } finally { log.mockRestore(); }
   });
 
-  it("discards a draft if staff replies while Discord is publishing it", async () => {
+  it.each([
+    ["staff replies", "drafted"],
+    ["the ticket closes", "silenced"]
+  ] as const)("handles publication when %s", async (event, result) => {
     const f = shadowFixture();
     await f.controller.enableChannel(MOCK_SCOPE.guildId, MOCK_SCOPE.channelId);
     f.publish.mockImplementationOnce(async () => {
-      await f.controller.receive(f.staff);
+      if (event === "staff replies") {
+        expect(await f.controller.receive(f.staff)).toBe("ignored");
+      } else {
+        await f.controller.retireChannel(MOCK_SCOPE.channelId);
+      }
       return f.discard;
     });
-    expect(await f.controller.receive(f.message)).toBe("silenced");
-    expect(f.discard).toHaveBeenCalledOnce();
-    expect(f.run.mock.calls[0]?.[1].aborted).toBe(true);
+    expect(await f.controller.receive(f.message)).toBe(result);
+    expect(f.discard).toHaveBeenCalledTimes(result === "silenced" ? 1 : 0);
+    expect(f.run.mock.calls[0]?.[1].aborted).toBe(result === "silenced");
     expect(f.send).not.toHaveBeenCalled();
   });
 });

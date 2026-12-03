@@ -121,9 +121,17 @@ On channel creation the observer waits up to 30 seconds for a CoffeeBot
 (`1484835764184547368`) opening embed and a single customer mention. Only
 messages from that customer can trigger a draft. The observer checks the
 customer's direct channel permissions and the parent category again before
-starting a turn and publishing the draft. A staff reply in the parent retires
-the draft session. A channel closure, deletion, category move, removed opener
-or Discord disconnect revokes current admission. Restart clears draft IDs.
+starting a turn and publishing the draft. After staff reply in the parent,
+the next customer message produces another draft in the same private review
+thread. A channel closure, deletion, category move, removed opener, lost
+customer send permission or Discord disconnect revokes current admission.
+Restart clears draft IDs.
+
+When auto-admission is enabled without an allowlist, the startup scan can
+backfill the latest unanswered customer message from an opening embed. If
+staff have already answered it, the observer waits for a new customer message.
+Tickets with an existing review thread or prior shadow attempt are skipped
+during backfill.
 
 Support Core binds provider reads to the authenticated Discord user. It
 resolves WHMCS `GetClientID`, verifies the active client with
@@ -152,8 +160,8 @@ HTTP providers and model. [Observer implementation](../scripts/lib/ticket-observ
 
 In the ticket's private review thread, staff use `!draft <id> accept`,
 `!draft <id> edit <replacement>`, or `!draft <id> reject`. The commands record
-a score. Pending drafts are invalidated on staff takeover or closure, and
-the observer attempts to remove their messages. Staff can remove stale
+a score. When admission is revoked, the observer invalidates pending drafts
+and attempts to remove their messages. Staff can remove stale
 threads left in Discord after a process exits.
 
 `.ticket-shadow/verdicts.jsonl` records the timestamp, ticket channel ID,
