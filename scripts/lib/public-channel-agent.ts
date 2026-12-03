@@ -70,7 +70,6 @@ export interface PublicChannelAgentDependencies {
   readonly support: HostingSupportService;
   readonly guildMembers: GuildMemberDirectory;
   readonly staffRoleIds: ReadonlySet<string>;
-  readonly botId: string;
   /** 公開頻道發送訊息（由 runtime 實作，必須帶 allowedMentions parse: []）。 */
   readonly sendMessage: (channelId: string, text: string) => Promise<void>;
   /** 無法回答的託管問題，在內部群開啟 ask-human relay；未提供時不開 relay。 */
@@ -157,6 +156,8 @@ interface PublicRunnerInput {
   readonly services: readonly { readonly serviceRef: string; readonly displayName: string; readonly status: string }[];
   readonly recentContext: string;
   readonly actor: ActorContext;
+  /** 閒聊路徑：無引用、無佐證的回覆是對話性質，不經引用守門。 */
+  readonly casual: boolean;
 }
 
 // 轉人工時附上的「已確認」說明（給內部群的 relay 看）。
@@ -170,7 +171,7 @@ function buildChecks(attempted: ReadonlySet<string>, linked: boolean, evidence: 
 }
 
 async function runPublicReply(input: PublicRunnerInput, deps: PublicChannelAgentDependencies): Promise<PublicReply> {
-  const { message, linked, services, recentContext, actor } = input;
+  const { message, linked, services, recentContext, actor, casual } = input;
   const prompt = message.content.trim();
   const evidence: KnowledgeSearchResponse["matches"] = [];
   const labelsById = new Map<string, string>();
@@ -302,6 +303,10 @@ async function runPublicReply(input: PublicRunnerInput, deps: PublicChannelAgent
     if (socialReply) return { kind: "social", text: reply };
     // 路由指引是店主定好的政策（知識庫未完整記載時仍以此為準），不經引用守門。
     if (ticketGuide) return { kind: "guide", text: reply };
+    // 閒聊回覆若無引用、無佐證，屬於對話性質，不經引用守門（否則閒聊永遠發不出去）。
+    // 一旦帶引用或查過知識庫，就視為事實性回答，一律走守門。
+    const hasCitation = /\[P\d+\]|\[[^\]]+:\d+-\d+\]/.test(reply);
+    if (casual && !hasCitation && !evidence.length) return { kind: "social", text: reply };
     // 事實性回答：引用守門（與客服單相同標準），未過就轉人工。
     const gate = await evaluateCitationGate(
       { question: prompt, draft: reply, evidence, accountReads, scrub: scrubSecrets },
@@ -382,8 +387,8 @@ export function createPublicChannelAgent(deps: PublicChannelAgentDependencies): 
     if (!hosting) {
       // 閒聊機率閘：10% 且同一頻道 30 分鐘內最多一次。
       if (random() >= PUBLIC_CASUAL_REPLY_PROBABILITY) return "silent";
-      const last = lastCasualReplyAt.get(message.channelId) ?? 0;
-      if (now() - last < PUBLIC_CASUAL_COOLDOWN_MS) return "silent";
+      const last = lastCasualReplyAt.get(message.channelId);
+      if (last !== undefined && now() - last < PUBLIC_CASUAL_COOLDOWN_MS) return "silent";
     }
     const actor: ActorContext = { actor: { discordUserId: message.author.id }, correlationId: message.id };
     let linked = false;
@@ -403,7 +408,7 @@ export function createPublicChannelAgent(deps: PublicChannelAgentDependencies): 
     const recentContext = await fetchRecentContext(message.channel, message.id);
     let reply: PublicReply;
     try {
-      reply = await runPublicReply({ message, linked, services, recentContext, actor }, deps);
+      reply = await runPublicReply({ message, linked, services, recentContext, actor, casual: !hosting }, deps);
     } catch (error) {
       if (error instanceof TurnTimeout) {
         if (hosting && (await openRelay(message, {
