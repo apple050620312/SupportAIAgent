@@ -22,7 +22,6 @@ const roleId = "100000000000000007";
 const guestId = "100000000000000008";
 const secondStaffId = "100000000000000010";
 const ticketStaffRoleId = "1211252450066169948";
-const customerName = "test_customer";
 const uuid = "00000000-0000-4000-8000-000000000001";
 const question = "What is my server status?";
 const documentation = "Check the server status in the panel and refresh the status display.";
@@ -48,8 +47,8 @@ function captureLog(method: "log" | "error") {
   return log;
 }
 
-function member(id: string, staff = false, username = id === customerId ? customerName : "another_user") {
-  return { id, user: { bot: false, username }, roles: { cache: new Map(staff ? [[roleId, true]] : []) } };
+function member(id: string, staff = false) {
+  return { id, user: { bot: false }, roles: { cache: new Map(staff ? [[roleId, true]] : []) } };
 }
 
 function requestUrl(input: Parameters<typeof fetch>[0]) {
@@ -113,11 +112,10 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
   const reviewerPermissions = new Map([[staffId, new Set<bigint>([PermissionFlagsBits.ViewChannel])]]);
   const directory = {
     list: vi.fn(() => Promise.resolve(new Map([...reviewers, [customerId, member(customerId)]]))),
-    fetch: vi.fn(({ user }: { user: string }) => Promise.resolve(reviewers.get(user) ?? member(user))),
-    search: vi.fn(() => Promise.resolve(new Map([[customerId, member(customerId)]])))
+    fetch: vi.fn(({ user }: { user: string }) => Promise.resolve(reviewers.get(user) ?? member(user)))
   };
   const parent = {
-    id: channelId, name: `🎫｜8211．${customerName}`, guildId, type: ChannelType.GuildText, parentId: categoryId,
+    id: channelId, name: "🎫｜8211．test_customer", guildId, type: ChannelType.GuildText, parentId: categoryId,
     guild: { members: directory },
     permissionsFor: ({ id }: { id: string }) => ({
       has: (permission: bigint) => reviewerPermissions.get(id)?.has(permission) ?? false
@@ -219,7 +217,6 @@ describe("ticket shadow observer", () => {
     f.gateway.emit(Events.MessageCreate, f.message({ id: customerId, bot: false }, question));
     await expect(receive.mock.results[0]?.value).resolves.toBe("drafted");
     expect(f.readBacklog).not.toHaveBeenCalled();
-    expect(f.directory.search).not.toHaveBeenCalled();
     expect(f.thread.send).toHaveBeenCalledOnce();
     expect(f.providerFetch.mock.calls.some(([, init]) => (init?.body as URLSearchParams | undefined)?.get("action") === "GetClientsProducts")).toBe(true);
     expect(f.providerFetch.mock.calls.map(([url]) => requestUrl(url).href)).toContain(`${environment.PTERODACTYL_BASE_URL}/api/application/servers/external/41`);
@@ -241,93 +238,80 @@ describe("ticket shadow observer", () => {
     ]);
   });
 
-  it("drafts privately for an exact channel-name opener without a service hint", async () => {
-    const log = captureLog("log");
+  it.each([
+    ["test_customer", "🎫｜8211．test_customer"],
+    ["lethe.fk", "🎫｜8212．lethefk"]
+  ])("logs and skips an embed-less ticket when %s writes in %s", async (username, name) => {
+    const error = captureLog("error");
     const f = await fixture();
+    f.parent.name = name;
     f.observer.channelCreated(f.parent);
-    f.directory.search.mockResolvedValueOnce(new Map([
-      [guestId, member(guestId, false, `${customerName}_other`)], [customerId, member(customerId)]
-    ]));
+    const message = f.message({ id: customerId, bot: false }, question);
+    const customer = { ...message, author: { ...message.author, username } };
 
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
-    expect(f.directory.search).toHaveBeenCalledExactlyOnceWith({ query: customerName, limit: 1000, cache: false });
-    expect(log).toHaveBeenCalledWith(JSON.stringify({
-      event: "shadow_admission", channelId, openerId: customerId, source: "fallback", outcome: "admitted", username: customerName
+    await expect(f.observer.receive(customer)).resolves.toBe("ignored");
+    expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
+      event: "shadow_admission", channelId, openerId: null, source: "embed", outcome: "skipped", reason: "no opening embed"
     }));
-    expect(f.panelCalls()).toEqual([]);
-    expect(f.thread.send).toHaveBeenCalledOnce();
+    expect(f.directory.fetch).not.toHaveBeenCalled();
+    expect(f.providerFetch).not.toHaveBeenCalled();
+    expect(f.parent.threads.create).not.toHaveBeenCalled();
+    expect(f.thread.send).not.toHaveBeenCalled();
     expect(f.parent.send).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ["no exact match", [member(guestId, false, customerName.toUpperCase())]],
-    ["ambiguous matches", [member(customerId), member(guestId, false, customerName)]]
-  ])("logs and skips an embed-less ticket with %s", async (_reason, members) => {
-    const error = captureLog("error");
-    const f = await fixture();
-    f.directory.search.mockResolvedValueOnce(new Map(members.map(member => [member.id, member])));
-
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("ignored");
-    expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
-      event: "shadow_admission", channelId, openerId: null, source: "fallback", outcome: "skipped",
-      username: customerName, reason: "no unique exact member"
-    }));
-    expect(f.providerFetch).not.toHaveBeenCalled();
-    expect(f.parent.threads.create).not.toHaveBeenCalled();
-  });
-
-  it("treats an embed-less opener with the ticket staff role as a takeover", async () => {
-    const error = captureLog("error");
+  it("excludes an opener with the ticket staff role during startup", async () => {
     const f = await fixture();
     const staffOpener = member(customerId);
     staffOpener.roles.cache.set(ticketStaffRoleId, true);
-    f.directory.search.mockResolvedValueOnce(new Map([[customerId, staffOpener]]));
+    f.directory.fetch.mockResolvedValueOnce(staffOpener);
+    const opening = f.opener();
     const message = f.message({ id: customerId, bot: false }, question);
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, message], hasDraftThread: false });
 
-    await expect(f.observer.receive(message)).resolves.toBe("staff-takeover");
+    await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
     await expect(f.observer.receive(message)).resolves.toBe("ignored");
-    expect(error).toHaveBeenCalledWith(JSON.stringify({
-      event: "shadow_admission", channelId, openerId: customerId, source: "fallback", outcome: "skipped",
-      username: customerName, reason: "staff opener"
-    }));
     expect(f.model.doGenerateCalls).toEqual([]);
     expect(f.parent.threads.create).not.toHaveBeenCalled();
   });
 
-  it("still drafts for an embed-less customer who first messages at 44 seconds", async () => {
-    const f = await fixture();
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    f.observer.channelCreated(f.parent);
-    await vi.advanceTimersByTimeAsync(44_000);
-
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
-    expect(f.thread.send).toHaveBeenCalledOnce();
-    expect(f.parent.send).not.toHaveBeenCalled();
-  });
-
-  it.each([false, true])("scans an unanswered existing ticket (opening embed present: %s)", async withEmbed => {
+  it("backfills the latest unanswered customer message from an opening embed at startup", async () => {
     const f = await fixture();
     const opening = f.opener();
     const older = f.message({ id: customerId, bot: false }, "I need help with my server.");
     const latest = f.message({ id: customerId, bot: false }, question);
-    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [...(withEmbed ? [opening] : []), older, latest], hasDraftThread: false });
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, older, latest], hasDraftThread: false });
 
     await expect(f.observer.scanExisting(f.parent)).resolves.toBe(true);
     await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
     await expect(f.observer.receive(latest)).resolves.toBe("ignored");
     expect(f.readBacklog).toHaveBeenCalledOnce();
-    expect(f.directory.search).toHaveBeenCalledTimes(withEmbed ? 0 : 1);
     expect(f.thread.send).toHaveBeenCalledOnce();
     expect(f.parent.send).not.toHaveBeenCalled();
     expect(await f.history()).toMatchObject([{ role: "user", content: question }, { role: "assistant" }]);
     await expect(f.started()).resolves.toBe("");
   });
 
+  it("logs and skips an embed-less ticket during startup", async () => {
+    const error = captureLog("error");
+    const f = await fixture();
+    const customer = f.message({ id: customerId, bot: false }, question);
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [customer], hasDraftThread: false });
+
+    await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
+    expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
+      event: "shadow_admission", channelId, openerId: null, source: "embed", outcome: "skipped", reason: "no opening embed"
+    }));
+    expect(f.model.doGenerateCalls).toEqual([]);
+    expect(f.parent.threads.create).not.toHaveBeenCalled();
+  });
+
   it.each(["review thread", "staff reply", "closure embed", "revoked permissions", "no customer message"])(
     "skips startup replay with %s", async reason => {
       const f = await fixture();
+      const opening = f.opener();
       const customer = f.message({ id: customerId, bot: false }, question);
-      const messages: Array<Parameters<typeof f.observer.receive>[0]> = reason === "no customer message" ? [] : [customer];
+      const messages: Array<Parameters<typeof f.observer.receive>[0]> = reason === "no customer message" ? [opening] : [opening, customer];
       if (reason === "staff reply") messages.push(f.message({ id: staffId, bot: false }, "Staff is handling this."));
       if (reason === "closure embed") messages.push({ ...f.opener(), embeds: [{ title: "🔒．客服單已關閉", url: null }] });
       if (reason === "revoked permissions") f.parent.permissionOverwrites.cache.delete(customerId);
@@ -346,8 +330,9 @@ describe("ticket shadow observer", () => {
     const f = await fixture();
     if (reason === "saved history") await f.seedHistory();
     else await f.seedStarted();
+    const opening = f.opener();
     const customer = f.message({ id: customerId, bot: false }, question);
-    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [customer], hasDraftThread: false });
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, customer], hasDraftThread: false });
 
     await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
     await expect(f.observer.receive(customer)).resolves.toBe("ignored");
@@ -357,51 +342,51 @@ describe("ticket shadow observer", () => {
 
   it("shares a single admission and agent turn between startup and gateway delivery", async () => {
     const f = await fixture();
+    const opening = f.opener();
     const customer = f.message({ id: customerId, bot: false }, question);
-    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [customer], hasDraftThread: false });
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, customer], hasDraftThread: false });
 
     await expect(Promise.all([
       f.observer.scanExisting(f.parent), f.observer.receive(customer), f.observer.scanExisting(f.parent)
     ])).resolves.toEqual([true, "ignored", false]);
     expect(f.model.doGenerateCalls).toHaveLength(3);
-    expect(f.directory.search).toHaveBeenCalledOnce();
+    expect(f.readBacklog).toHaveBeenCalledOnce();
     expect(f.thread.send).toHaveBeenCalledOnce();
   });
 
   it("skips a startup candidate when a staff reply arrives during the history read", async () => {
     const f = await fixture();
+    const opening = f.opener();
+    const customer = f.message({ id: customerId, bot: false }, question);
     const pending = Promise.withResolvers<Awaited<ReturnType<typeof f.readBacklog>>>();
     f.readBacklog.mockReturnValueOnce(pending.promise);
     const scan = f.observer.scanExisting(f.parent);
     const reply = f.observer.receive(f.message({ id: staffId, bot: false }, "I am handling this."));
-    pending.resolve({ channel: f.parent, messages: [f.message({ id: customerId, bot: false }, question)], hasDraftThread: false });
+    pending.resolve({ channel: f.parent, messages: [opening, customer], hasDraftThread: false });
 
     await expect(Promise.all([scan, reply])).resolves.toEqual([false, "staff-takeover"]);
     expect(f.model.doGenerateCalls).toEqual([]);
     expect(f.parent.threads.create).not.toHaveBeenCalled();
   });
 
-  it("keeps a ticket retired when its closure arrives during the fallback member search", async () => {
-    const error = captureLog("error");
+  it("keeps a ticket retired when its closure arrives during opener verification", async () => {
     const f = await fixture();
-    const searching = Promise.withResolvers<void>();
-    const result = Promise.withResolvers<Awaited<ReturnType<typeof f.directory.search>>>();
-    f.directory.search.mockImplementationOnce(() => {
-      searching.resolve();
+    const opening = f.opener();
+    const verifyingOpener = Promise.withResolvers<void>();
+    const result = Promise.withResolvers<Awaited<ReturnType<typeof f.directory.fetch>>>();
+    f.directory.fetch.mockImplementationOnce(() => {
+      verifyingOpener.resolve();
       return result.promise;
     });
     const customer = f.message({ id: customerId, bot: false }, question);
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, customer], hasDraftThread: false });
     const receive = f.observer.receive(customer);
-    await searching.promise;
+    await verifyingOpener.promise;
     await f.observer.receive({ ...f.opener(), embeds: [{ title: "🔒．客服單已關閉", url: null }] });
-    result.resolve(new Map([[customerId, member(customerId)]]));
+    result.resolve(member(customerId));
 
     await expect(receive).resolves.toBe("ignored");
     await expect(f.observer.receive(customer)).resolves.toBe("ignored");
-    expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
-      event: "shadow_admission", channelId, openerId: customerId, source: "fallback", outcome: "skipped",
-      username: customerName, reason: "ticket retired"
-    }));
     expect(f.model.doGenerateCalls).toEqual([]);
   });
 
