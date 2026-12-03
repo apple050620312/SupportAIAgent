@@ -130,19 +130,19 @@ export class DiscordManagementAdapter {
   }
 
   /** 主程式提供經驗證的客服單及問題。 */
-  async postEscalation(channel: ManagementChannel, ticket: RelayTicket, question: string, checks?: string): Promise<RelayRecord> {
+  async postEscalation(channel: ManagementChannel, ticket: RelayTicket, question: string, checks?: string, questions?: string): Promise<RelayRecord> {
     if (!this.inManagement(channel.guildId, channel.id)) throw new TeachingError("forbidden");
     if (checks === undefined) return this.sendEscalation(channel, ticket, question);
     const key = `${ticket.guildId}:${ticket.channelId}`;
     const inFlight = this.#openingRelays.get(key);
     if (inFlight) return inFlight;
-    const opening = this.sendEscalation(channel, ticket, question, checks).finally(() => { this.#openingRelays.delete(key); });
+    const opening = this.sendEscalation(channel, ticket, question, checks, questions).finally(() => { this.#openingRelays.delete(key); });
     this.#openingRelays.set(key, opening);
     return opening;
   }
 
-  private async sendEscalation(channel: ManagementChannel, ticket: RelayTicket, question: string, checks?: string) {
-    const record = await this.relay.open(ticket, question, checks);
+  private async sendEscalation(channel: ManagementChannel, ticket: RelayTicket, question: string, checks?: string, questions?: string) {
+    const record = await this.relay.open(ticket, question, checks, questions);
     if (record.messageId) return record;
     if (record.shadow) {
       const message = await channel.send({ ...escalationPayload(record, this.adminRoleId), ...workflowNonce(record.id) });
