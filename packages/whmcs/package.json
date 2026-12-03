@@ -11,6 +11,7 @@
   },
   "files": ["dist"],
   "dependencies": {
+    "@sinclair/typebox": "^0.34.41",
     "@support-ai-agent/provider-http": "workspace:*",
     "@support-ai-agent/contracts": "workspace:*"
   },

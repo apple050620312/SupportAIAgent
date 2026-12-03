@@ -1,6 +1,6 @@
 /** Internal provider transport. Never expose this package as an agent tool. */
 export class ProviderReadError extends Error {
-  constructor(readonly reason: "configuration" | "transport" | "http" | "response" | "policy") {
+  constructor(readonly reason: "configuration" | "transport" | "http" | "response" | "policy", readonly httpStatus?: number) {
     super(`Provider read failed (${reason})`);
     this.name = "ProviderReadError";
   }
@@ -51,7 +51,7 @@ export async function readJson(
     if (!response.ok || response.redirected) {
       await response.body?.cancel().catch(() => undefined);
       if (response.status === 404 && !response.redirected && allowNotFound) return null;
-      throw new ProviderReadError("http");
+      throw new ProviderReadError("http", response.status);
     }
     const mime = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
     if (!["application/json", "application/vnd.pterodactyl.v1+json"].includes(mime ?? "") ||
@@ -71,7 +71,11 @@ export async function readJson(
         if (size > 524_288) throw new ProviderReadError("response");
         body += decoder.decode(value, { stream: true });
       }
-      return JSON.parse(body + decoder.decode()) as unknown;
+      try {
+        return JSON.parse(body + decoder.decode()) as unknown;
+      } catch {
+        throw new ProviderReadError("response");
+      }
     } finally {
       await reader.cancel().catch(() => undefined);
       reader.releaseLock();

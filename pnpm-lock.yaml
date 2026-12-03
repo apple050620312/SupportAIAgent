@@ -164,6 +164,9 @@ importers:
 
   packages/whmcs:
     dependencies:
+      '@sinclair/typebox':
+        specifier: ^0.34.41
+        version: 0.34.52
       '@support-ai-agent/contracts':
         specifier: workspace:*
         version: link:../contracts
