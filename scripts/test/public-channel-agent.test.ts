@@ -141,7 +141,7 @@ async function fixture(options: {
   const model = options.model ?? new MockLanguageModelV4({ doGenerate: [mockText("哈哈，對啊")] });
   const agent = createPublicChannelAgent({
     guildId, channelIds: new Set([generalId, supportId, customerChatId]),
-    model, verifyDraft: mockVerifier as never,
+    model, verifyDraft: mockVerifier,
     knowledge: new SupportKnowledgeService(new MarkdownKnowledgeProvider(root)),
     support: setup.support, guildMembers: directory, staffRoleIds: setup.staffRoleIds,
     sendMessage: async (channelId, text) => {
@@ -323,7 +323,7 @@ describe("公開頻道 relay（AdminRelayService）", () => {
       staffUserIds: new Set([staffId]), staffRoleIds: new Set([staffRoleId])
     });
     const relay = new AdminRelayService(policy, new FileWorkflowJournal<RelayRecord>(root, "relay"),
-      async () => "潤飾後的回答", undefined, guildId);
+      () => Promise.resolve("潤飾後的回答"), undefined, guildId);
     return { relay };
   }
 

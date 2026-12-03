@@ -1,7 +1,7 @@
 // 公開頻道代理的 Discord 接線：驗證三個頻道的存取權限、掛上訊息監聽、
 // 以 allowedMentions parse: [] 發送（絕不 @任何人）。
 import { ChannelType, Events, type Client, type Message, type TextChannel } from "discord.js";
-import { createLiveDraftVerifier, createLiveModel } from "@support-ai-agent/agent-loop";
+import { createLiveDraftVerifier, createLiveModel, type AgentHandoff } from "@support-ai-agent/agent-loop";
 import {
   canUsePublicChannel, createPublicChannelAgent, PUBLIC_CHANNEL_NAMES, stripPublicMentions,
   type PublicChannelAgentDependencies
@@ -10,13 +10,13 @@ import { loadTicketKnowledge, OBSERVER_BOT_ID, TicketSupportSetupError, type pre
 
 export interface PublicChannelHooks {
   /** 無法回答的託管問題，在內部群開啟 ask-human relay。 */
-  escalate: (source: { guildId: string; channelId: string; messageId: string }, handoff: import("@support-ai-agent/agent-loop").AgentHandoff) => Promise<void>;
+  escalate: (source: { guildId: string; channelId: string; messageId: string }, handoff: AgentHandoff) => Promise<void>;
 }
 
 /** 在 Discord 管理 bot 就緒後啟用公開頻道代理；未設定 PUBLIC_CHANNEL_IDS 時停用。 */
 export async function attachPublicChannelAgent(client: Client<true>, setup: ReturnType<typeof prepareTicketObserver>,
   environment: NodeJS.ProcessEnv, hooks: PublicChannelHooks) {
-  const noOp = { close: () => undefined, postAnswer: async () => undefined };
+  const noOp = { close: () => undefined, postAnswer: () => Promise.resolve() };
   if (!setup.publicChannelIds.size) {
     console.warn("公開頻道代理：未設定 PUBLIC_CHANNEL_IDS，已停用。");
     return noOp;
@@ -66,7 +66,6 @@ export async function attachPublicChannelAgent(client: Client<true>, setup: Retu
     support: setup.support,
     guildMembers: guild.members,
     staffRoleIds: setup.staffRoleIds,
-    botId: OBSERVER_BOT_ID,
     sendMessage,
     escalate: hooks.escalate
   };

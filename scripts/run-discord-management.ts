@@ -38,7 +38,8 @@ export async function startDiscordManagement(environment: NodeJS.ProcessEnv) {
   const detach = management.attach(client, () => console.error("Discord 管理 bot 無法處理事件"));
   const close = async () => {
     detach();
-    await Promise.all([observer?.close(), publicAgent?.close(), client.destroy()]);
+    publicAgent?.close();
+    await Promise.all([observer?.close(), client.destroy()]);
   };
 
   const startup = new AbortController();

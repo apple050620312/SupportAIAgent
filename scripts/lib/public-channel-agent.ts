@@ -221,7 +221,7 @@ async function runPublicReply(input: PublicRunnerInput, deps: PublicChannelAgent
       const refs = new Set(services.map(service => service.serviceRef));
       tools.get_my_server_status = makeTool("get_my_server_status",
         { type: "object", properties: { serviceRef: { type: "string", minLength: 1 } }, required: ["serviceRef"], additionalProperties: false },
-        "Read the asker's own server status. serviceRef must be one of the listed services.", async (toolInput, _signal) => {
+        "Read the asker's own server status. serviceRef must be one of the listed services.", async (toolInput) => {
           const ref = (toolInput as { serviceRef?: unknown } | null)?.serviceRef;
           if (typeof ref !== "string" || !ref) return "沒有這個服務，請使用清單中的 serviceRef。";
           if (!refs.has(ref)) return "沒有這個服務，請使用清單中的 serviceRef。";
@@ -235,7 +235,7 @@ async function runPublicReply(input: PublicRunnerInput, deps: PublicChannelAgent
         });
       tools.get_server_logs = makeTool("get_server_logs",
         { type: "object", properties: { serviceRef: { type: "string", minLength: 1 } }, required: ["serviceRef"], additionalProperties: false },
-        "Read bounded redacted logs of the asker's own server.", async (toolInput, _signal) => {
+        "Read bounded redacted logs of the asker's own server.", async (toolInput) => {
           const ref = (toolInput as { serviceRef?: unknown } | null)?.serviceRef;
           if (typeof ref !== "string" || !ref) return "沒有這個服務，請使用清單中的 serviceRef。";
           if (!refs.has(ref)) return "沒有這個服務，請使用清單中的 serviceRef。";
