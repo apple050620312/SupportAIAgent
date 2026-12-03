@@ -11,13 +11,13 @@ function member(id: string, hasRole = false, bot = false) {
   return { id, user: { bot }, roles: { cache: new Map(hasRole ? [[roleId, true]] : []) } };
 }
 
-function shadowFixture() {
+function shadowFixture(reviewerIds: string[] = [reviewerId]) {
   const directory = {
-    list: vi.fn().mockResolvedValue(new Map([[reviewerId, member(reviewerId, true)]])),
-    fetch: vi.fn().mockResolvedValue(member(reviewerId, true))
+    list: vi.fn().mockResolvedValue(new Map(reviewerIds.map(id => [id, member(id, true)]))),
+    fetch: vi.fn(({ user }: { user: string }) => Promise.resolve(member(user, reviewerIds.includes(user))))
   };
   const roles = discordStaffRoleMembers(directory, new Set([roleId]));
-  const tempMessage = { edit: vi.fn().mockResolvedValue(undefined), delete: vi.fn() };
+  const tempMessage = { edit: vi.fn<(content: string) => Promise<unknown>>().mockResolvedValue(undefined), delete: vi.fn() };
   const thread = {
     id: "18446744073709551608", guildId: MOCK_SCOPE.guildId, parentId: MOCK_SCOPE.channelId,
     type: 12, invitable: false, ownerId: botId,
@@ -30,7 +30,7 @@ function shadowFixture() {
     id: MOCK_SCOPE.channelId, guildId: MOCK_SCOPE.guildId, type: 0,
     guild: { members: { fetch: vi.fn().mockResolvedValue(member(MOCK_SCOPE.discordUserId)) } },
     permissionsFor: ({ id }: { id: string }) => ({
-      has: (permission: bigint) => id === reviewerId && permission === PermissionFlagsBits.ViewChannel
+      has: (permission: bigint) => reviewerIds.includes(id) && permission === PermissionFlagsBits.ViewChannel
     }),
     threads: { create: vi.fn().mockResolvedValue(thread) }
   };
@@ -55,7 +55,7 @@ describe("Discord shadow reviewer roles", () => {
       [{ limit: 1000, cache: false, after: "1000000000000000999" }]]);
   });
 
-  it("先送出無提及的暫時訊息，再編輯同一則訊息提及客服身分組並保留它", async () => {
+  it("先送出無提及的暫時訊息，再編輯同一則訊息逐一提及每位身分組成員並保留它", async () => {
     const { tempMessage, thread, parent, open } = shadowFixture();
     const members = new Set([botId]);
     thread.members.fetch.mockResolvedValue(members);
@@ -70,7 +70,8 @@ describe("Discord shadow reviewer roles", () => {
     expect(thread.send).toHaveBeenCalledExactlyOnceWith("正在初始化討論串...");
     expect(thread.send.mock.calls[0]![0]).not.toContain("<@&");
     expect(thread.send).toHaveBeenCalledBefore(tempMessage.edit);
-    expect(tempMessage.edit).toHaveBeenCalledExactlyOnceWith(`<@&${roleId}>`);
+    expect(tempMessage.edit).toHaveBeenCalledExactlyOnceWith(`<@${reviewerId}>`);
+    expect(tempMessage.edit.mock.calls[0]![0]).not.toContain("<@&");
     expect(members.has(reviewerId)).toBe(true);
 
     const discard = await review.publish("draft-id", `測試草稿 <@&${roleId}>`, () => Promise.resolve());
@@ -81,6 +82,43 @@ describe("Discord shadow reviewer roles", () => {
     expect(typeof payload === "string" ? payload : payload.content).not.toContain("<@&");
     await discard();
     expect(tempMessage.delete).not.toHaveBeenCalled();
+  });
+
+  it("逐一提及時，一則編輯包含身分組內每位成員的個別提及且不含身分組提及", async () => {
+    const second = "18446744073709551611";
+    const third = "18446744073709551612";
+    const ids = [reviewerId, second, third];
+    const { tempMessage, thread, open } = shadowFixture(ids);
+    const members = new Set([botId]);
+    thread.members.fetch.mockResolvedValue(members);
+    tempMessage.edit.mockImplementation(() => {
+      for (const id of ids) members.add(id);
+      return Promise.resolve();
+    });
+
+    const review = await open();
+    expect(thread.send).toHaveBeenCalledExactlyOnceWith("正在初始化討論串...");
+    expect(tempMessage.edit).toHaveBeenCalledOnce();
+    const [edited] = tempMessage.edit.mock.calls[0]!;
+    for (const id of ids) expect(edited).toContain(`<@${id}>`);
+    expect(edited).not.toContain("<@&");
+    expect(members.size).toBe(4);
+
+    const discard = await review.publish("draft-id", "測試草稿", () => Promise.resolve());
+    await discard();
+    expect(tempMessage.delete).not.toHaveBeenCalled();
+  });
+
+  it("身分組成員名單為空時不發送提及訊息，發佈仍由成員檢查把關", async () => {
+    const { tempMessage, thread, open } = shadowFixture([]);
+    thread.members.fetch.mockResolvedValue(new Set([botId]));
+
+    const review = await open();
+    expect(thread.send).not.toHaveBeenCalled();
+    expect(tempMessage.edit).not.toHaveBeenCalled();
+    await expect(review.publish("draft-id", "測試草稿", () => Promise.resolve()))
+      .rejects.toThrow("無法使用私人草稿審閱討論串");
+    expect(thread.delete).not.toHaveBeenCalled();
   });
 
   it("討論串內有身分未通過驗證的成員時，保留討論串並停止發佈", async () => {

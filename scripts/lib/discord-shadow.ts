@@ -39,6 +39,8 @@ export function discordStaffRoleMembers(members: GuildMemberDirectory, roleIds: 
     get,
     async has(userId) { return (await get(userId)) !== undefined; },
     async list() {
+      // 以 REST 分頁列出成員（實測無須 Server Members Intent）；身分組提及的成員 ID
+      // 端點不開放給機器人，故不用它。
       const limit = 1000;
       const reviewers = new Map<string, GuildRoleMember>();
       let after: string | undefined;
@@ -152,17 +154,29 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
   if (created && roleMembers?.roleIds.has(TICKET_STAFF_ROLE_ID)) {
     checkRoster = true;
     let error: string | undefined;
+    let outcome: "succeeded" | "failed" | "skipped" = "succeeded";
+    let mentioned = 0;
     try {
-      // 沿用客服單機器人的方式，在編輯既有訊息時加入身分組提及。
-      const tempMessage = await created.send("正在初始化討論串...");
-      await tempMessage.edit(`<@&${TICKET_STAFF_ROLE_ID}>`);
+      // 身分組提及在私人頻道會跳過部分成員，因此先掃描身分組成員，再編輯同一則
+      // 暫時訊息逐一提及每位成員。編輯既有訊息不會發送提及通知。
+      // 名單取自 REST 身分組成員清單（無須 Server Members Intent），保持動態。
+      const roster = await roleMembers.list();
+      if (roster.size === 0) {
+        outcome = "skipped";
+        error = "客服身分組成員名單為空";
+      } else {
+        const tempMessage = await created.send("正在初始化討論串...");
+        await tempMessage.edit([...roster.keys()].map(id => `<@${id}>`).join(" "));
+        mentioned = roster.size;
+      }
     } catch (cause) {
-      error = discordDraftErrorMessage(cause) ?? "無法透過編輯訊息提及客服身分組";
+      outcome = "failed";
+      error = discordDraftErrorMessage(cause) ?? "無法透過編輯訊息逐一提及客服身分組成員";
     }
     const line = JSON.stringify({ event: "shadow_draft", channelId: scope.channelId,
-      outcome: error ? "failed" : "succeeded", stage: "openThread.roleMention", error });
+      outcome, stage: "openThread.individualMentions", mentioned, error });
     try {
-      if (error) console.error(line);
+      if (outcome === "failed") console.error(line);
       else console.log(line);
     } catch { /* 日誌寫入失敗時仍繼續檢查發佈條件。 */ }
   }
