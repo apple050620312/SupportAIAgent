@@ -135,7 +135,9 @@ describe("Discord shadow drafts", () => {
     const discard = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
     const publish = vi.fn<Awaited<ReturnType<ShadowMode["openThread"]>>["publish"]>()
       .mockImplementation(async (_id, _text, assertCurrent) => { await assertCurrent(); return discard; });
-    const openThread = vi.fn<ShadowMode["openThread"]>().mockResolvedValue({ id: threadId, publish });
+    const publishNote = vi.fn<Awaited<ReturnType<ShadowMode["openThread"]>>["publishNote"]>()
+      .mockImplementation(async (_text, assertCurrent) => { await assertCurrent(); });
+    const openThread = vi.fn<ShadowMode["openThread"]>().mockResolvedValue({ id: threadId, publish, publishNote });
     const recordVerdict = vi.fn<ShadowMode["recordVerdict"]>().mockResolvedValue(undefined);
     const shadow: ShadowMode = {
       channelIds: new Set(channelIds), ...(autoAdmitGuildId ? { autoAdmitGuildId } : {}),
@@ -143,7 +145,7 @@ describe("Discord shadow drafts", () => {
     };
     const f = fixture({ shadow, ...(hasStaffRole ? { hasStaffRole } : {}) });
     const staff = { ...f.message, author: { id: MOCK_OTHER_SCOPE.discordUserId, bot: false } };
-    return { ...f, staff, threadId, discard, publish, openThread, recordVerdict };
+    return { ...f, staff, threadId, discard, publish, publishNote, openThread, recordVerdict };
   }
 
   it("rejects admission when the allowlist is empty", async () => {

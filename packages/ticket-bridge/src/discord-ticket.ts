@@ -19,6 +19,9 @@ export interface ShadowThread {
   readonly id: string;
   publish(draftId: string, text: string, assertCurrent: () => Promise<void>,
     reportFailure?: ReportShadowDraftFailure): Promise<() => Promise<void>>;
+  /** 發佈一則不帶草稿標頭的說明訊息（例如開單摘要），不登記為草稿。 */
+  publishNote(text: string, assertCurrent: () => Promise<void>,
+    reportFailure?: ReportShadowDraftFailure): Promise<void>;
 }
 export interface ShadowVerdictEntry {
   timestamp: string;
@@ -66,6 +69,14 @@ function logShadowDraft(channelId: string, outcome: "drafted" | "silenced" | "fa
   stage: string, error?: string, reviewerId?: string, source?: DraftSource): void {
   const line = JSON.stringify({ event: "shadow_draft", channelId, outcome, stage, error, reviewerId,
     ...(source ? { source } : {}) });
+  try {
+    if (outcome === "failed") console.error(line);
+    else console.log(line);
+  } catch { /* 日誌寫入失敗時仍繼續處理客服單。 */ }
+}
+
+function logShadowNote(channelId: string, outcome: "posted" | "failed", stage: string, error?: string): void {
+  const line = JSON.stringify({ event: "shadow_greeting", channelId, outcome, stage, error });
   try {
     if (outcome === "failed") console.error(line);
     else console.log(line);
@@ -137,6 +148,33 @@ export class DiscordTicketSupport {
     return true;
   }
 
+  /** 說明訊息的發佈資格：客服單仍由 AI 處理且未被接管或關閉；不綁定快照版本（草稿送出後版本前進是正常現象）。 */
+  private async assertNoteCurrent(lease: Lease): Promise<void> {
+    const current = await this.bridge.read(lease.scope);
+    if (lease.abort.signal.aborted || this.#leases.get(lease.scope.channelId) !== lease ||
+        !current || !["AI_ACTIVE", "WAITING_CUSTOMER"].includes(current.state)) throw new TicketBridgeError();
+  }
+
+  private async deliverNote(shadow: ShadowMode, lease: Lease,
+    text: string, reportFailure: ReportShadowDraftFailure, setStage: (stage: string) => void): Promise<boolean> {
+    const assertCurrent = () => this.assertNoteCurrent(lease);
+    setStage("assertCurrent");
+    await assertCurrent();
+    setStage("openThread");
+    lease.thread ??= await shadow.openThread(lease.scope, reportFailure);
+    setStage("publish");
+    await lease.thread.publishNote(text, assertCurrent, reportFailure);
+    setStage("assertPublished");
+    try { await assertCurrent(); }
+    catch (error) {
+      setStage("publish.assertCurrent");
+      reportFailure("assertPublished", safeTicketError(error) ?? "客服單狀態已變更，說明訊息已發佈但未再確認");
+      return false;
+    }
+    setStage("publish");
+    return true;
+  }
+
   /** 由主程式針對已驗證的客服單投遞人工轉介草稿。 */
   async publishShadowDraft(scope: TicketScope, parentId: string, id: string, text: string): Promise<void> {
     const shadow = this.#shadow;
@@ -162,6 +200,35 @@ export class DiscordTicketSupport {
         logShadowDraft(scope.channelId, "drafted", stage);
       } catch (error) {
         logShadowDraft(scope.channelId, "failed", stage, diagnostic ?? safeTicketError(error));
+        throw error;
+      }
+    });
+    lease.tail = next.catch(() => undefined);
+    await next;
+  }
+
+  /** 由主程式針對已驗證的客服單投遞開單摘要（非草稿，不登記審閱流程）。 */
+  async publishShadowNote(scope: TicketScope, parentId: string, text: string): Promise<void> {
+    const shadow = this.#shadow;
+    if (!shadow || !text.trim() || text.length > 6000) throw new TicketBridgeError();
+    if (this.#newChannels.has(scope.channelId)) await this.admitNewChannel(scope.guildId, scope.channelId, parentId);
+    const lease = this.#leases.get(scope.channelId);
+    if (!lease || !sameTicket(lease.scope, scope)) throw new TicketBridgeError();
+
+    const next = lease.tail.then(async () => {
+      const snapshot = await this.bridge.read(scope);
+      if (!snapshot) throw new TicketBridgeError();
+      await this.assertNoteCurrent(lease);
+      let stage = "prepare";
+      let diagnostic: string | undefined;
+      try {
+        const sent = await this.deliverNote(shadow, lease, text, (failedStage, error, reviewerId) => {
+          if (reviewerId) logShadowNote(scope.channelId, "failed", failedStage, error);
+          else { stage = failedStage; diagnostic = error; }
+        }, nextStage => { stage = nextStage; });
+        if (!sent) throw new TicketBridgeError();
+      } catch (error) {
+        logShadowNote(scope.channelId, "failed", stage, diagnostic ?? safeTicketError(error));
         throw error;
       }
     });

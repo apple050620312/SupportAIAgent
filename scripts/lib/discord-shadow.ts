@@ -182,6 +182,46 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
   }
   return {
     id: threadId,
+    async publishNote(text, assertCurrent, reportFailure) {
+      // 與草稿發佈相同的成員檢查（客戶不得在討論串內、成員須通過審閱身分
+      // 驗證、至少一位客服人員可檢視），但不帶草稿標頭、不登記草稿、不撤回。
+      let remaining = text;
+      let stage = "publishNote";
+      try {
+        while (remaining) {
+          stage = "publishNote.parent";
+          const channel = await parent();
+          stage = "publishNote.verify";
+          const thread = verifyThread(await fetchChannel(threadId) as PrivateThread | null, threadId);
+          const members = await thread.members.fetch({ cache: false });
+          let staffCanView = false;
+          for (const memberId of members.keys()) {
+            if (memberId === scope.discordUserId) throw new PrivateDraftThreadError("客服單客戶已加入私人審閱討論串");
+            if (memberId === botId) continue;
+            const reviewer = await currentReviewer(channel, memberId);
+            if (!reviewer) throw new PrivateDraftThreadError("討論串成員未通過客服審閱身分驗證");
+            staffCanView ||= channel.permissionsFor(reviewer)?.has(PermissionFlagsBits.ViewChannel) === true;
+          }
+          if (!staffCanView) {
+            stage = "publishNote.reviewers";
+            throw new PrivateDraftThreadError("沒有具備檢視權限的客服人員加入私人審閱討論串");
+          }
+          stage = "publishNote.assertCurrent";
+          await assertCurrent();
+          let end = Math.min(remaining.length, 1800);
+          if (end < remaining.length && /[\uD800-\uDBFF]/.test(remaining[end - 1]!)) end--;
+          stage = "publishNote.send";
+          await thread.send({ content: remaining.slice(0, end),
+            allowedMentions: { parse: [], repliedUser: false }, flags: 4 });
+          remaining = remaining.slice(end);
+          stage = "publishNote.assertCurrent";
+          await assertCurrent();
+        }
+      } catch (error) {
+        reportFailure?.(stage, discordDraftErrorMessage(error));
+        throw error;
+      }
+    },
     async publish(id, text, assertCurrent, reportPublishFailure) {
       const sent: Awaited<ReturnType<PrivateThread["send"]>>[] = [];
       const discard = async () => { await Promise.all(sent.map(message => message.delete())); };

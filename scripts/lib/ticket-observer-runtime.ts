@@ -88,6 +88,11 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
 
   const observer = createTicketObserver(setup, {
     root, model, verifyDraft, knowledge, fetchChannel, guildMembers: guild.members, escalate,
+    sendChannelMessage: async (channelId, text) => {
+      const channel = await fetchChannel(channelId);
+      if (channel?.type !== ChannelType.GuildText) throw new Error("無法傳送訊息到客服單頻道");
+      await channel.send({ content: text, allowedMentions: { parse: [] } });
+    },
     async readBacklog(id, checkDraftHistory) {
       const channel = await fetchChannel(id);
       if (channel?.type !== ChannelType.GuildText || channel.guildId !== setup.guildId ||

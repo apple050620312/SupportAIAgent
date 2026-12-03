@@ -1,8 +1,8 @@
-import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ChannelType, Events, PermissionFlagsBits } from "discord.js";
 import { createVercelTicketRunner, FileHistoryStore, SupportCoreClient, ticketHistoryKey, type AgentHandoff, type AgentRunnerOptions, type TrustedAgentSession } from "@support-ai-agent/agent-loop";
-import { HostingToolContracts, isCanonicalDiscordSnowflake, type HostingService, type TicketScope, type TicketSnapshot } from "@support-ai-agent/contracts";
+import { HostingToolContracts, isCanonicalDiscordSnowflake, OwnInvoiceSchema, type HostingService, type OwnInvoice, type TicketScope, type TicketSnapshot } from "@support-ai-agent/contracts";
 import { DiscordTicketSupport, sameTicket, TicketBridge, TicketBridgeError, type TicketCustomerMessage, type TicketStore } from "@support-ai-agent/ticket-bridge";
 import { WHMCS_LATEST_INVOICE_REF } from "@support-ai-agent/whmcs";
 import { buildApp } from "../../apps/support-core/dist/src/app.js";
@@ -12,6 +12,7 @@ import { discordStaffRoleMembers, openDiscordShadowThread, TICKET_STAFF_ROLE_ID 
 import { logShadowRelay } from "./shadow-relay-log.js";
 import { createShadowVerdictRecorder } from "./shadow-verdict-log.js";
 import { OBSERVER_BOT_ID, TICKET_BOT_ID, type prepareTicketObserver } from "./ticket-support-setup.js";
+import { fetchTicketGreeting, type TicketGreetingLookups, type TicketGreetingServer, type TicketGreetingService } from "./ticket-greeting.js";
 
 const OPENING_WINDOW_MS = 30_000;
 const openerTitle = /^(?:🎫．一般客服|💰．帳務支援|🔔．售後服務) - \S/u;
@@ -59,6 +60,9 @@ interface ObservedTicket {
   snapshot?: TicketSnapshot;
   selectedServiceRef: string | null;
   retired: boolean;
+  /** 進行中或已完成的問候；失敗時清除，讓下一次客戶訊息可再試（有 60 秒冷卻）。 */
+  greeting?: Promise<boolean>;
+  greetingRetryAt?: number;
 }
 export type EscalateShadowHandoff = (ticket: RelayTicket, handoff: AgentHandoff) => Promise<void>;
 export type PublishShadowRelayDraft = (ticket: RelayTicket, id: string, text: string) => Promise<void>;
@@ -77,6 +81,10 @@ interface ObserverDependencies {
   guildMembers: GuildMemberDirectory;
   coreFetch?: typeof fetch;
   escalate?: EscalateShadowHandoff;
+  /** 與代理迴圈共用的模式旗標：true 為影子模式（問候發在審閱討論串），false 為正式模式（問候發在客服單頻道）。 */
+  draftOnly?: boolean;
+  /** 正式模式才需要：傳送訊息到客服單頻道。 */
+  sendChannelMessage?(channelId: string, text: string): Promise<void>;
 }
 interface TicketObserver {
   app: ReturnType<typeof buildApp>;
@@ -147,6 +155,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
   const history = new FileHistoryStore(join(deps.root, "history"));
   const startedTickets = join(deps.root, "started");
   const autoAdmission = setup.autoAdmit && !setup.channelIds.size;
+  const draftOnly = deps.draftOnly ?? true;
   const { tokens } = setup;
 
   function eligible(channel: ObservedChannel): channel is ObservedChannel & { parentId: string } {
@@ -183,7 +192,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     sendIfCurrent: () => Promise.resolve(false)
   }, tokens);
   const runner = createVercelTicketRunner({
-    model: deps.model, verifyDraft: deps.verifyDraft, draftOnly: true,
+    model: deps.model, verifyDraft: deps.verifyDraft, draftOnly,
     history, core,
     async authenticate({ sessionId, ticketToken }, signal) {
       const { scope, expiresAtMs } = tokens.verifyContext(ticketToken);
@@ -261,6 +270,93 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       recordVerdict: createShadowVerdictRecorder(deps.root)
     }
   });
+  const greetedTickets = join(deps.root, "greeted");
+
+  async function memberDisplayName(userId: string): Promise<string | undefined> {
+    try {
+      const member = await verifiedMember(userId) as { displayName?: unknown };
+      return typeof member.displayName === "string" && member.displayName.trim() ? member.displayName : undefined;
+    } catch { return undefined; }
+  }
+
+  /** 納入後查好基本資料並發佈問候摘要：影子模式發在審閱討論串，正式模式發在客服單頻道；每張單只發一次。 */
+  async function postTicketGreeting(ticket: ObservedTicket, scope: TicketScope, displayName?: string): Promise<boolean> {
+    const logGreeting = (outcome: "posted" | "skipped" | "failed", stage: string, error?: string) => {
+      const line = JSON.stringify({ event: "shadow_greeting", channelId: scope.channelId, outcome, stage, error });
+      try { if (outcome === "failed") console.error(line); else console.log(line); } catch { /* 日誌寫入失敗不影響問候。 */ }
+    };
+    try {
+      try {
+        await readFile(join(greetedTickets, scope.channelId), "utf8");
+        return true;
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+      }
+      if (ticket.retired || observed.get(scope.channelId) !== ticket) return false;
+      // Core 讀取需要客服單處於 AI_ACTIVE：先完成納入（已納入時此呼叫會因已存在而拒絕，忽略即可）。
+      try {
+        await tickets.enableChannel(scope.guildId, scope.channelId);
+      } catch (error) {
+        if (!(error instanceof TicketBridgeError)) throw error;
+      }
+      if (ticket.retired || observed.get(scope.channelId) !== ticket) return false;
+      const token = await bridge.contextForCustomer(scope);
+      const { expiresAtMs } = tokens.verifyContext(token);
+      const session: TrustedAgentSession = {
+        scope, expiresAtMs, selectedServiceRef: ticket.selectedServiceRef ?? null,
+        async assertCurrent() {
+          tokens.verify(token);
+          const current = await bridge.read(scope);
+          if (!current || !["AI_ACTIVE", "WAITING_CUSTOMER"].includes(current.state)) throw new TicketBridgeError();
+        }
+      };
+      const signal = AbortSignal.timeout(30_000);
+      const name = displayName ?? await memberDisplayName(scope.discordUserId);
+      const lookups: TicketGreetingLookups = {
+        identity: () => core.call("v1/me/identity", undefined, HostingToolContracts.identify_customer.output, token, session, signal) as Promise<{ linked: boolean }>,
+        services: () => core.call("v1/me/services", undefined, HostingToolContracts.list_my_services.output, token, session, signal) as Promise<readonly TicketGreetingService[]>,
+        servers: () => core.call("v1/me/servers", undefined, HostingToolContracts.list_my_servers.output, token, session, signal) as Promise<readonly TicketGreetingServer[]>,
+        invoice: () => core.call("v1/me/invoice", {}, OwnInvoiceSchema, token, session, signal) as Promise<OwnInvoice>
+      };
+      const text = await fetchTicketGreeting(lookups, name);
+      if (ticket.retired || observed.get(scope.channelId) !== ticket) return false;
+      if (draftOnly) {
+        await tickets.publishShadowNote(scope, ticket.categoryId, text);
+      } else if (deps.sendChannelMessage) {
+        let rest = text;
+        while (rest) {
+          let end = Math.min(rest.length, 1800);
+          if (end < rest.length && /[\uD800-\uDBFF]/.test(rest[end - 1] ?? "")) end--;
+          await deps.sendChannelMessage(scope.channelId, rest.slice(0, end));
+          rest = rest.slice(end);
+        }
+      } else {
+        logGreeting("skipped", "liveSend", "正式模式未設定頻道傳送");
+        return false;
+      }
+      await mkdir(greetedTickets, { recursive: true, mode: 0o700 });
+      await writeFile(join(greetedTickets, scope.channelId), "", { mode: 0o600 });
+      logGreeting("posted", draftOnly ? "shadowThread" : "ticketChannel");
+      return true;
+    } catch (error) {
+      logGreeting("failed", "greeting", error instanceof Error ? error.message : "問候發佈失敗");
+      return false;
+    }
+  }
+
+  function ensureGreeting(ticket: ObservedTicket, scope: TicketScope, displayName?: string): Promise<boolean> {
+    if (ticket.greeting) return ticket.greeting;
+    if (ticket.greetingRetryAt !== undefined && Date.now() < ticket.greetingRetryAt) return Promise.resolve(false);
+    const attempt = postTicketGreeting(ticket, scope, displayName);
+    ticket.greeting = attempt;
+    void attempt.then(posted => {
+      if (posted) return;
+      ticket.greetingRetryAt = Date.now() + 60_000;
+      delete ticket.greeting;
+    });
+    return attempt;
+  }
+
   const app = buildApp({ logger: false, readOnly: {
     support: setup.support, tokens, tickets: bridge, knowledge: deps.knowledge, publicKnowledgeWithoutCustomer: true,
     selectedResources: {
@@ -313,6 +409,9 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
         return false;
       }
       logAdmission(channel.id, owner, opening.source, "admitted");
+      const displayName = (member as { displayName?: unknown }).displayName;
+      void ensureGreeting(ticket, opening.scope,
+        typeof displayName === "string" && displayName.trim() ? displayName : undefined);
       return true;
     };
     ticket.admission = admit().catch(() => {
@@ -517,6 +616,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     }
     markProcessed(ticket, message.id);
     if (ticket.retired || observed.get(message.channelId) !== ticket) return "ignored";
+    if (ticket.opening) void ensureGreeting(ticket, ticket.opening.scope);
     return tickets.receive(message, source);
   }
 

@@ -48,8 +48,8 @@ function captureLog(method: "log" | "error") {
   return log;
 }
 
-function member(id: string, staff = false) {
-  return { id, user: { bot: false }, roles: { cache: new Map(staff ? [[TICKET_STAFF_ROLE_ID, true]] : []) } };
+function member(id: string, staff = false, displayName = "test_customer") {
+  return { id, displayName, user: { bot: false }, roles: { cache: new Map(staff ? [[TICKET_STAFF_ROLE_ID, true]] : []) } };
 }
 
 function requestUrl(input: Parameters<typeof fetch>[0]) {
@@ -60,6 +60,7 @@ function json(body: unknown) { return Promise.resolve(Response.json(body)); }
 
 async function fixture(options: {
   model?: MockLanguageModelV4; linked?: boolean; allowlist?: boolean; paused?: boolean; invoicePermissionDenied?: boolean;
+  draftOnly?: boolean; sendChannelMessage?: (channelId: string, text: string) => Promise<void>;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "ticket-observer-"));
   cleanup.push(() => rm(root, { recursive: true, force: true }));
@@ -103,6 +104,9 @@ async function fixture(options: {
       return json({ object: "server", attributes: { id: 1, uuid, external_id: 41,
         name: "Test server", suspended: false, status: null, limits: { memory: 512, disk: 1024 } } });
     }
+    if (url.pathname === "/api/application/servers/external/42") {
+      return Promise.resolve(new Response(null, { status: 404 }));
+    }
     if (url.pathname === `/api/client/servers/${uuid}/resources`) {
       return json({ object: "stats", attributes: { current_state: "running", is_suspended: false,
         resources: { memory_bytes: 1024, cpu_absolute: 1, disk_bytes: 2048 } } });
@@ -113,11 +117,14 @@ async function fixture(options: {
   const tempMessage = { edit: vi.fn().mockResolvedValue(undefined), delete: vi.fn() };
   const sendDraft = vi.fn<(message: { content: string }) => Promise<{ delete: typeof deleteMessage }>>()
     .mockResolvedValue({ delete: deleteMessage });
+  const sendNote = vi.fn<(message: { content: string }) => Promise<{ delete: typeof deleteMessage }>>()
+    .mockResolvedValue({ delete: deleteMessage });
   const thread = {
     id: threadId, guildId, type: ChannelType.PrivateThread, parentId: channelId, invitable: false, ownerId: OBSERVER_BOT_ID,
     members: { fetch: vi.fn<() => Promise<Set<string>>>().mockResolvedValue(new Set([OBSERVER_BOT_ID, staffId])) },
     send: vi.fn((message: string | { content: string }) =>
-      typeof message === "string" ? Promise.resolve(tempMessage) : sendDraft(message)),
+      typeof message === "string" ? Promise.resolve(tempMessage)
+      : message.content.startsWith("草稿 ") ? sendDraft(message) : sendNote(message)),
     delete: vi.fn()
   };
   const reviewers = new Map([[staffId, member(staffId, true)]]);
@@ -166,6 +173,8 @@ async function fixture(options: {
       readBacklog,
       guildMembers: directory,
       escalate,
+      ...(options.draftOnly !== undefined ? { draftOnly: options.draftOnly } : {}),
+      ...(options.sendChannelMessage ? { sendChannelMessage: options.sendChannelMessage } : {}),
       coreFetch: async (input, init) => {
         const response = await observer.app.inject({
           url: requestUrl(input).pathname, method: init?.method === "POST" ? "POST" : "GET",
@@ -200,7 +209,7 @@ async function fixture(options: {
   const historyPath = join(root, "history", createHash("sha256").update(JSON.stringify([guildId, channelId, customerId])).digest("hex") + ".json");
   const startedPath = join(root, "started", channelId);
   return { observer: running.observer, setup, providerFetch, model, gateway, parent, thread, directory, readBacklog, message, opener, closure, reportFailure,
-    deleteMessage, reviewerPermissions, sendDraft, tempMessage, escalate,
+    deleteMessage, reviewerPermissions, sendDraft, sendNote, tempMessage, escalate,
     async restart(model: MockLanguageModelV4) {
       await running.close();
       running = startObserver(model);
