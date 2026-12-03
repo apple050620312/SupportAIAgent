@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { ChannelType, Events, PermissionFlagsBits, type Client, type Message, type TextChannel } from "discord.js";
 import { createLiveDraftVerifier, createLiveModel } from "@support-ai-agent/agent-loop";
 import { DRAFT_THREAD_NAME } from "./discord-shadow.js";
-import { attachTicketObserverEvents, createTicketObserver } from "./ticket-observer.js";
+import { attachTicketObserverEvents, createTicketObserver, type EscalateShadowHandoff } from "./ticket-observer.js";
 import { loadTicketKnowledge, OBSERVER_BOT_ID, TicketSupportSetupError, type prepareTicketObserver } from "./ticket-support-setup.js";
 
 // 啟動掃描也辨識改名前已建立的討論串。
@@ -49,7 +49,8 @@ export async function readTicketBacklog(channel: TextChannel) {
 }
 
 /** 在 Discord 管理 bot 就緒後啟用客服單觀察器。 */
-export async function attachTicketObserver(client: Client<true>, setup: ReturnType<typeof prepareTicketObserver>, environment: NodeJS.ProcessEnv) {
+export async function attachTicketObserver(client: Client<true>, setup: ReturnType<typeof prepareTicketObserver>, environment: NodeJS.ProcessEnv,
+  escalate: EscalateShadowHandoff) {
   if (client.user.id !== OBSERVER_BOT_ID) throw new TicketSupportSetupError("Discord token 必須屬於超大 GPT");
   const guild = client.guilds.cache.get(setup.guildId);
   if (!guild?.available) throw new TicketSupportSetupError("超大 GPT 無法存取設定的客服 Discord 伺服器");
@@ -70,7 +71,7 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
   await mkdir(root, { recursive: true, mode: 0o700 });
 
   const observer = createTicketObserver(setup, {
-    root, model, verifyDraft, knowledge, fetchChannel, guildMembers: guild.members,
+    root, model, verifyDraft, knowledge, fetchChannel, guildMembers: guild.members, escalate,
     async readBacklog(id) {
       const channel = await fetchChannel(id);
       if (channel?.type !== ChannelType.GuildText || channel.guildId !== setup.guildId ||

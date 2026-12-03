@@ -1,12 +1,14 @@
 import { access, appendFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ChannelType, Events, PermissionFlagsBits } from "discord.js";
-import { createVercelTicketRunner, FileHistoryStore, SupportCoreClient, ticketHistoryKey, type AgentRunnerOptions, type TrustedAgentSession } from "@support-ai-agent/agent-loop";
+import { createVercelTicketRunner, FileHistoryStore, SupportCoreClient, ticketHistoryKey, type AgentHandoff, type AgentRunnerOptions, type TrustedAgentSession } from "@support-ai-agent/agent-loop";
 import { HostingToolContracts, isCanonicalDiscordSnowflake, type HostingService, type TicketScope, type TicketSnapshot } from "@support-ai-agent/contracts";
 import { DiscordTicketSupport, sameTicket, TicketBridge, TicketBridgeError, type TicketCustomerMessage, type TicketStore } from "@support-ai-agent/ticket-bridge";
 import { buildApp } from "../../apps/support-core/dist/src/app.js";
+import type { RelayTicket } from "../../apps/support-core/dist/src/services/relay-service.js";
 import type { SupportKnowledgeService } from "../../apps/support-core/dist/src/services/support-knowledge-service.js";
 import { discordStaffRoleMembers, openDiscordShadowThread, TICKET_STAFF_ROLE_ID } from "./discord-shadow.js";
+import { logShadowRelay } from "./shadow-relay-log.js";
 import { createShadowVerdictRecorder } from "./shadow-verdict-log.js";
 import { OBSERVER_BOT_ID, TICKET_BOT_ID, type prepareTicketObserver } from "./ticket-support-setup.js";
 
@@ -55,6 +57,7 @@ interface ObservedTicket {
   selectedServiceRef: string | null;
   retired: boolean;
 }
+export type EscalateShadowHandoff = (ticket: RelayTicket, handoff: AgentHandoff) => Promise<void>;
 interface ObserverDependencies {
   root: string;
   model: AgentRunnerOptions["model"];
@@ -68,6 +71,7 @@ interface ObserverDependencies {
   }>;
   guildMembers: GuildMemberDirectory;
   coreFetch?: typeof fetch;
+  escalate?: EscalateShadowHandoff;
 }
 interface TicketObserver {
   app: ReturnType<typeof buildApp>;
@@ -216,8 +220,8 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     }
   }, bridge, {
     async run(request, signal) {
+      const { scope } = tokens.verifyContext(request.ticketToken);
       if (autoAdmission) {
-        const { scope } = tokens.verifyContext(request.ticketToken);
         const ticket = ticketFor(scope);
         if (!ticket || ticket.retired) throw new TicketBridgeError();
         // Claim the first turn before running it, including runs that end before history is saved.
@@ -229,7 +233,18 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
         }
         signal.throwIfAborted();
       }
-      return runner.run(request, signal);
+      const result = await runner.run(request, signal);
+      const { escalate } = deps;
+      if (result.handoff && escalate) {
+        const handoff = result.handoff;
+        void (async () => {
+          if (isStaff(await verifiedMember(scope.discordUserId))) return;
+          await fetchOpenParent(scope);
+          signal.throwIfAborted();
+          await escalate({ guildId: scope.guildId, channelId: scope.channelId }, handoff);
+        })().catch(() => { logShadowRelay(scope.channelId, "failed", { stage: "open" }); });
+      }
+      return result;
     }
   }, staff, undefined, {
     hasStaffRole: (guildId, userId) => guildId === setup.guildId ? staffRoles.has(userId) : Promise.resolve(false),

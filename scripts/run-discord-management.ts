@@ -43,7 +43,8 @@ export async function startDiscordManagement(environment: NodeJS.ProcessEnv) {
         throw new DiscordManagementConfigError("無法存取 Discord 管理頻道");
       });
       console.log(`Discord 管理 bot 已就緒。伺服器 ${channel.guildId} 的管理頻道 ${channel.id} 可存取。`);
-      closeObserver = await attachTicketObserver(client, observerSetup, environment);
+      closeObserver = await attachTicketObserver(client, observerSetup, environment,
+        (ticket, handoff) => management.escalate(client, ticket, handoff));
     }
   } catch (error) {
     await close().catch(() => undefined);

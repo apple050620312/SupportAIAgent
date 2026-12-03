@@ -330,8 +330,13 @@ export interface AgentRunnerOptions {
   authenticate(request: { sessionId: string; ticketToken: string }, signal: AbortSignal): Promise<TrustedAgentSession>;
 }
 
-/** Shared read-only runner for evaluations and Discord shadow mode. */
-export function createVercelTicketRunner(options: AgentRunnerOptions): { run(...args: Parameters<TicketAgentRunner["run"]>): Promise<{ reply: string; citationGate: CitationGate; answerComplete: boolean | null; contentCoverage: boolean | null; handoffMarkerPresent: boolean; handoffMarkerOverridden: boolean; admittedEvidence: { source: string; startLine: number; endLine: number }[]; timedOutStage: TurnTimeout["stage"] | null }> } {
+export interface AgentHandoff {
+  readonly question: string;
+  readonly checks: string;
+}
+
+/** 評估與 Discord shadow 模式共用的唯讀代理。 */
+export function createVercelTicketRunner(options: AgentRunnerOptions): { run(...args: Parameters<TicketAgentRunner["run"]>): Promise<{ reply: string; handoff: AgentHandoff | null; citationGate: CitationGate; answerComplete: boolean | null; contentCoverage: boolean | null; handoffMarkerPresent: boolean; handoffMarkerOverridden: boolean; admittedEvidence: { source: string; startLine: number; endLine: number }[]; timedOutStage: TurnTimeout["stage"] | null }> } {
   if (options.semanticRelevance && (!Number.isFinite(options.semanticRelevance.threshold) || options.semanticRelevance.threshold <= 0 || options.semanticRelevance.threshold > 1)) throw new Error("Invalid semantic relevance threshold");
   return { async run(request, outerSignal) {
     const answerDeadline = Date.now() + ANSWER_LIMIT_MS;
@@ -736,7 +741,10 @@ export function createVercelTicketRunner(options: AgentRunnerOptions): { run(...
         if (reply.length > 6000) throw new Error("客服助理回覆超出長度上限");
         await persistReply(reply);
         if (!handoff || options.draftOnly) await session.assertCurrent();
-        return { reply, citationGate, answerComplete, contentCoverage, handoffMarkerPresent, handoffMarkerOverridden: handoffMarkerPresent && !handoff, admittedEvidence, timedOutStage };
+        const escalation = handoff ? { question: prompt, checks: attempted.size
+          ? `已嘗試唯讀工具 ${[...attempted].join("、")}` : "本輪尚未使用唯讀工具。" } : null;
+        return { reply, handoff: escalation, citationGate, answerComplete, contentCoverage, handoffMarkerPresent,
+          handoffMarkerOverridden: handoffMarkerPresent && !handoff, admittedEvidence, timedOutStage };
       });
     });
     outerSignal.throwIfAborted();

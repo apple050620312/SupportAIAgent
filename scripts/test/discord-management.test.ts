@@ -120,6 +120,7 @@ it("attaches both adapters to one login with the combined intents", async () => 
   const logger = vi.spyOn(console, "log").mockImplementation(() => undefined);
   const closeObserver = vi.fn().mockResolvedValue(undefined);
   const attachObserver = vi.spyOn(observerRuntime, "attachTicketObserver").mockResolvedValue(closeObserver);
+  const escalation = vi.spyOn(DiscordManagementAdapter.prototype, "postEscalation").mockImplementation(() => Promise.reject(new Error("測試轉介")));
 
   const close = await startDiscordManagement(env);
   const client = login.mock.contexts[0] as Client;
@@ -134,7 +135,12 @@ it("attaches both adapters to one login with the combined intents", async () => 
     expect(attachObserver).toHaveBeenCalledExactlyOnceWith(client, expect.objectContaining({
       guildId: env.TEST_TICKET_GUILD_ID, categoryIds: new Set(env.SHADOW_AUTO_ADMIT_CATEGORY_IDS.split(",")),
       autoAdmit: false, channelIds: new Set()
-    }), env);
+    }), env, expect.any(Function));
+    const ticket = { guildId: env.TEST_TICKET_GUILD_ID, channelId: snowflake() };
+    await expect(attachObserver.mock.calls[0]![3](ticket, { question: "問題", checks: "唯讀查詢" })).rejects.toThrow("測試轉介");
+    expect(escalation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      id: env.TEACHING_DISCORD_CHANNEL_ID, guildId: env.TEACHING_DISCORD_GUILD_ID
+    }), ticket, "問題", "唯讀查詢");
     expect(logger).toHaveBeenCalledWith(expect.stringContaining(`管理頻道 ${env.TEACHING_DISCORD_CHANNEL_ID} 可存取`));
   } finally {
     await close();
@@ -248,6 +254,7 @@ it("builds the escalation Section, role mention, Label modal and staff draft wit
   const section = box.components[0];
   if (section?.type !== ComponentType.Section) throw new Error("Expected a Discord Section");
   expect(section.components[0]?.content).toContain(`<@&${adminRoleId}>`);
+  expect(section.components[0]?.content).toContain(`https://discord.com/channels/${record.ticket.guildId}/${record.ticket.channelId}`);
   expect(section.accessory).toMatchObject({ style: ButtonStyle.Primary, label: "回答" });
   expect(payload.allowedMentions).toEqual({ parse: [], roles: [adminRoleId] });
   const modal = adminAnswerModal(record.id);
@@ -258,6 +265,43 @@ it("builds the escalation Section, role mention, Label modal and staff draft wit
   const draft = v2Container(relayDraftPayload({ ...record, draft: { text: "The standard plan supports it.", at } }));
   expect(draft.components[0]).toHaveProperty("content", expect.stringContaining("The standard plan supports it."));
   expect(draft.components[1]).toHaveProperty("content", expect.stringContaining("供工作人員審閱"));
+});
+
+it("只在設定的客服伺服器接受轉介，並在並行請求與重啟後沿用同張客服單的待處理轉介", async () => {
+  const root = await mkdtemp(join(tmpdir(), "shadow-relay-"));
+  try {
+    const config = loadManagementDiscordConfig(deployment());
+    const policy = new ManagementPolicy(config);
+    const guildId = snowflake();
+    const ticket = { guildId, channelId: snowflake() };
+    const journal = () => new FileWorkflowJournal<RelayRecord>(root, "relay");
+    const teaching = new TeachingService(policy, new FileWorkflowJournal<ProposalRecord>(root, "teaching"), new FileTeachingCorpus(root, join(root, "index")));
+    const adapter = () => new DiscordManagementAdapter(policy, config.adminRoleId, teaching,
+      new AdminRelayService(policy, journal(), vi.fn(), undefined, guildId), vi.fn());
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const messageId = snowflake();
+    const send = vi.fn<(payload: ManagementPayload) => Promise<{ id: string }>>().mockResolvedValue({ id: messageId });
+    const channel = { id: config.channelId, guildId: config.guildId, send } as unknown as TextChannel;
+    const running = adapter();
+    await expect(running.postEscalation(channel, { ...ticket, guildId: snowflake() }, "備份會保留多久？", "已查詢知識庫"))
+      .rejects.toMatchObject({ code: "forbidden" });
+    const [opened, duplicate] = await Promise.all([
+      running.postEscalation(channel, ticket, "備份會保留多久？", "已查詢知識庫"),
+      running.postEscalation(channel, ticket, "備份會保留多久？", "已查詢知識庫")
+    ]);
+    expect(opened).toEqual(duplicate);
+    await expect(adapter().postEscalation(channel, ticket, "另一個問題", "已查詢知識庫")).resolves.toEqual(opened);
+    expect(opened).toMatchObject({ ticket, messageId, shadow: { checks: "已查詢知識庫" } });
+    expect(send).toHaveBeenCalledOnce();
+    const sent = v2Container(send.mock.calls[0]![0]).components[0];
+    if (sent?.type !== ComponentType.Section) throw new Error("預期收到 Discord Section");
+    expect(sent.components[0]?.content).toContain("已查詢知識庫");
+    expect(sent.components[1]?.content).toBe("備份會保留多久？");
+    expect(sent.components[2]?.content).toContain(opened.id);
+    expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ event: "shadow_relay", channelId: ticket.channelId, outcome: "opened", relayId: opened.id }));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 it("handles trusted messages, the owner's bound decision and an admin modal without Discord", async () => {

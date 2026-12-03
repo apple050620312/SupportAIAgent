@@ -139,6 +139,7 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
   }, providerFetch);
   const readBacklog = vi.fn<Parameters<typeof createTicketObserver>[1]["readBacklog"]>()
     .mockResolvedValue({ channel: parent, messages: [], draftThreadId: undefined });
+  const escalate = vi.fn<NonNullable<Parameters<typeof createTicketObserver>[1]["escalate"]>>().mockResolvedValue(undefined);
   const gateway = new EventEmitter<TicketObserverEvents>();
   function startObserver(model: MockLanguageModelV4) {
     const observer = createTicketObserver(setup, {
@@ -153,6 +154,7 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
       fetchChannel: id => Promise.resolve(id === channelId ? parent : id === threadId ? thread : null),
       readBacklog,
       guildMembers: directory,
+      escalate,
       coreFetch: async (input, init) => {
         const response = await observer.app.inject({
           url: requestUrl(input).pathname, method: init?.method === "POST" ? "POST" : "GET",
@@ -187,7 +189,7 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
   const historyPath = join(root, "history", createHash("sha256").update(JSON.stringify([guildId, channelId, customerId])).digest("hex") + ".json");
   const startedPath = join(root, "started", channelId);
   return { observer: running.observer, setup, providerFetch, model, gateway, parent, thread, directory, readBacklog, message, opener, closure, reportFailure,
-    deleteMessage, reviewerPermissions, sendDraft, tempMessage,
+    deleteMessage, reviewerPermissions, sendDraft, tempMessage, escalate,
     async restart(model: MockLanguageModelV4) {
       await running.close();
       running = startObserver(model);
@@ -232,6 +234,7 @@ describe("ticket shadow observer", () => {
     await expect(receive.mock.results[0]?.value).resolves.toBe("drafted");
     expect(f.readBacklog).not.toHaveBeenCalled();
     expect(f.sendDraft).toHaveBeenCalledOnce();
+    expect(f.escalate).not.toHaveBeenCalled();
     expect(f.providerFetch.mock.calls.some(([, init]) => (init?.body as URLSearchParams | undefined)?.get("action") === "GetClientsProducts")).toBe(true);
     expect(f.providerFetch.mock.calls.map(([url]) => requestUrl(url).href)).toContain(`${environment.PTERODACTYL_BASE_URL}/api/application/servers/external/41`);
     expect(f.parent.send).not.toHaveBeenCalled();
@@ -251,6 +254,20 @@ describe("ticket shadow observer", () => {
       [JSON.stringify({ event: "shadow_draft", channelId, outcome: "succeeded", stage: "openThread.roleMention" })],
       [JSON.stringify({ event: "shadow_draft", channelId, outcome: "drafted", stage: "publish" })]
     ]);
+  });
+
+  it("轉人工時保留私人草稿並將原問題和唯讀查詢摘要交給管理流程", async () => {
+    const model = new MockLanguageModelV4({ doGenerate: [mockCall("search_support_knowledge", { query: "備份保留期限" }), mockText("STAFF_HANDOFF")] });
+    const f = await fixture({ model });
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(f.opener());
+    const prompt = "備份的保留期限是多久？";
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, prompt))).resolves.toBe("drafted");
+    await vi.waitFor(() => expect(f.escalate).toHaveBeenCalledExactlyOnceWith({ guildId, channelId }, {
+      question: prompt, checks: "已嘗試唯讀工具 search_support_knowledge"
+    }));
+    expect(f.sendDraft.mock.calls[0]?.[0].content).toContain("我不知道，現有資料不足以確認答案，需要人工客服協助。");
+    expect(f.parent.send).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -300,6 +317,7 @@ describe("ticket shadow observer", () => {
     }));
     expect(log).not.toHaveBeenCalled();
     expect(f.model.doGenerateCalls).toEqual([]);
+    expect(f.escalate).not.toHaveBeenCalled();
     expect(f.parent.threads.create).not.toHaveBeenCalled();
   });
 

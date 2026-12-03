@@ -132,8 +132,14 @@ export function proposalPayload(record: ProposalRecord, links: ProposalLinks = {
 }
 
 export function escalationPayload(record: RelayRecord, adminRoleId: string, disabled = false): ManagementPayload {
+  const { guildId, channelId } = record.ticket;
+  const ticket = `[客服單 ${channelId}](https://discord.com/channels/${guildId}/${channelId})`;
+  const checks = record.shadow ? `\n${escaped(record.shadow.checks)}` : "";
+  const text = `## 需要管理員協助\n<@&${adminRoleId}>\n${ticket}${checks}`;
+  const footer = `-# 轉介 ID ${record.id}`;
+  const question = clipped(escaped(record.question), MANAGEMENT_TEXT_BUDGET - text.length - footer.length - 4);
   return v2([container(PENDING, [{
-    type: ComponentType.Section, components: [display(`## 需要管理員協助\n<@&${adminRoleId}>\n${clipped(escaped(record.question), 3_600)}`)],
+    type: ComponentType.Section, components: [display(text), display(question), display(footer)],
     accessory: { type: ComponentType.Button, style: ButtonStyle.Primary, custom_id: customId("answer", record.id), label: "回答", disabled }
   }])], [adminRoleId]);
 }

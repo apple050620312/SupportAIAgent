@@ -1,13 +1,13 @@
 import { resolve } from "node:path";
 import { generateText, jsonSchema, Output, type LanguageModel } from "ai";
 import { ChannelType, GatewayIntentBits, type Client } from "discord.js";
-import { createLiveModel, retrievalConfidence } from "@support-ai-agent/agent-loop";
-import { isCanonicalDiscordSnowflake, type TicketScope } from "@support-ai-agent/contracts";
+import { createLiveModel, retrievalConfidence, type AgentHandoff } from "@support-ai-agent/agent-loop";
+import { isCanonicalDiscordSnowflake } from "@support-ai-agent/contracts";
 import { FileTeachingCorpus } from "../../apps/support-core/dist/src/adapters/file-teaching-corpus.js";
 import { OpenAIEmbeddings } from "../../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
 import { FileWorkflowJournal } from "../../apps/support-core/dist/src/adapters/teaching-files.js";
 import { ManagementPolicy } from "../../apps/support-core/dist/src/domain/teaching-policy.js";
-import { AdminRelayService, type RelayPolisher, type RelayRecord } from "../../apps/support-core/dist/src/services/relay-service.js";
+import { AdminRelayService, type RelayPolisher, type RelayRecord, type RelayTicket } from "../../apps/support-core/dist/src/services/relay-service.js";
 import { TeachingService, type ProposalRecord } from "../../apps/support-core/dist/src/services/teaching-service.js";
 import { DiscordManagementAdapter, type ProposeTeachingEdit } from "./discord-management.js";
 import { supportKnowledgeRoot } from "./knowledge-setup.js";
@@ -88,7 +88,8 @@ export function prepareDiscordManagement(environment: NodeJS.ProcessEnv, model?:
   const corpus = new FileTeachingCorpus(root, resolve(environment.KB_INDEX_PATH || ".kb-index/passages.json"), new OpenAIEmbeddings(environment));
   const teaching = new TeachingService(policy, new FileWorkflowJournal<ProposalRecord>(root, "teaching"), corpus);
   const ports = modelPorts(model ?? createLiveModel(environment));
-  const relay = new AdminRelayService(policy, new FileWorkflowJournal<RelayRecord>(root, "relay"), ports.polish);
+  const shadowGuildId = environment.TICKET_OBSERVER_ENABLED === "true" ? idOf(environment, "TEST_TICKET_GUILD_ID") : undefined;
+  const relay = new AdminRelayService(policy, new FileWorkflowJournal<RelayRecord>(root, "relay"), ports.polish, undefined, shadowGuildId);
   const articleBase = environment.TEACHING_GITHUB_ARTICLE_BASE_URL?.replace(/\/+$/u, "");
   const diffTemplate = environment.TEACHING_GITHUB_DIFF_URL_TEMPLATE;
   const adapter = new DiscordManagementAdapter(policy, adminRoleId, teaching, relay, ports.proposeEdit, proposal => ({
@@ -105,8 +106,8 @@ export function prepareDiscordManagement(environment: NodeJS.ProcessEnv, model?:
     botToken,
     fetchChannel,
     attach: (client: Client, reportFailure?: () => void) => adapter.attach(client, reportFailure),
-    async escalate(client: Client, ticket: Pick<TicketScope, "guildId" | "channelId">, question: string) {
-      return adapter.postEscalation(await fetchChannel(client), ticket, question);
+    async escalate(client: Client, ticket: RelayTicket, handoff: AgentHandoff) {
+      await adapter.postEscalation(await fetchChannel(client), ticket, handoff.question, handoff.checks);
     }
   };
 }

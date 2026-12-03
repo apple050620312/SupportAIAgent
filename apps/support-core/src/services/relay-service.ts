@@ -3,7 +3,7 @@ import { isCanonicalDiscordSnowflake, type TicketScope } from "@support-ai-agent
 import { type ManagementPolicy, TeachingError, type ManagementActor } from "../domain/teaching-policy.js";
 import type { WorkflowJournal } from "./teaching-service.js";
 
-type RelayTicket = Pick<TicketScope, "guildId" | "channelId">;
+export type RelayTicket = Pick<TicketScope, "guildId" | "channelId">;
 export type RelayPolisher = (input: { question: string; answer: string }) => Promise<string>;
 
 interface StaffEntry {
@@ -21,6 +21,7 @@ export interface RelayRecord {
   readonly answer?: StaffEntry;
   readonly draft?: { readonly text: string; readonly at: string };
   readonly outcome?: StaffEntry;
+  readonly shadow?: { readonly checks: string; readonly outcome?: StaffEntry };
 }
 
 function bounded(text: string, limit: number): string {
@@ -36,16 +37,25 @@ export class AdminRelayService {
     private readonly policy: ManagementPolicy,
     private readonly journal: WorkflowJournal<RelayRecord>,
     private readonly polish: RelayPolisher,
-    private readonly now = () => new Date()
+    private readonly now = () => new Date(),
+    private readonly shadowGuildId?: string
   ) {}
 
-  async open(ticket: RelayTicket, question: string): Promise<RelayRecord> {
-    if (ticket.guildId !== this.policy.config.guildId || ticket.channelId === this.policy.config.channelId ||
+  async open(ticket: RelayTicket, question: string, checks?: string): Promise<RelayRecord> {
+    const guildId = checks === undefined ? this.policy.config.guildId : this.shadowGuildId;
+    if (!guildId || ticket.guildId !== guildId || ticket.channelId === this.policy.config.channelId ||
         !isCanonicalDiscordSnowflake(ticket.channelId)) throw new TeachingError("forbidden");
-    const record = { id: randomUUID(), ticket: { guildId: ticket.guildId, channelId: ticket.channelId },
-      question: bounded(question, 3_000), openedAt: this.now().toISOString() };
+    const record: RelayRecord = { id: randomUUID(), ticket: { guildId, channelId: ticket.channelId },
+      question: bounded(question, checks === undefined ? 3_000 : 4_000), openedAt: this.now().toISOString(),
+      ...(checks === undefined ? {} : { shadow: { checks: bounded(checks, 240) } }) };
     for (;;) {
       const rows = await this.journal.read();
+      if (record.shadow) {
+        const ticketRows = rows.filter(row => row.ticket.guildId === guildId && row.ticket.channelId === ticket.channelId);
+        const latest = new Map(ticketRows.map(row => [row.id, row]));
+        const open = [...latest.values()].find(row => row.shadow ? !row.shadow.outcome : !row.draft);
+        if (open) return open;
+      }
       if (await this.journal.append(rows.length, record)) return record;
     }
   }

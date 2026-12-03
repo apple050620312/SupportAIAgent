@@ -1,15 +1,15 @@
 import { ChannelType, Events, MessageFlags, MessageType,
   type ButtonInteraction, type Client, type Interaction, type Message, type ModalSubmitInteraction, type TextChannel
 } from "discord.js";
-import type { TicketScope } from "@support-ai-agent/contracts";
 import { type ManagementPolicy, TeachingError, type ManagementActor, type TeachingSource } from "../../apps/support-core/dist/src/domain/teaching-policy.js";
 import type { ReviewedSection, SectionEdit } from "../../apps/support-core/dist/src/domain/teaching-section.js";
-import type { AdminRelayService } from "../../apps/support-core/dist/src/services/relay-service.js";
+import type { AdminRelayService, RelayRecord, RelayTicket } from "../../apps/support-core/dist/src/services/relay-service.js";
 import { isWorkflowId, type TeachingProposal, type TeachingService } from "../../apps/support-core/dist/src/services/teaching-service.js";
 import {
   ADMIN_ANSWER_INPUT_ID, adminAnswerModal, escalationPayload, managementNotice, proposalPayload, publicationNotice, relayDraftPayload,
   type ManagementPayload, type ProposalLinks
 } from "./discord-management-payloads.js";
+import { logShadowRelay } from "./shadow-relay-log.js";
 
 type ManagementChannel = Pick<TextChannel, "id" | "guildId" | "send">;
 export type ProposeTeachingEdit = (text: string, sections: readonly ReviewedSection[]) => Promise<SectionEdit | null>;
@@ -38,6 +38,8 @@ function editPayload(payload: ManagementPayload, message: Pick<Message, "attachm
 }
 
 export class DiscordManagementAdapter {
+  #openingRelays = new Map<string, Promise<RelayRecord>>();
+
   constructor(
     private readonly policy: ManagementPolicy,
     private readonly adminRoleId: string,
@@ -107,10 +109,28 @@ export class DiscordManagementAdapter {
     }
   }
 
-  /** The host supplies the trusted ticket and the question for the management channel. */
-  async postEscalation(channel: ManagementChannel, ticket: Pick<TicketScope, "guildId" | "channelId">, question: string) {
+  /** 主程式提供經驗證的客服單及問題。 */
+  async postEscalation(channel: ManagementChannel, ticket: RelayTicket, question: string, checks?: string): Promise<RelayRecord> {
     if (!this.inManagement(channel.guildId, channel.id)) throw new TeachingError("forbidden");
-    const record = await this.relay.open(ticket, question);
+    if (checks === undefined) return this.sendEscalation(channel, ticket, question);
+    const key = `${ticket.guildId}:${ticket.channelId}`;
+    const inFlight = this.#openingRelays.get(key);
+    if (inFlight) return inFlight;
+    const opening = this.sendEscalation(channel, ticket, question, checks).finally(() => { this.#openingRelays.delete(key); });
+    this.#openingRelays.set(key, opening);
+    return opening;
+  }
+
+  private async sendEscalation(channel: ManagementChannel, ticket: RelayTicket, question: string, checks?: string) {
+    const record = await this.relay.open(ticket, question, checks);
+    if (record.messageId) return record;
+    if (record.shadow) {
+      const nonce = Buffer.from(record.id.replaceAll("-", ""), "hex").toString("base64url");
+      const message = await channel.send({ ...escalationPayload(record, this.adminRoleId), nonce, enforceNonce: true });
+      const bound = await this.relay.bind(record.id, { guildId: channel.guildId, channelId: channel.id, messageId: message.id });
+      logShadowRelay(ticket.channelId, "opened", { relayId: record.id });
+      return bound;
+    }
     const message = await channel.send(escalationPayload(record, this.adminRoleId, true));
     const bound = await this.relay.bind(record.id, { guildId: channel.guildId, channelId: channel.id, messageId: message.id });
     const enabled = escalationPayload(bound, this.adminRoleId);
