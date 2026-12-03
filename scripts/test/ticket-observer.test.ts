@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -268,6 +268,35 @@ describe("ticket shadow observer", () => {
     }));
     expect(f.sendDraft.mock.calls[0]?.[0].content).toContain("我不知道，現有資料不足以確認答案，需要人工客服協助。");
     expect(f.parent.send).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("將人工答覆送到原有私人討論串並供審閱（重新啟動 %s）", async restart => {
+    const f = await fixture({ model: new MockLanguageModelV4({ doGenerate: [mockText("STAFF_HANDOFF")] }) });
+    const opening = f.opener();
+    f.observer.channelCreated(f.parent);
+    await f.observer.receive(opening);
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, "備份的保留期限是多久？"))).resolves.toBe("drafted");
+    await vi.waitFor(() => expect(f.escalate).toHaveBeenCalledOnce());
+    const firstDraft = f.sendDraft.mock.calls[0]![0].content;
+
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening], draftThreadId: threadId });
+    const idleModel = new MockLanguageModelV4({ doGenerate: [] });
+    const observer = restart ? await f.restart(idleModel) : f.observer;
+    const relayId = randomUUID();
+    const reply = "備份會保留七天。";
+    await observer.publishRelayDraft({ guildId, channelId }, relayId, reply);
+    expect(f.sendDraft).toHaveBeenCalledTimes(2);
+    expect(firstDraft).not.toContain(relayId);
+    expect(f.sendDraft.mock.calls[1]![0].content).toContain(`草稿 ${relayId}`);
+    expect(f.sendDraft.mock.calls[1]![0].content).toContain(reply);
+    expect(f.parent.threads.create).toHaveBeenCalledOnce();
+    expect(f.parent.send).not.toHaveBeenCalled();
+    expect(idleModel.doGenerateCalls).toHaveLength(0);
+    await expect(observer.receive(f.message({ id: staffId, bot: false }, `!draft ${relayId} accept`, f.thread))).resolves.toBe("reviewed");
+
+    await observer.receive(f.closure());
+    await expect(observer.publishRelayDraft({ guildId, channelId }, randomUUID(), reply)).rejects.toThrow("未獲授權");
+    expect(f.sendDraft).toHaveBeenCalledTimes(2);
   });
 
   it.each([

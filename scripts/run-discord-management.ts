@@ -8,8 +8,12 @@ const startupFailure = "Discord 管理 bot 的 Gateway 啟動失敗";
 
 export async function startDiscordManagement(environment: NodeJS.ProcessEnv) {
   let management: ReturnType<typeof prepareDiscordManagement>;
+  let observer: Awaited<ReturnType<typeof attachTicketObserver>> | undefined;
   try {
-    management = prepareDiscordManagement(environment);
+    management = prepareDiscordManagement(environment, undefined, async (ticket, id, text) => {
+      if (!observer) throw new TicketSupportSetupError("客服單觀察器尚未就緒");
+      await observer.publishRelayDraft(ticket, id, text);
+    });
   } catch (error) {
     if (error instanceof DiscordManagementConfigError) throw error;
     throw new DiscordManagementConfigError("Discord 管理 bot 的模型、嵌入向量或知識庫設定無效");
@@ -25,10 +29,9 @@ export async function startDiscordManagement(environment: NodeJS.ProcessEnv) {
   client.on(Events.ShardError, reportGatewayError);
   if (!observerSetup) client.once(Events.ClientReady, () => console.log("Discord 管理 bot 已就緒。"));
   const detach = management.attach(client, () => console.error("Discord 管理 bot 無法處理事件"));
-  let closeObserver: (() => Promise<void>) | undefined;
   const close = async () => {
     detach();
-    await Promise.all([closeObserver?.(), client.destroy()]);
+    await Promise.all([observer?.close(), client.destroy()]);
   };
 
   const startup = new AbortController();
@@ -43,7 +46,7 @@ export async function startDiscordManagement(environment: NodeJS.ProcessEnv) {
         throw new DiscordManagementConfigError("無法存取 Discord 管理頻道");
       });
       console.log(`Discord 管理 bot 已就緒。伺服器 ${channel.guildId} 的管理頻道 ${channel.id} 可存取。`);
-      closeObserver = await attachTicketObserver(client, observerSetup, environment,
+      observer = await attachTicketObserver(client, observerSetup, environment,
         (ticket, handoff) => management.escalate(client, ticket, handoff));
     }
   } catch (error) {

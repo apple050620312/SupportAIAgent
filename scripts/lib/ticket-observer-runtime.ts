@@ -133,7 +133,7 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
     if (setup.autoAdmit && !setup.channelIds.size) {
       void scanExistingTickets().catch(() => console.error("客服單觀察器的啟動掃描無法列出伺服器頻道"));
     }
-    return close;
+    return { close, publishRelayDraft: observer.publishRelayDraft };
   } catch {
     await close().catch(() => undefined);
     throw new TicketSupportSetupError("客服單觀察器啟動失敗。請檢查 Gateway 存取權限、Discord Intents 與本機 Support Core 連接埠。");

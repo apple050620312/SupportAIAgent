@@ -23,6 +23,7 @@ export interface TeachingSource {
   readonly messageId: string;
   readonly at: string;
   readonly text: string;
+  readonly relay?: { readonly id: string; readonly ticketChannelId: string };
 }
 
 export class TeachingError extends Error {

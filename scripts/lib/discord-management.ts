@@ -3,16 +3,22 @@ import { ChannelType, Events, MessageFlags, MessageType,
 } from "discord.js";
 import { type ManagementPolicy, TeachingError, type ManagementActor, type TeachingSource } from "../../apps/support-core/dist/src/domain/teaching-policy.js";
 import type { ReviewedSection, SectionEdit } from "../../apps/support-core/dist/src/domain/teaching-section.js";
-import type { AdminRelayService, RelayRecord, RelayTicket } from "../../apps/support-core/dist/src/services/relay-service.js";
-import { isWorkflowId, type TeachingProposal, type TeachingService } from "../../apps/support-core/dist/src/services/teaching-service.js";
+import type { AdminRelayService, RelayPolisher, RelayRecord, RelayTicket } from "../../apps/support-core/dist/src/services/relay-service.js";
+import { isWorkflowId, type ProposalRecord, type TeachingProposal, type TeachingService } from "../../apps/support-core/dist/src/services/teaching-service.js";
 import {
   ADMIN_ANSWER_INPUT_ID, adminAnswerModal, escalationPayload, managementNotice, proposalPayload, publicationNotice, relayDraftPayload,
   type ManagementPayload, type ProposalLinks
 } from "./discord-management-payloads.js";
 import { logShadowRelay } from "./shadow-relay-log.js";
+import type { PublishShadowRelayDraft } from "./ticket-observer.js";
 
 type ManagementChannel = Pick<TextChannel, "id" | "guildId" | "send">;
 export type ProposeTeachingEdit = (text: string, sections: readonly ReviewedSection[]) => Promise<SectionEdit | null>;
+export type JudgeRelayReusability = (input: Parameters<RelayPolisher>[0]) => Promise<string | null>;
+
+function workflowNonce(id: string): { nonce: string; enforceNonce: true } {
+  return { nonce: Buffer.from(id.replaceAll("-", ""), "hex").toString("base64url"), enforceNonce: true };
+}
 
 const notices = {
   forbidden: "此動作僅供已授權的工作人員或擁有者使用。",
@@ -39,6 +45,7 @@ function editPayload(payload: ManagementPayload, message: Pick<Message, "attachm
 
 export class DiscordManagementAdapter {
   #openingRelays = new Map<string, Promise<RelayRecord>>();
+  #finishingRelays = new Map<string, Promise<string>>();
 
   constructor(
     private readonly policy: ManagementPolicy,
@@ -46,7 +53,8 @@ export class DiscordManagementAdapter {
     private readonly teaching: TeachingService,
     private readonly relay: AdminRelayService,
     private readonly proposeEdit: ProposeTeachingEdit,
-    private readonly links: (proposal: TeachingProposal) => ProposalLinks = () => ({})
+    private readonly links: (proposal: TeachingProposal) => ProposalLinks = () => ({}),
+    private readonly shadow?: { publishDraft: PublishShadowRelayDraft; judgeReusability: JudgeRelayReusability }
   ) {}
 
   private inManagement(guildId: string | null, channelId: string): boolean {
@@ -97,16 +105,28 @@ export class DiscordManagementAdapter {
         }
         record = await this.teaching.propose(source, edit);
       }
-      if (record.binding) return;
-      const links = this.links(record.proposal);
-      const preview = await message.channel.send(proposalPayload(record, links, true));
-      record = await this.teaching.bind(record.proposal.id, {
-        guildId: message.guildId, channelId: message.channelId, messageId: preview.id, version: record.proposal.version
-      });
-      await preview.edit(editPayload(proposalPayload(record, links), preview));
+      await this.postProposal(message.channel, record);
     } catch (error) {
       await message.channel.send(managementNotice(reason(error)));
     }
+  }
+
+  private async postProposal(channel: ManagementChannel, record: ProposalRecord): Promise<void> {
+    if (record.binding) return;
+    const { proposal } = record;
+    const relay = proposal.source.relay;
+    const links = this.links(proposal);
+    const preview = await channel.send(relay
+      ? { ...proposalPayload(record, links), ...workflowNonce(proposal.id) }
+      : proposalPayload(record, links, true));
+    const bound = await this.teaching.bind(proposal.id, {
+      guildId: channel.guildId, channelId: channel.id, messageId: preview.id, version: proposal.version
+    });
+    if (!relay) {
+      await preview.edit(editPayload(proposalPayload(bound, links), preview));
+      return;
+    }
+    logShadowRelay(relay.ticketChannelId, "proposed", { relayId: relay.id, proposalId: proposal.id });
   }
 
   /** 主程式提供經驗證的客服單及問題。 */
@@ -125,8 +145,7 @@ export class DiscordManagementAdapter {
     const record = await this.relay.open(ticket, question, checks);
     if (record.messageId) return record;
     if (record.shadow) {
-      const nonce = Buffer.from(record.id.replaceAll("-", ""), "hex").toString("base64url");
-      const message = await channel.send({ ...escalationPayload(record, this.adminRoleId), nonce, enforceNonce: true });
+      const message = await channel.send({ ...escalationPayload(record, this.adminRoleId), ...workflowNonce(record.id) });
       const bound = await this.relay.bind(record.id, { guildId: channel.guildId, channelId: channel.id, messageId: message.id });
       logShadowRelay(ticket.channelId, "opened", { relayId: record.id });
       return bound;
@@ -178,6 +197,10 @@ export class DiscordManagementAdapter {
       return;
     }
     const links = this.links(record.proposal);
+    const relay = record.proposal.source.relay;
+    if (record.status === "applied" && action === "ap" && relay) {
+      logShadowRelay(relay.ticketChannelId, "learned", { relayId: relay.id, proposalId: record.proposal.id });
+    }
     await interaction.editReply(editPayload(proposalPayload(record, links), interaction.message));
     if (record.status === "applied" && action === "ap") await interaction.followUp(publicationNotice(record, links.article));
   }
@@ -186,8 +209,69 @@ export class DiscordManagementAdapter {
     const answer = interaction.fields.getTextInputValue(ADMIN_ANSWER_INPUT_ID);
     await interaction.deferUpdate();
     const record = await this.relay.answer(actor, id, message.id, answer);
-    await interaction.followUp(relayDraftPayload(record));
+    if (record.shadow) {
+      const channel = message.channel;
+      if (channel.type !== ChannelType.GuildText || !this.inManagement(channel.guildId, channel.id)) throw new TeachingError("forbidden");
+      let finishing = this.#finishingRelays.get(id);
+      if (!finishing) {
+        finishing = this.finishShadowAnswer(channel, actor, record).finally(() => { this.#finishingRelays.delete(id); });
+        this.#finishingRelays.set(id, finishing);
+      }
+      await interaction.followUp(privateNotice(await finishing));
+    } else {
+      await interaction.followUp(relayDraftPayload(record));
+    }
     const preview = escalationPayload(record, this.adminRoleId, true);
     await interaction.editReply({ ...preview, allowedMentions: { parse: [] } });
+  }
+
+  private async finishShadowAnswer(channel: ManagementChannel, actor: ManagementActor, original: RelayRecord): Promise<string> {
+    const { id, ticket } = original;
+    let stage = "draft";
+    try {
+      const record = await this.relay.questionForAnswer(actor, id, original.messageId!);
+      const { shadow, answer, draft, messageId } = record;
+      if (!this.shadow || !shadow || !answer || !draft || !messageId) throw new TeachingError("conflict");
+      if (shadow.outcome) return shadow.outcome.text;
+      const { channelId } = ticket;
+      if (!shadow.draftPublished) {
+        logShadowRelay(channelId, "answered", { relayId: id });
+        await this.shadow.publishDraft(ticket, id, draft.text);
+        await this.relay.recordShadowProgress(actor, id, { draftPublished: true });
+        logShadowRelay(channelId, "drafted", { relayId: id });
+      }
+
+      stage = "classify";
+      let { standingPolicy } = shadow;
+      if (standingPolicy === undefined) {
+        const candidate = await this.shadow.judgeReusability({ question: record.question, answer: answer.text });
+        const classified = await this.relay.recordShadowProgress(actor, id, { standingPolicy: candidate });
+        standingPolicy = classified.shadow?.standingPolicy;
+        if (standingPolicy === undefined) throw new TeachingError("conflict");
+      }
+
+      stage = "proposal";
+      const intro = "已在客服單的私人審閱討論串新增草稿。";
+      let outcome = `${intro}這則答覆僅適用於此客服單。`;
+      if (standingPolicy !== null) {
+        const source: TeachingSource = { kind: "standing_policy", actor, messageId, at: answer.at,
+          text: `教學：${standingPolicy}`, relay: { id, ticketChannelId: channelId } };
+        const existing = await this.teaching.proposalForSource(source);
+        const edit = existing ? null : await this.proposeEdit(source.text, await this.teaching.reviewed(source));
+        const proposal = existing ?? (edit ? await this.teaching.propose(source, edit) : undefined);
+        if (proposal) {
+          await this.postProposal(channel, proposal);
+          outcome = `${intro}已建立知識庫教學提案，等待擁有者審核。`;
+        } else {
+          outcome = `${intro}通用教學需要合適的已審核章節，目前找不到可修改的章節。`;
+        }
+      }
+      stage = "outcome";
+      await this.relay.recordOutcome(actor, id, outcome, "shadow");
+      return outcome;
+    } catch (error) {
+      logShadowRelay(ticket.channelId, "failed", { relayId: id, stage });
+      throw error;
+    }
   }
 }

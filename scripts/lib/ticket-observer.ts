@@ -58,6 +58,7 @@ interface ObservedTicket {
   retired: boolean;
 }
 export type EscalateShadowHandoff = (ticket: RelayTicket, handoff: AgentHandoff) => Promise<void>;
+export type PublishShadowRelayDraft = (ticket: RelayTicket, id: string, text: string) => Promise<void>;
 interface ObserverDependencies {
   root: string;
   model: AgentRunnerOptions["model"];
@@ -82,6 +83,7 @@ interface TicketObserver {
   channelDeleted(channelId: string): Promise<void>;
   messageDeleted(message: Pick<ObservedMessage, "id" | "channelId">): Promise<void>;
   receive(message: ObservedMessage): ReturnType<DiscordTicketSupport["receive"]>;
+  publishRelayDraft: PublishShadowRelayDraft;
   revokeAdmissions(): Promise<void>;
   dispose(): void;
 }
@@ -251,9 +253,15 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     shadow: {
       channelIds: setup.channelIds, autoAdmitGuildId: setup.guildId, autoAdmitCategoryIds: setup.categoryIds,
       assertDeliveryCurrent: ticketToken => { tokens.verify(ticketToken); },
-      openThread: (scope, reportFailure) => openDiscordShadowThread(
-        id => id === scope.channelId ? fetchOpenParent(scope) : deps.fetchChannel(id),
-        scope, staff, OBSERVER_BOT_ID, staffRoles, reportFailure, ticketFor(scope)?.draftThreadId),
+      async openThread(scope, reportFailure) {
+        const ticket = ticketFor(scope);
+        if (!ticket || ticket.retired) throw new TicketBridgeError();
+        const thread = await openDiscordShadowThread(
+          id => id === scope.channelId ? fetchOpenParent(scope) : deps.fetchChannel(id),
+          scope, staff, OBSERVER_BOT_ID, staffRoles, reportFailure, ticket.draftThreadId);
+        ticket.draftThreadId = thread.id;
+        return thread;
+      },
       recordVerdict: createShadowVerdictRecorder(deps.root)
     }
   });
@@ -464,6 +472,22 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
 
   return {
     app,
+    async publishRelayDraft({ guildId, channelId }, id, text) {
+      if (guildId !== setup.guildId) throw new TicketBridgeError();
+      const parent = await deps.fetchChannel(channelId) as ObservedChannel | null;
+      if (!parent || parent.id !== channelId || !eligible(parent)) throw new TicketBridgeError();
+      const ticket = observed.get(channelId) ?? (autoAdmission ? track(parent) : undefined);
+      if (!ticket || ticket.retired || ticket.categoryId !== parent.parentId) throw new TicketBridgeError();
+      if (autoAdmission && (!ticket.opening || ticket.inspection)) await inspectOnce(ticket, channelId);
+      const scope = ticket.opening?.scope;
+      if (!scope || await ticket.admission === false || isStaff(await verifiedMember(scope.discordUserId))) throw new TicketBridgeError();
+      if (!ticket.draftThreadId) {
+        const backlog = await deps.readBacklog(channelId);
+        ticket.draftThreadId ??= backlog.draftThreadId;
+      }
+      await fetchOpenParent(scope);
+      await tickets.publishShadowDraft(scope, parent.parentId, id, text);
+    },
     channelCreated(channel: ObservedChannel) {
       if (!(setup.autoAdmit || setup.channelIds.size) || !eligible(channel)) return;
       const ticket = track(channel);

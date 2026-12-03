@@ -94,12 +94,14 @@ export function proposalPayload(record: ProposalRecord, links: ProposalLinks = {
     "## KB 修改提案", `提案人 <@${proposal.source.actor.userId}> · ${timestamp(proposal.source.at)}`,
     `文章 ${article ? `[${articleLabel}](${article})` : articleLabel}`, `章節 ${escaped(proposal.section)}`
   ];
+  if (proposal.source.relay) info.push(`人工轉介 ${proposal.source.relay.id}`);
   const outcome = completed && record.decision
     ? `${LABELS[record.status]} · <@${record.decision.ownerUserId}> · ${timestamp(record.decision.at)}`
     : "只有擁有者可以批准 · 批准後發布 KB、更新語意索引並記錄教學";
   const teach = escaped(proposal.source.text);
   const teachingLimit = 900;
-  const teaching = `**教學原文**\n${clipped(teach, teachingLimit)}`;
+  const teachingLabel = proposal.source.relay ? "代理擷取的通用教學" : "教學原文";
+  const teaching = `**${teachingLabel}**\n${clipped(teach, teachingLimit)}`;
   const exactTeachingNeeded = teach.length > teachingLimit;
   const diff = changedHunk(proposal.before, proposal.after);
   const baseFooter = `-# ${proposal.id} · ${outcome}`;

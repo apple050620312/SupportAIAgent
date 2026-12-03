@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isCanonicalDiscordSnowflake, type TicketScope, type TicketSnapshot, type SupportAuditEvent } from "@support-ai-agent/contracts";
 import { InvalidTicketContextError } from "@support-ai-agent/trusted-context";
 import type { AuditRecorder } from "./audit.js";
-import { TicketBridgeError, type TicketBridge } from "./index.js";
+import { sameTicket, TicketBridgeError, type TicketBridge } from "./index.js";
 
 export interface TicketCustomerMessage {
   readonly guildId: string | null; readonly channelId: string;
@@ -60,6 +60,15 @@ function safeTicketError(error: unknown): string | undefined {
   if (error instanceof TicketBridgeError) return "客服單操作無法使用或未獲授權";
 }
 
+function logShadowDraft(channelId: string, outcome: "drafted" | "silenced" | "failed" | "pending",
+  stage: string, error?: string, reviewerId?: string): void {
+  const line = JSON.stringify({ event: "shadow_draft", channelId, outcome, stage, error, reviewerId });
+  try {
+    if (outcome === "failed") console.error(line);
+    else console.log(line);
+  } catch { /* 日誌寫入失敗時仍繼續處理客服單。 */ }
+}
+
 /** Drive ticket sessions from an authenticated Discord stream and a host-owned admission source. */
 export class DiscordTicketSupport {
   #leases = new Map<string, Lease>();
@@ -98,6 +107,63 @@ export class DiscordTicketSupport {
     const current = await this.bridge.read(lease.scope);
     if (lease.abort.signal.aborted || this.#leases.get(lease.scope.channelId) !== lease ||
         current?.state !== "AI_ACTIVE" || current.revision !== snapshot.revision) throw new TicketBridgeError();
+  }
+
+  private async deliverDraft(shadow: ShadowMode, lease: Lease, snapshot: TicketSnapshot, ticketToken: string,
+    id: string, text: string, reportFailure: ReportShadowDraftFailure, setStage: (stage: string) => void): Promise<boolean> {
+    const assertCurrent = async () => {
+      await this.assertDraftCurrent(lease, snapshot);
+      shadow.assertDeliveryCurrent?.(ticketToken);
+    };
+    setStage("assertCurrent");
+    await assertCurrent();
+    setStage("openThread");
+    lease.thread ??= await shadow.openThread(lease.scope, reportFailure);
+    setStage("publish");
+    const discard = await lease.thread.publish(id, text, assertCurrent, reportFailure);
+    setStage("assertPublished");
+    try { await assertCurrent(); }
+    catch (error) {
+      setStage("publish.discard");
+      await discard();
+      reportFailure("assertPublished", safeTicketError(error) ?? "客服單狀態已變更，草稿失效");
+      return false;
+    }
+    lease.drafts.set(id, { snapshot, discard });
+    setStage("publish");
+    return true;
+  }
+
+  /** 由主程式針對已驗證的客服單投遞人工轉介草稿。 */
+  async publishShadowDraft(scope: TicketScope, parentId: string, id: string, text: string): Promise<void> {
+    const shadow = this.#shadow;
+    if (!shadow || !/^[0-9a-f-]{36}$/u.test(id) || !text.trim() || text.length > 6000) throw new TicketBridgeError();
+    if (this.#newChannels.has(scope.channelId)) await this.admitNewChannel(scope.guildId, scope.channelId, parentId);
+    const lease = this.#leases.get(scope.channelId);
+    if (!lease || !sameTicket(lease.scope, scope)) throw new TicketBridgeError();
+
+    const next = lease.tail.then(async () => {
+      const snapshot = await this.bridge.read(scope);
+      if (!snapshot) throw new TicketBridgeError();
+      await this.assertDraftCurrent(lease, snapshot);
+      if (lease.drafts.has(id)) return;
+      const token = await this.bridge.contextForCustomer(scope);
+      let stage = "prepare";
+      let diagnostic: string | undefined;
+      try {
+        const sent = await this.deliverDraft(shadow, lease, snapshot, token, id, text, (failedStage, error, reviewerId) => {
+          if (reviewerId) logShadowDraft(scope.channelId, "failed", failedStage, error, reviewerId);
+          else { stage = failedStage; diagnostic = error; }
+        }, nextStage => { stage = nextStage; });
+        if (!sent) throw new TicketBridgeError();
+        logShadowDraft(scope.channelId, "drafted", stage);
+      } catch (error) {
+        logShadowDraft(scope.channelId, "failed", stage, diagnostic ?? safeTicketError(error));
+        throw error;
+      }
+    });
+    lease.tail = next.catch(() => undefined);
+    await next;
   }
 
   private review(message: TicketCustomerMessage): Promise<ReceiveResult> {
@@ -147,16 +213,15 @@ export class DiscordTicketSupport {
     this.#newChannels.set(channel.id, {});
   }
 
-  private async admitNewChannel(message: TicketCustomerMessage): Promise<void> {
-    const candidate = this.#newChannels.get(message.channelId);
-    if (!candidate || !message.guildId || message.guildId !== this.#shadow?.autoAdmitGuildId ||
-        !this.inAutoAdmitCategory(message.channel?.parentId)) return;
-    candidate.pending ??= this.enableChannel(message.guildId, message.channelId).then(async () => {
-      if (this.#newChannels.get(message.channelId) !== candidate) {
-        await this.retireChannel(message.channelId);
+  private async admitNewChannel(guildId: string | null, channelId: string, parentId?: string | null): Promise<void> {
+    const candidate = this.#newChannels.get(channelId);
+    if (!candidate || !guildId || guildId !== this.#shadow?.autoAdmitGuildId || !this.inAutoAdmitCategory(parentId)) return;
+    candidate.pending ??= this.enableChannel(guildId, channelId).then(async () => {
+      if (this.#newChannels.get(channelId) !== candidate) {
+        await this.retireChannel(channelId);
         return;
       }
-      this.#newChannels.delete(message.channelId);
+      this.#newChannels.delete(channelId);
     }).catch((error: unknown) => {
       // A ticket row may not exist yet. Allow a later message to retry.
       delete candidate.pending;
@@ -189,7 +254,7 @@ export class DiscordTicketSupport {
 
   async receive(message: TicketCustomerMessage): Promise<ReceiveResult> {
     if (message.author.bot || !isCanonicalDiscordSnowflake(message.author.id)) return "ignored";
-    if (this.#newChannels.has(message.channelId)) await this.admitNewChannel(message);
+    if (this.#newChannels.has(message.channelId)) await this.admitNewChannel(message.guildId, message.channelId, message.channel?.parentId);
     const lease = this.#leases.get(message.channelId);
     if (!lease) return this.review(message);
     if (message.guildId !== lease.scope.guildId || lease.retired) return "ignored";
@@ -216,13 +281,7 @@ export class DiscordTicketSupport {
     const logDraft = (outcome: "drafted" | "silenced" | "failed" | "pending",
       details = { stage, error: errorMessage }, reviewerId?: string) => {
       if (!shadow) return;
-      const line = JSON.stringify({
-        event: "shadow_draft", channelId: lease.scope.channelId, outcome, ...details, reviewerId
-      });
-      try {
-        if (outcome === "failed") console.error(line);
-        else console.log(line);
-      } catch { /* 日誌寫入失敗時仍繼續處理客服單。 */ }
+      logShadowDraft(lease.scope.channelId, outcome, details.stage, details.error, reviewerId);
     };
     const reportFailure: ReportShadowDraftFailure = (failedStage, error, reviewerId) => {
       if (reviewerId) {
@@ -276,33 +335,14 @@ export class DiscordTicketSupport {
           response.reply.includes(ticketToken)) throw new TicketBridgeError();
       this.record("agent_turn", lease.abort.signal.aborted ? "denied" : "success");
       if (shadow) {
-        const draftSnapshot = snapshot;
-        const assertCurrent = async () => {
-          await this.assertDraftCurrent(lease, draftSnapshot);
-          this.#shadow?.assertDeliveryCurrent?.(ticketToken);
-        };
         const id = randomUUID();
         stage = "assertCurrent";
         // Report the current stage even if delivery never settles.
         const pendingLog = setTimeout(() => logDraft("pending"), SHADOW_DRAFT_PENDING_LOG_MS).unref();
         try {
-          await assertCurrent();
-          stage = "openThread";
-          lease.thread ??= await shadow.openThread(lease.scope, reportFailure);
-          stage = "publish";
-          const discard = await lease.thread.publish(id, response.reply, assertCurrent, reportFailure);
-          stage = "assertPublished";
-          try { await assertCurrent(); }
-          catch (error) {
-            stage = "publish.discard";
-            await discard();
-            stage = "assertPublished";
-            errorMessage = safeTicketError(error) ?? "客服單狀態已變更，草稿失效";
-            return "silenced" as const;
-          }
-          lease.drafts.set(id, { snapshot, discard });
-          stage = "publish";
-          return "drafted" as const;
+          const sent = await this.deliverDraft(shadow, lease, snapshot, ticketToken, id, response.reply, reportFailure,
+            nextStage => { stage = nextStage; });
+          return sent ? "drafted" as const : "silenced" as const;
         } catch (error) {
           if (lease.abort.signal.aborted) {
             errorMessage ??= stage === "assertCurrent" ? "草稿的發佈資格已撤銷" : safeTicketError(error) ?? `${stage} 階段失敗`;

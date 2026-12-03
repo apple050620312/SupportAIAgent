@@ -53,6 +53,14 @@ function currentRecord(rows: readonly ProposalRecord[], id: string): ProposalRec
   return rows.findLast(row => row.proposal.id === id);
 }
 
+function proposalFromSource(rows: readonly ProposalRecord[], source: TeachingSource): ProposalRecord | undefined {
+  const record = rows.findLast(row => row.proposal.source.messageId === source.messageId);
+  if (record && (record.proposal.source.actor.userId !== source.actor.userId || record.proposal.source.text !== source.text)) {
+    throw new TeachingError("conflict");
+  }
+  return record;
+}
+
 function appliedRecords(rows: readonly ProposalRecord[]): (ProposalRecord & { publication: TeachingRelease })[] {
   return rows.filter((row): row is ProposalRecord & { publication: TeachingRelease } => row.status === "applied" && !!row.publication);
 }
@@ -80,6 +88,11 @@ export class TeachingService {
     this.policy.assertTeaching(source);
     const articles = await this.corpus.articles(activeRelease(await this.journal.read()));
     return articles.flatMap(article => reviewedSections(article.source, article.content));
+  }
+
+  async proposalForSource(source: TeachingSource): Promise<ProposalRecord | undefined> {
+    this.policy.assertTeaching(source);
+    return proposalFromSource(await this.journal.read(), source);
   }
 
   async propose(source: TeachingSource, edit: SectionEdit): Promise<ProposalRecord> {
@@ -123,11 +136,8 @@ export class TeachingService {
   private async create(source: TeachingSource, draft: (rows: readonly ProposalRecord[]) => Promise<TeachingProposal>) {
     for (;;) {
       const rows = await this.journal.read();
-      const duplicate = rows.findLast(row => row.proposal.source.messageId === source.messageId);
-      if (duplicate) {
-        if (duplicate.proposal.source.actor.userId !== source.actor.userId || duplicate.proposal.source.text !== source.text) throw new TeachingError("conflict");
-        return duplicate;
-      }
+      const duplicate = proposalFromSource(rows, source);
+      if (duplicate) return duplicate;
       const record = { proposal: await draft(rows), status: "pending" } as const;
       if (await this.journal.append(rows.length, record)) return record;
     }

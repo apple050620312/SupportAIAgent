@@ -13,6 +13,7 @@ import { AdminRelayService, type RelayRecord } from "../../apps/support-core/dis
 import { TeachingService, type ProposalRecord } from "../../apps/support-core/dist/src/services/teaching-service.js";
 import { DiscordManagementAdapter, type ProposeTeachingEdit } from "../lib/discord-management.js";
 import { loadManagementDiscordConfig } from "../lib/discord-management-setup.js";
+import * as managementSetup from "../lib/discord-management-setup.js";
 import {
   ADMIN_ANSWER_INPUT_ID, adminAnswerModal, escalationPayload, proposalPayload, relayDraftPayload, type ManagementPayload
 } from "../lib/discord-management-payloads.js";
@@ -119,7 +120,9 @@ it("attaches both adapters to one login with the combined intents", async () => 
   const { login, fetchChannel } = mockGatewayReady(env);
   const logger = vi.spyOn(console, "log").mockImplementation(() => undefined);
   const closeObserver = vi.fn().mockResolvedValue(undefined);
-  const attachObserver = vi.spyOn(observerRuntime, "attachTicketObserver").mockResolvedValue(closeObserver);
+  const publishRelayDraft = vi.fn().mockResolvedValue(undefined);
+  const attachObserver = vi.spyOn(observerRuntime, "attachTicketObserver").mockResolvedValue({ close: closeObserver, publishRelayDraft });
+  const prepare = vi.spyOn(managementSetup, "prepareDiscordManagement");
   const escalation = vi.spyOn(DiscordManagementAdapter.prototype, "postEscalation").mockImplementation(() => Promise.reject(new Error("測試轉介")));
 
   const close = await startDiscordManagement(env);
@@ -141,6 +144,9 @@ it("attaches both adapters to one login with the combined intents", async () => 
     expect(escalation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       id: env.TEACHING_DISCORD_CHANNEL_ID, guildId: env.TEACHING_DISCORD_GUILD_ID
     }), ticket, "問題", "唯讀查詢");
+    const relayId = randomUUID();
+    await prepare.mock.calls[0]![2]!(ticket, relayId, "客服草稿");
+    expect(publishRelayDraft).toHaveBeenCalledExactlyOnceWith(ticket, relayId, "客服草稿");
     expect(logger).toHaveBeenCalledWith(expect.stringContaining(`管理頻道 ${env.TEACHING_DISCORD_CHANNEL_ID} 可存取`));
   } finally {
     await close();
@@ -299,6 +305,111 @@ it("只在設定的客服伺服器接受轉介，並在並行請求與重啟後�
     expect(sent.components[1]?.content).toBe("備份會保留多久？");
     expect(sent.components[2]?.content).toContain(opened.id);
     expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ event: "shadow_relay", channelId: ticket.channelId, outcome: "opened", relayId: opened.id }));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it.each([
+  { label: "通用答覆經擁有者批准才發布", decision: "ap" },
+  { label: "擁有者拒絕通用答覆時不發布", decision: "de" },
+  { label: "個案答覆只用於客服草稿", decision: null }
+])("$label", async ({ decision }) => {
+  const root = await mkdtemp(join(tmpdir(), "shadow-relay-teaching-"));
+  try {
+    const seed = "# 備份\n\n> Review: approved\n\n## 保留期限\n\n請向客服確認。\n";
+    await writeFile(join(root, "backup.md"), seed);
+    const env = deployment();
+    const config = loadManagementDiscordConfig(env);
+    const { guildId, channelId, ownerUserId } = config;
+    const actorId = env.TEACHING_DISCORD_STAFF_USER_IDS;
+    const policy = new ManagementPolicy(config);
+    const teachingLog = new FileWorkflowJournal<ProposalRecord>(root, "teaching");
+    const relayLog = new FileWorkflowJournal<RelayRecord>(root, "relay");
+    const embed = vi.fn((texts: readonly string[]) => Promise.resolve(texts.map(() => [1, 1])));
+    const corpus = new FileTeachingCorpus(root, join(root, "index"), { model: "測試模型", embed });
+    const teaching = new TeachingService(policy, teachingLog, corpus);
+    const ticket = { guildId: snowflake(), channelId: snowflake() };
+    const question = "我的備份會保留多久？";
+    const answer = decision ? "所有方案的備份都保留七天。" : "這筆備份已延長到下週二。";
+    const draft = decision ? "您的方案提供七天的備份保留期。" : "您的這筆備份將保留到下週二。";
+    const reusablePolicy = "各方案的備份保留期限為七天。";
+    const judgeReusability = vi.fn().mockResolvedValue(decision ? reusablePolicy : null);
+    const publishDraft = vi.fn().mockResolvedValue(undefined);
+    const polish = vi.fn().mockResolvedValue(draft);
+    const suggest = vi.fn<ProposeTeachingEdit>((_text, [section]) => Promise.resolve(section ? { ...section, replacement: reusablePolicy } : null));
+    const adapter = new DiscordManagementAdapter(policy, config.adminRoleId, teaching,
+      new AdminRelayService(policy, relayLog, polish, undefined, ticket.guildId), suggest, undefined, { judgeReusability, publishDraft });
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const botId = snowflake();
+    const sent = [{ id: snowflake(), author: { id: botId }, attachments: new Map() },
+      { id: snowflake(), author: { id: botId }, attachments: new Map() }];
+    const send = vi.fn<(payload: ManagementPayload) => Promise<(typeof sent)[number]>>()
+      .mockResolvedValueOnce(sent[0]!).mockResolvedValueOnce(sent[1]!);
+    const channel = { id: channelId, guildId, type: ChannelType.GuildText, send };
+    const interact = (userId: string, customId: string, from: (typeof sent)[number], modal = false) => ({
+      guildId, channelId, customId, user: { id: userId }, member: { roles: [] }, client: { user: { id: botId } },
+      message: { ...from, channel }, inGuild: () => true, isButton: () => !modal, isModalSubmit: () => modal, isFromMessage: () => true,
+      deferUpdate: vi.fn(), reply: vi.fn(), editReply: vi.fn(), followUp: vi.fn(), showModal: vi.fn(),
+      fields: { getTextInputValue: () => answer }
+    });
+    const relay = await adapter.postEscalation(channel as unknown as TextChannel, ticket, question, "已查詢知識庫");
+    const submit = () => interact(actorId, `kb:an:${relay.id}`, sent[0]!, true);
+    const first = submit();
+    await Promise.all([first, submit()].map(input => adapter.handleInteraction(input as unknown as Interaction)));
+    expect(first.followUp).toHaveBeenCalledOnce();
+    expect(polish).toHaveBeenCalledExactlyOnceWith({ question, answer });
+    expect(judgeReusability).toHaveBeenCalledExactlyOnceWith({ question, answer });
+    expect(publishDraft).toHaveBeenCalledExactlyOnceWith(ticket, relay.id, draft);
+    expect((await relayLog.read()).at(-1)?.shadow).toMatchObject({
+      draftPublished: true, standingPolicy: decision ? reusablePolicy : null, outcome: { staffUserId: actorId }
+    });
+    for (const outcome of ["opened", "answered", "drafted"]) {
+      expect(log).toHaveBeenCalledWith(JSON.stringify({ event: "shadow_relay", channelId: ticket.channelId, outcome, relayId: relay.id }));
+    }
+    expect(embed).not.toHaveBeenCalled();
+    expect((await corpus.articles(undefined))[0]?.content).toBe(seed);
+
+    const pending = (await teachingLog.read()).at(-1);
+    if (!decision) {
+      expect(pending).toBeUndefined();
+      expect(suggest).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledOnce();
+      return;
+    }
+    expect(suggest).toHaveBeenCalledOnce();
+    expect(suggest.mock.calls[0]![0]).toBe(`教學：${reusablePolicy}`);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(pending?.status).toBe("pending");
+    expect(pending?.proposal.source.relay).toEqual({ id: relay.id, ticketChannelId: ticket.channelId });
+    expect(pending?.binding?.messageId).toBe(sent[1]!.id);
+    const proposalId = pending!.proposal.id;
+    expect(log).toHaveBeenCalledWith(JSON.stringify({ event: "shadow_relay", channelId: ticket.channelId,
+      outcome: "proposed", relayId: relay.id, proposalId }));
+
+    const staffClick = interact(actorId, `kb:ap:${proposalId}`, sent[1]!);
+    await adapter.handleInteraction(staffClick as unknown as Interaction);
+    expect(staffClick.reply).toHaveBeenCalledOnce();
+    expect((await teachingLog.read()).at(-1)?.status).toBe("pending");
+    expect(embed).not.toHaveBeenCalled();
+
+    const ownerClick = interact(ownerUserId, `kb:${decision}:${proposalId}`, sent[1]!);
+    await adapter.handleInteraction(ownerClick as unknown as Interaction);
+    const decided = (await teachingLog.read()).at(-1);
+    const learned = JSON.stringify({ event: "shadow_relay", channelId: ticket.channelId, outcome: "learned", relayId: relay.id, proposalId });
+    if (decision === "ap") {
+      expect(decided?.status).toBe("applied");
+      expect(decided?.publication).toBeDefined();
+      expect(embed).toHaveBeenCalled();
+      expect((await corpus.articles(decided?.publication))[0]?.content).toContain(reusablePolicy);
+      expect(log).toHaveBeenCalledWith(learned);
+    } else {
+      expect(decided?.status).toBe("declined");
+      expect(decided?.publication).toBeUndefined();
+      expect(embed).not.toHaveBeenCalled();
+      expect((await corpus.articles(undefined))[0]?.content).toBe(seed);
+      expect(log).not.toHaveBeenCalledWith(learned);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

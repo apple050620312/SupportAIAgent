@@ -12,6 +12,13 @@ interface StaffEntry {
   readonly at: string;
 }
 
+interface ShadowRelay {
+  readonly checks: string;
+  readonly draftPublished?: true;
+  readonly standingPolicy?: string | null;
+  readonly outcome?: StaffEntry;
+}
+
 export interface RelayRecord {
   readonly id: string;
   readonly ticket: RelayTicket;
@@ -21,7 +28,7 @@ export interface RelayRecord {
   readonly answer?: StaffEntry;
   readonly draft?: { readonly text: string; readonly at: string };
   readonly outcome?: StaffEntry;
-  readonly shadow?: { readonly checks: string; readonly outcome?: StaffEntry };
+  readonly shadow?: ShadowRelay;
 }
 
 function bounded(text: string, limit: number): string {
@@ -103,16 +110,36 @@ export class AdminRelayService {
     return this.update(record.id, current => current.draft ? current : { ...current, draft: { text, at: this.now().toISOString() } });
   }
 
-  async recordOutcome(actor: ManagementActor, id: string, text: string): Promise<RelayRecord> {
+  async recordShadowProgress(actor: ManagementActor, id: string,
+    progress: { draftPublished: true } | { standingPolicy: string | null }): Promise<RelayRecord> {
+    this.policy.assertStaff(actor);
+    return this.update(id, record => {
+      const shadow = record.shadow;
+      if (!shadow || !record.draft || record.answer?.staffUserId !== actor.userId) throw new TeachingError("forbidden");
+      if ("draftPublished" in progress) {
+        return shadow.draftPublished ? record : { ...record, shadow: { ...shadow, draftPublished: true } };
+      }
+      if (!shadow.draftPublished) throw new TeachingError("conflict");
+      if (shadow.standingPolicy !== undefined) return record;
+      const standingPolicy = progress.standingPolicy === null ? null : bounded(progress.standingPolicy, 3_900);
+      return { ...record, shadow: { ...shadow, standingPolicy } };
+    });
+  }
+
+  async recordOutcome(actor: ManagementActor, id: string, text: string, kind: "manual" | "shadow" = "manual"): Promise<RelayRecord> {
     this.policy.assertStaff(actor);
     const outcome = this.staffEntry(actor, text);
     return this.update(id, record => {
       if (!record.draft) throw new TeachingError("conflict");
-      if (record.outcome) {
-        if (record.outcome.staffUserId !== actor.userId || record.outcome.text !== text) throw new TeachingError("conflict");
+      const shadow = kind === "shadow" ? record.shadow : undefined;
+      if (kind === "shadow" && (!shadow?.draftPublished || shadow.standingPolicy === undefined ||
+          record.answer?.staffUserId !== actor.userId)) throw new TeachingError("conflict");
+      const previous = shadow ? shadow.outcome : record.outcome;
+      if (previous) {
+        if (previous.staffUserId !== actor.userId || previous.text !== text) throw new TeachingError("conflict");
         return record;
       }
-      return { ...record, outcome };
+      return shadow ? { ...record, shadow: { ...shadow, outcome } } : { ...record, outcome };
     });
   }
 
