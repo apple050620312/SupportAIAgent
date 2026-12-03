@@ -6,12 +6,11 @@ import { HostingToolContracts, isCanonicalDiscordSnowflake, type HostingService,
 import { DiscordTicketSupport, sameTicket, TicketBridge, TicketBridgeError, type TicketCustomerMessage, type TicketStore } from "@support-ai-agent/ticket-bridge";
 import { buildApp } from "../../apps/support-core/dist/src/app.js";
 import type { SupportKnowledgeService } from "../../apps/support-core/dist/src/services/support-knowledge-service.js";
-import { discordStaffRoleMembers, openDiscordShadowThread } from "./discord-shadow.js";
+import { discordStaffRoleMembers, openDiscordShadowThread, TICKET_STAFF_ROLE_ID } from "./discord-shadow.js";
 import { createShadowVerdictRecorder } from "./shadow-verdict-log.js";
 import { OBSERVER_BOT_ID, TICKET_BOT_ID, type prepareTicketObserver } from "./ticket-support-setup.js";
 
 const OPENING_WINDOW_MS = 30_000;
-const TICKET_STAFF_ROLE_ID = "1211252450066169948";
 const openerTitle = /^(?:🎫．一般客服|💰．帳務支援|🔔．售後服務) - \S/u;
 const closedTitle = "🔒．客服單已關閉";
 

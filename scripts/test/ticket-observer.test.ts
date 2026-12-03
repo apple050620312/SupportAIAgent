@@ -8,6 +8,7 @@ import { ChannelType, DiscordAPIError, Events, PermissionFlagsBits, RESTJSONErro
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MarkdownKnowledgeProvider } from "../../apps/support-core/dist/src/adapters/markdown-knowledge-provider.js";
 import { SupportKnowledgeService } from "../../apps/support-core/dist/src/services/support-knowledge-service.js";
+import { TICKET_STAFF_ROLE_ID } from "../lib/discord-shadow.js";
 import { attachTicketObserverEvents, createTicketObserver, type TicketObserverEvents } from "../lib/ticket-observer.js";
 import { OBSERVER_BOT_ID, TICKET_BOT_ID, prepareTicketObserver } from "../lib/ticket-support-setup.js";
 import { mockCall, mockText } from "../lib/vercel-agent-demo.js";
@@ -21,13 +22,12 @@ const staffId = "100000000000000006";
 const roleId = "100000000000000007";
 const guestId = "100000000000000008";
 const secondStaffId = "100000000000000010";
-const ticketStaffRoleId = "1211252450066169948";
 const uuid = "00000000-0000-4000-8000-000000000001";
 const question = "What is my server status?";
 const documentation = "Check the server status in the panel and refresh the status display.";
 const draft = `The server is running. ${documentation} [P1]`;
 const environment = {
-  TEST_TICKET_GUILD_ID: guildId, SHADOW_AUTO_ADMIT_CATEGORY_IDS: categoryId, TICKET_STAFF_ROLE_IDS: roleId,
+  TEST_TICKET_GUILD_ID: guildId, SHADOW_AUTO_ADMIT_CATEGORY_IDS: categoryId, TICKET_STAFF_ROLE_IDS: `${roleId},${TICKET_STAFF_ROLE_ID}`,
   TICKET_SUPPORT_ACK: "I_HAVE_AUTHORIZATION", GETCLIENTID_REVIEW_ACK: "I_HAVE_REVIEWED_IDENTITY_CONTRACT",
   PTERODACTYL_EXTERNAL_ID_ACK: "WHMCS_SERVICE_ID", TICKET_CONTEXT_KEY: "synthetic-offline-observer-context-key",
   WHMCS_BASE_URL: "https://whmcs.example.invalid", WHMCS_API_IDENTIFIER: "synthetic-identifier", WHMCS_API_SECRET: "synthetic-secret",
@@ -48,7 +48,7 @@ function captureLog(method: "log" | "error") {
 }
 
 function member(id: string, staff = false) {
-  return { id, user: { bot: false }, roles: { cache: new Map(staff ? [[roleId, true]] : []) } };
+  return { id, user: { bot: false }, roles: { cache: new Map(staff ? [[TICKET_STAFF_ROLE_ID, true]] : []) } };
 }
 
 function requestUrl(input: Parameters<typeof fetch>[0]) {
@@ -97,15 +97,15 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
     }
     return Promise.reject(new Error("Unexpected mock provider read"));
   });
-  const invited = new Set([OBSERVER_BOT_ID]);
   const deleteMessage = vi.fn().mockResolvedValue(undefined);
+  const tempMessage = { edit: vi.fn().mockResolvedValue(undefined), delete: vi.fn() };
+  const sendDraft = vi.fn<(message: { content: string }) => Promise<{ delete: typeof deleteMessage }>>()
+    .mockResolvedValue({ delete: deleteMessage });
   const thread = {
     id: threadId, guildId, type: ChannelType.PrivateThread, parentId: channelId, invitable: false, ownerId: OBSERVER_BOT_ID,
-    members: {
-      add: vi.fn((id: string) => { invited.add(id); return Promise.resolve(); }),
-      fetch: vi.fn(() => Promise.resolve(invited))
-    },
-    send: vi.fn<(message: { content: string }) => Promise<{ delete: typeof deleteMessage }>>().mockResolvedValue({ delete: deleteMessage }),
+    members: { fetch: vi.fn<() => Promise<Set<string>>>().mockResolvedValue(new Set([OBSERVER_BOT_ID, staffId])) },
+    send: vi.fn((message: string | { content: string }) =>
+      typeof message === "string" ? Promise.resolve(tempMessage) : sendDraft(message)),
     delete: vi.fn()
   };
   const reviewers = new Map([[staffId, member(staffId, true)]]);
@@ -182,7 +182,7 @@ async function fixture(options: { model?: MockLanguageModelV4; linked?: boolean;
   const historyPath = join(root, "history", createHash("sha256").update(JSON.stringify([guildId, channelId, customerId])).digest("hex") + ".json");
   const startedPath = join(root, "started", channelId);
   return { observer, setup, providerFetch, model, gateway, parent, thread, directory, readBacklog, message, opener, closure, reportFailure,
-    deleteMessage, reviewerPermissions,
+    deleteMessage, reviewerPermissions, sendDraft, tempMessage,
     setReviewer: (staff: boolean, id = staffId) => { reviewers.set(id, member(id, staff)); },
     async history(): Promise<unknown> { return JSON.parse(await readFile(historyPath, "utf8")); },
     started: () => readFile(startedPath, "utf8"),
@@ -221,13 +221,13 @@ describe("ticket shadow observer", () => {
     f.gateway.emit(Events.MessageCreate, f.message({ id: customerId, bot: false }, question));
     await expect(receive.mock.results[0]?.value).resolves.toBe("drafted");
     expect(f.readBacklog).not.toHaveBeenCalled();
-    expect(f.thread.send).toHaveBeenCalledOnce();
+    expect(f.sendDraft).toHaveBeenCalledOnce();
     expect(f.providerFetch.mock.calls.some(([, init]) => (init?.body as URLSearchParams | undefined)?.get("action") === "GetClientsProducts")).toBe(true);
     expect(f.providerFetch.mock.calls.map(([url]) => requestUrl(url).href)).toContain(`${environment.PTERODACTYL_BASE_URL}/api/application/servers/external/41`);
     expect(f.parent.send).not.toHaveBeenCalled();
     expect(f.parent.threads.create).toHaveBeenCalledExactlyOnceWith({ name: "Support draft review", type: ChannelType.PrivateThread, invitable: false });
-    expect(f.thread.members.add).toHaveBeenCalledExactlyOnceWith(staffId);
-    const payload = f.thread.send.mock.calls[0]![0];
+    expect(f.tempMessage.edit).toHaveBeenCalledExactlyOnceWith(`<@&${TICKET_STAFF_ROLE_ID}>`);
+    const payload = f.sendDraft.mock.calls[0]![0];
     expect(payload).toMatchObject({ allowedMentions: { parse: [], repliedUser: false } });
     expect(payload.content).toContain(documentation);
     expect(payload.content).toContain("running");
@@ -238,6 +238,7 @@ describe("ticket shadow observer", () => {
     expect(f.reportFailure).not.toHaveBeenCalled();
     expect(log.mock.calls).toEqual([
       [JSON.stringify({ event: "shadow_admission", channelId, openerId: customerId, source: "embed", outcome: "admitted" })],
+      [JSON.stringify({ event: "shadow_draft", channelId, outcome: "succeeded", stage: "openThread.roleMention" })],
       [JSON.stringify({ event: "shadow_draft", channelId, outcome: "drafted", stage: "publish" })]
     ]);
   });
@@ -260,7 +261,7 @@ describe("ticket shadow observer", () => {
     expect(f.directory.fetch).not.toHaveBeenCalled();
     expect(f.providerFetch).not.toHaveBeenCalled();
     expect(f.parent.threads.create).not.toHaveBeenCalled();
-    expect(f.thread.send).not.toHaveBeenCalled();
+    expect(f.sendDraft).not.toHaveBeenCalled();
     expect(f.parent.send).not.toHaveBeenCalled();
   });
 
@@ -269,7 +270,7 @@ describe("ticket shadow observer", () => {
     const log = captureLog("log");
     const f = await fixture({ allowlist: source === "pinned admission" });
     const staffOpener = member(customerId);
-    staffOpener.roles.cache.set(ticketStaffRoleId, true);
+    staffOpener.roles.cache.set(TICKET_STAFF_ROLE_ID, true);
     f.directory.fetch.mockResolvedValueOnce(staffOpener);
     const opening = f.opener();
     const message = f.message({ id: customerId, bot: false }, question);
@@ -307,8 +308,8 @@ describe("ticket shadow observer", () => {
     expect(f.parent.threads.create).toHaveBeenCalledExactlyOnceWith({
       name: "Support draft review", type: ChannelType.PrivateThread, invitable: false
     });
-    expect(f.thread.members.add).toHaveBeenCalledExactlyOnceWith(staffId);
-    expect(f.thread.send).toHaveBeenCalledTimes(2);
+    expect(f.tempMessage.edit).toHaveBeenCalledExactlyOnceWith(`<@&${TICKET_STAFF_ROLE_ID}>`);
+    expect(f.sendDraft).toHaveBeenCalledTimes(2);
     expect(f.deleteMessage).not.toHaveBeenCalled();
     expect(f.parent.send).not.toHaveBeenCalled();
     expect(await f.history()).toMatchObject([
@@ -322,11 +323,11 @@ describe("ticket shadow observer", () => {
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
-    const id = /^Draft ([0-9a-f-]+)/.exec(f.thread.send.mock.calls[0]![0].content)![1]!;
+    const id = /^Draft ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
 
     await expect(f.observer.receive(f.message({ id: staffId, bot: false }, "I am looking into this."))).resolves.toBe("ignored");
     expect(f.model.doGenerateCalls).toHaveLength(3);
-    expect(f.thread.send).toHaveBeenCalledOnce();
+    expect(f.sendDraft).toHaveBeenCalledOnce();
     expect(f.deleteMessage).not.toHaveBeenCalled();
     await expect(f.observer.receive(f.message({ id: staffId, bot: false }, `!draft ${id} accept`, f.thread))).resolves.toBe("reviewed");
     expect(f.parent.send).not.toHaveBeenCalled();
@@ -344,7 +345,7 @@ describe("ticket shadow observer", () => {
     await expect(f.observer.scanExisting(f.parent)).resolves.toBe(false);
     await expect(f.observer.receive(latest)).resolves.toBe("ignored");
     expect(f.readBacklog).toHaveBeenCalledOnce();
-    expect(f.thread.send).toHaveBeenCalledOnce();
+    expect(f.sendDraft).toHaveBeenCalledOnce();
     expect(f.parent.send).not.toHaveBeenCalled();
     expect(await f.history()).toMatchObject([{ role: "user", content: question }, { role: "assistant" }]);
     await expect(f.started()).resolves.toBe("");
@@ -416,7 +417,7 @@ describe("ticket shadow observer", () => {
 
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
     expect(f.readBacklog).toHaveBeenCalledOnce();
-    expect(f.thread.send).toHaveBeenCalledOnce();
+    expect(f.sendDraft).toHaveBeenCalledOnce();
     expect(f.parent.send).not.toHaveBeenCalled();
   });
 
@@ -431,7 +432,7 @@ describe("ticket shadow observer", () => {
     ])).resolves.toEqual([true, "ignored", false]);
     expect(f.model.doGenerateCalls).toHaveLength(3);
     expect(f.readBacklog).toHaveBeenCalledOnce();
-    expect(f.thread.send).toHaveBeenCalledOnce();
+    expect(f.sendDraft).toHaveBeenCalledOnce();
   });
 
   it("suppresses startup replay when staff replies during the history read and drafts the next customer message", async () => {
@@ -449,7 +450,7 @@ describe("ticket shadow observer", () => {
     expect(f.parent.threads.create).not.toHaveBeenCalled();
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
     expect(f.readBacklog).toHaveBeenCalledOnce();
-    expect(f.thread.send).toHaveBeenCalledOnce();
+    expect(f.sendDraft).toHaveBeenCalledOnce();
   });
 
   it("keeps a ticket retired when its closure arrives during opener verification", async () => {
@@ -478,7 +479,7 @@ describe("ticket shadow observer", () => {
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
-    const id = /^Draft ([0-9a-f-]+)/.exec(f.thread.send.mock.calls[0]![0].content)![1]!;
+    const id = /^Draft ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
 
     if (cause === "closure embed") await f.observer.receive(f.closure());
     if (cause === "channel deletion") await f.observer.channelDeleted(channelId);
@@ -491,7 +492,7 @@ describe("ticket shadow observer", () => {
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, "Any update?"))).resolves.toBe("ignored");
     await expect(f.observer.receive(f.message({ id: staffId, bot: false }, `!draft ${id} accept`, f.thread))).resolves.toBe("ignored");
     expect(f.deleteMessage).toHaveBeenCalledOnce();
-    expect(f.thread.send).toHaveBeenCalledOnce();
+    expect(f.sendDraft).toHaveBeenCalledOnce();
     expect(f.parent.send).not.toHaveBeenCalled();
   });
 
@@ -500,7 +501,7 @@ describe("ticket shadow observer", () => {
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
-    const id = /^Draft ([0-9a-f-]+)/.exec(f.thread.send.mock.calls[0]![0].content)![1]!;
+    const id = /^Draft ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
     const review = f.message({ id: staffId, bot: false }, `!draft ${id} edit Staff replacement`, f.thread);
     f.setReviewer(false);
     await expect(f.observer.receive(review)).resolves.toBe("ignored");
@@ -545,7 +546,7 @@ describe("ticket shadow observer", () => {
       summary: "Synthetic handoff", reason: "Test", attemptedSteps: []
     } })).statusCode).toBe(403);
     expect(f.panelCalls()).toEqual([]);
-    expect(f.thread.send.mock.calls[0]![0].content).not.toContain("running");
+    expect(f.sendDraft.mock.calls[0]![0].content).not.toContain("running");
     expect(f.parent.send).not.toHaveBeenCalled();
   });
 
@@ -557,7 +558,7 @@ describe("ticket shadow observer", () => {
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, "How do I check server status in the panel?"))).resolves.toBe("drafted");
-    expect(f.thread.send.mock.calls[0]![0].content).toContain(documentation);
+    expect(f.sendDraft.mock.calls[0]![0].content).toContain(documentation);
     expect(f.panelCalls()).toEqual([]);
     expect(f.providerFetch).toHaveBeenCalledOnce();
   });
@@ -567,7 +568,7 @@ describe("ticket shadow observer", () => {
     await expect(f.observer.admitExisting(f.parent, [f.opener()])).resolves.toBe(true);
     const message = f.message({ id: customerId, bot: false }, question);
     await expect(f.observer.receive(message)).resolves.toBe("drafted");
-    const id = /^Draft ([0-9a-f-]+)/.exec(f.thread.send.mock.calls[0]![0].content)![1]!;
+    const id = /^Draft ([0-9a-f-]+)/.exec(f.sendDraft.mock.calls[0]![0].content)![1]!;
     if (cause === "closure") {
       f.parent.permissionOverwrites.cache.clear();
       await f.observer.channelUpdated(f.parent);
@@ -580,7 +581,7 @@ describe("ticket shadow observer", () => {
     await expect(f.verdicts()).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it("logs pending delivery for two saved handoff replies like 8206 while reviewer lookup waits", async () => {
+  it("兩次轉人工回覆儲存後，查詢討論串成員逾時時會記錄待發佈狀態", async () => {
     const log = captureLog("log");
     const error = captureLog("error");
     const search = mockCall("search_support_knowledge", { query: "VPS network outage" });
@@ -595,10 +596,11 @@ describe("ticket shadow observer", () => {
     const prompt = "VPS 外部網路不通，網卡和預設路由正常。";
     const message = f.message({ id: customerId, bot: false }, prompt);
     const history = [];
+    f.directory.list.mockResolvedValue(new Map());
     for (let turn = 0; turn < 2; turn++) {
       const listingStarted = Promise.withResolvers<void>();
-      const reviewers = Promise.withResolvers<Awaited<ReturnType<typeof f.directory.list>>>();
-      f.directory.list.mockImplementationOnce(() => {
+      const reviewers = Promise.withResolvers<Set<string>>();
+      f.thread.members.fetch.mockImplementationOnce(() => {
         listingStarted.resolve();
         return reviewers.promise;
       });
@@ -609,15 +611,15 @@ describe("ticket shadow observer", () => {
         history.push({ role: "user", content: prompt },
           { role: "assistant", content: "我不知道，現有資料不足以確認答案，需要人工客服協助。" });
         expect(await f.history()).toEqual(history);
-        expect(f.parent.threads.create).not.toHaveBeenCalled();
+        expect(f.parent.threads.create).toHaveBeenCalledOnce();
         await vi.advanceTimersByTimeAsync(30_000);
-        expect(log).toHaveBeenCalledTimes(turn + 1);
+        expect(log).toHaveBeenCalledTimes(turn + 2);
         expect(log).toHaveBeenLastCalledWith(JSON.stringify({
-          event: "shadow_draft", channelId, outcome: "pending", stage: "openThread"
+          event: "shadow_draft", channelId, outcome: "pending", stage: "publish"
         }));
         expect(error).toHaveBeenCalledTimes(turn);
       } finally {
-        reviewers.resolve(new Map());
+        reviewers.resolve(new Set());
         await failed;
       }
     }
@@ -625,100 +627,95 @@ describe("ticket shadow observer", () => {
     expect(f.parent.send).not.toHaveBeenCalled();
   });
 
-  it("logs when the thread cannot be opened because there are no eligible reviewers", async () => {
+  it("客服身分組名單與討論串皆無客服人員時，記錄頻道 ID 並保留討論串", async () => {
     const log = captureLog("error");
     const f = await fixture({ allowlist: true });
     await f.observer.admitExisting(f.parent, [f.opener()]);
     f.setReviewer(false);
+    f.thread.members.fetch.mockResolvedValue(new Set());
 
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow("Private draft thread unavailable");
-    expect(f.parent.threads.create).not.toHaveBeenCalled();
+    expect(f.parent.threads.create).toHaveBeenCalledOnce();
+    expect(f.thread.delete).not.toHaveBeenCalled();
+    expect(f.tempMessage.delete).not.toHaveBeenCalled();
+    expect(f.sendDraft).not.toHaveBeenCalled();
     expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
-      event: "shadow_draft", channelId, outcome: "failed", stage: "openThread.reviewers", error: "No eligible staff reviewers found"
+      event: "shadow_draft", channelId, outcome: "failed", stage: "publish.reviewers",
+      error: "沒有具備檢視權限的客服人員加入私人審閱討論串"
     }));
   });
 
-  it("logs a 50001 reviewer invite and delivers the draft to the remaining reviewer", async () => {
+  it("身分組提及編輯失敗時記錄安全的錯誤資訊，依實際成員決定是否發佈", async () => {
     const error = captureLog("error");
-    const log = captureLog("log");
     const f = await fixture({ allowlist: true });
     await f.observer.admitExisting(f.parent, [f.opener()]);
-    log.mockClear();
-    f.setReviewer(true, secondStaffId);
-    f.reviewerPermissions.set(secondStaffId, new Set([PermissionFlagsBits.ViewChannel]));
-    const code = RESTJSONErrorCodes.MissingAccess;
-    const failure = new DiscordAPIError({ code, message: `Synthetic error containing ${customerId} and ${question}` }, code, 403,
-      "PUT", `https://discord.example.invalid/channels/${threadId}/thread-members/${staffId}`,
-      { body: undefined, files: undefined });
-    f.thread.members.add.mockRejectedValueOnce(failure);
+    const code = RESTJSONErrorCodes.MissingPermissions;
+    const failure = new DiscordAPIError({ code, message: `測試錯誤含有 ${customerId} 和 ${question}` }, code, 403,
+      "PATCH", `https://discord.example.invalid/channels/${threadId}/messages/1`,
+      { body: { content: `<@&${TICKET_STAFF_ROLE_ID}>` }, files: undefined });
+    f.tempMessage.edit.mockRejectedValueOnce(failure);
 
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
-    expect(f.thread.members.add.mock.calls).toEqual([[staffId], [secondStaffId]]);
+    expect(f.tempMessage.edit).toHaveBeenCalledOnce();
     expect(f.thread.delete).not.toHaveBeenCalled();
-    expect(f.thread.send).toHaveBeenCalledOnce();
+    expect(f.tempMessage.delete).not.toHaveBeenCalled();
+    expect(f.sendDraft).toHaveBeenCalledOnce();
     expect(f.parent.send).not.toHaveBeenCalled();
     expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
-      event: "shadow_draft", channelId, outcome: "failed", stage: "openThread.addReviewers",
-      error: "Discord API error 50001 (MissingAccess)", reviewerId: staffId
+      event: "shadow_draft", channelId, outcome: "failed", stage: "openThread.roleMention",
+      error: "Discord API 錯誤 50013 (MissingPermissions)"
     }));
-    expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
-      event: "shadow_draft", channelId, outcome: "drafted", stage: "publish"
-    }));
-    const payload = f.thread.send.mock.calls[0]![0];
-    expect(payload.content).toContain(documentation);
-    const id = /^Draft ([0-9a-f-]+)/.exec(payload.content)![1]!;
-    await expect(f.observer.receive(f.message({ id: secondStaffId, bot: false }, `!draft ${id} accept`, f.thread))).resolves.toBe("reviewed");
   });
 
-  it("skips a staff member without parent channel access and invites the eligible reviewer", async () => {
+  it("記錄無上層頻道權限而未加入的客服人員，並發佈給已加入的客服人員", async () => {
     const error = captureLog("error");
     const f = await fixture({ allowlist: true });
     await f.observer.admitExisting(f.parent, [f.opener()]);
     f.reviewerPermissions.delete(staffId);
     f.setReviewer(true, secondStaffId);
     f.reviewerPermissions.set(secondStaffId, new Set([PermissionFlagsBits.ViewChannel]));
+    f.thread.members.fetch.mockResolvedValue(new Set([OBSERVER_BOT_ID, secondStaffId]));
 
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
-    expect(f.thread.members.add).toHaveBeenCalledExactlyOnceWith(secondStaffId);
     expect(f.thread.delete).not.toHaveBeenCalled();
-    expect(f.thread.send).toHaveBeenCalledOnce();
+    expect(f.tempMessage.delete).not.toHaveBeenCalled();
+    expect(f.sendDraft).toHaveBeenCalledOnce();
     expect(f.parent.send).not.toHaveBeenCalled();
     expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
       event: "shadow_draft", channelId, outcome: "failed", stage: "openThread.reviewers",
-      error: "Staff reviewer cannot view the ticket channel", reviewerId: staffId
+      error: "客服身分組成員未加入私人審閱討論串", reviewerId: staffId
     }));
+    const payload = f.sendDraft.mock.calls[0]![0];
+    expect(payload.content).toContain(documentation);
+    const id = /^Draft ([0-9a-f-]+)/.exec(payload.content)![1]!;
+    await expect(f.observer.receive(f.message({ id: secondStaffId, bot: false }, `!draft ${id} accept`, f.thread))).resolves.toBe("reviewed");
   });
 
-  it("keeps the thread empty when no staff member can see it after the invites", async () => {
-    const error = captureLog("error");
+  it("身分組名單無法取得時，仍可發佈給討論串內通過驗證的客服人員", async () => {
     const f = await fixture({ allowlist: true });
     await f.observer.admitExisting(f.parent, [f.opener()]);
-    f.thread.members.add.mockRejectedValueOnce(new Error("Synthetic network failure"));
+    f.directory.list.mockRejectedValueOnce(new Error("無法取得身分組名單"));
 
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow("Private draft thread unavailable");
-    expect(f.thread.delete).not.toHaveBeenCalled();
-    expect(f.thread.send).not.toHaveBeenCalled();
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    expect(f.directory.list).toHaveBeenCalledOnce();
+    expect(f.sendDraft).toHaveBeenCalledOnce();
     expect(f.parent.send).not.toHaveBeenCalled();
-    expect(error).toHaveBeenLastCalledWith(JSON.stringify({
-      event: "shadow_draft", channelId, outcome: "failed", stage: "publish.reviewers",
-      error: "No verified staff reviewers can view the private thread"
-    }));
   });
 
-  it("publishes after an invite failure when a verified staff moderator can view the private thread", async () => {
+  it("未加入討論串的客服人員即使有 Manage Threads 權限，也無法讓草稿通過發佈檢查", async () => {
     const error = captureLog("error");
     const f = await fixture({ allowlist: true });
     await f.observer.admitExisting(f.parent, [f.opener()]);
     f.reviewerPermissions.get(staffId)!.add(PermissionFlagsBits.ManageThreads);
-    f.thread.members.add.mockRejectedValueOnce(new Error("Synthetic network failure"));
+    f.thread.members.fetch.mockResolvedValue(new Set([OBSERVER_BOT_ID]));
 
-    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).resolves.toBe("drafted");
+    await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow("Private draft thread unavailable");
     expect(f.thread.delete).not.toHaveBeenCalled();
-    expect(f.thread.send).toHaveBeenCalledOnce();
+    expect(f.sendDraft).not.toHaveBeenCalled();
     expect(f.parent.send).not.toHaveBeenCalled();
-    expect(error).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
-      event: "shadow_draft", channelId, outcome: "failed", stage: "openThread.addReviewers",
-      error: "Could not invite staff reviewer", reviewerId: staffId
+    expect(error).toHaveBeenLastCalledWith(JSON.stringify({
+      event: "shadow_draft", channelId, outcome: "failed", stage: "publish.reviewers",
+      error: "沒有具備檢視權限的客服人員加入私人審閱討論串"
     }));
   });
 
@@ -729,11 +726,11 @@ describe("ticket shadow observer", () => {
     const code = RESTJSONErrorCodes.MissingPermissions;
     const failure = new DiscordAPIError({ code, message: `Synthetic error containing ${customerId} and ${question}` }, code, 403,
       "POST", "https://discord.example.invalid/synthetic-token", { body: { content: draft }, files: undefined });
-    f.thread.send.mockRejectedValueOnce(failure);
+    f.sendDraft.mockRejectedValueOnce(failure);
 
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toBe(failure);
     expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
-      event: "shadow_draft", channelId, outcome: "failed", stage: "publish.send", error: "Discord API error 50013 (MissingPermissions)"
+      event: "shadow_draft", channelId, outcome: "failed", stage: "publish.send", error: "Discord API 錯誤 50013 (MissingPermissions)"
     }));
   });
 
@@ -748,7 +745,7 @@ describe("ticket shadow observer", () => {
       return Promise.resolve(f.thread);
     });
     await expect(f.observer.receive(f.message({ id: customerId, bot: false }, question))).rejects.toThrow(/expired trusted ticket context/);
-    expect(f.thread.send).not.toHaveBeenCalled();
+    expect(f.sendDraft).not.toHaveBeenCalled();
     expect(f.parent.send).not.toHaveBeenCalled();
     expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
       event: "shadow_draft", channelId, outcome: "failed", stage: "publish.assertCurrent", error: "Invalid or expired trusted ticket context"

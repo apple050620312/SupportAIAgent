@@ -26,6 +26,8 @@ Business logic must depend on domain ports, never directly on provider HTTP clie
 
 Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and commits. After every change, run tests and typecheck; run lint for source or configuration changes.
 
+所有新增的人類可讀文字一律使用繁體中文（zh-TW），包含提交訊息、程式註解、文件、使用者介面及日誌。程式識別字、API 名稱及技術術語保留英文。
+
 ## Handover (2026-11-23)
 
 Read this first if you are picking this project up. It records where the work stands, what is blocked, and what not to redo.

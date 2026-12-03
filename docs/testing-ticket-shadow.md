@@ -25,14 +25,11 @@ tickets.
    | Billing | `1503929210748801148` |
    | After-sales | `1503929271301967943` |
 
-   Grant **View Channel** and **Read Message History** for the opening embed
-   and customer messages. Grant **Create Private Threads**, **Send Messages
-   in Threads**, and **Manage Threads** for review-thread creation, staff
-   invitations, draft delivery and cleanup of a thread whose audience cannot
-   be verified. Keep **Send Messages** denied on the parent. A category grant
-   may be ineffective when the ticket bot creates a channel with its own
-   overwrites. The observer needs access when the channel is created to
-   receive the opening events for auto-admission.
+   授予 **View Channel** 和 **Read Message History** 以讀取開單嵌入訊息與客戶訊息。
+   授予 **Create Private Threads**、**Send Messages in Threads** 和 **Manage Threads**
+   以建立及查詢私人審閱討論串並發佈草稿。上層頻道維持禁止 **Send Messages**。
+   客服單機器人建立頻道時若使用個別權限覆寫，類別授予的權限可能不會生效。
+   觀察器須在頻道建立時就能存取，才能接收自動納入所需的開單事件。
 4. Verify staff role `1211252450066169948` and its reviewers' **View Channel**,
    **Read Message History**, and **Send Messages in Threads** permissions on
    those tickets. Reserve **Administrator** and effective **Manage Threads**
@@ -157,6 +154,15 @@ HTTP providers and model. [Observer implementation](../scripts/lib/ticket-observ
 [Offline test](../scripts/test/ticket-observer.test.ts)
 
 ## Review a draft
+
+機器人建立私人審閱討論串後，先送出「正在初始化討論串...」，再把同一則訊息
+編輯成 `<@&1211252450066169948>` 並保留在討論串內。這個順序用於避免發送提及通知。請在
+`TICKET_STAFF_ROLE_IDS` 設定這個身分組。每次發佈前，觀察器會向 Discord
+查詢討論串的實際成員。至少一位經驗證的客服人員已加入且可以檢視上層頻道時，
+才會發佈草稿。`shadow_draft` 的 `openThread.roleMention` 記錄編輯結果，
+`openThread.reviewers` 會在取得身分組名單時記錄未加入的成員 ID。
+若沒有符合條件的客服人員，`publish.reviewers` 會記錄失敗及客服單頻道 ID，
+並保留討論串。
 
 In the ticket's private review thread, staff use `!draft <id> accept`,
 `!draft <id> edit <replacement>`, or `!draft <id> reject`. The commands record

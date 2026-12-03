@@ -1,9 +1,9 @@
 import { PermissionFlagsBits } from "discord.js";
 import { describe, expect, it, vi } from "vitest";
-import { discordStaffRoleMembers, openDiscordShadowThread } from "../lib/discord-shadow.js";
+import { discordStaffRoleMembers, openDiscordShadowThread, TICKET_STAFF_ROLE_ID } from "../lib/discord-shadow.js";
 import { MOCK_SCOPE } from "../lib/mock-support.js";
 
-const roleId = "18446744073709551611";
+const roleId = TICKET_STAFF_ROLE_ID;
 const reviewerId = "18446744073709551610";
 const botId = "18446744073709551609";
 
@@ -17,15 +17,13 @@ function shadowFixture() {
     fetch: vi.fn().mockResolvedValue(member(reviewerId, true))
   };
   const roles = discordStaffRoleMembers(directory, new Set([roleId]));
-  const invited = new Set([botId]);
+  const tempMessage = { edit: vi.fn().mockResolvedValue(undefined), delete: vi.fn() };
   const thread = {
     id: "18446744073709551608", guildId: MOCK_SCOPE.guildId, parentId: MOCK_SCOPE.channelId,
     type: 12, invitable: false, ownerId: botId,
-    members: {
-      add: vi.fn((id: string) => { invited.add(id); return Promise.resolve(); }),
-      fetch: vi.fn(() => Promise.resolve(invited))
-    },
-    send: vi.fn().mockResolvedValue({ delete: vi.fn() }),
+    members: { fetch: vi.fn().mockResolvedValue(new Set([botId, reviewerId])) },
+    send: vi.fn<(payload: string | { content: string }) => Promise<unknown>>()
+      .mockResolvedValueOnce(tempMessage).mockResolvedValue({ delete: vi.fn() }),
     delete: vi.fn().mockResolvedValue(undefined)
   };
   const parent = {
@@ -39,7 +37,7 @@ function shadowFixture() {
   const fetchChannel = (id: string) => Promise.resolve(id === parent.id ? parent : thread);
   const reportFailure = vi.fn();
   const open = () => openDiscordShadowThread(fetchChannel, MOCK_SCOPE, new Set(), botId, roles, reportFailure);
-  return { directory, thread, parent, open, reportFailure };
+  return { directory, thread, parent, open, reportFailure, tempMessage };
 }
 
 describe("Discord shadow reviewer roles", () => {
@@ -57,43 +55,48 @@ describe("Discord shadow reviewer roles", () => {
       [{ limit: 1000, cache: false, after: "1000000000000000999" }]]);
   });
 
-  it("rejects an empty reviewer roster before creating a thread", async () => {
-    const { directory, parent, open, reportFailure } = shadowFixture();
-    directory.list.mockResolvedValue(new Map([
-      [reviewerId, member(reviewerId)], [botId, member(botId, true, true)]
-    ]));
+  it("先送出無提及的暫時訊息，再編輯同一則訊息提及客服身分組並保留它", async () => {
+    const { tempMessage, thread, parent, open } = shadowFixture();
+    const review = await open();
+    expect(parent.threads.create).toHaveBeenCalledBefore(thread.send);
+    expect(thread.send).toHaveBeenCalledExactlyOnceWith("正在初始化討論串...");
+    expect(thread.send.mock.calls[0]![0]).not.toContain("<@&");
+    expect(thread.send).toHaveBeenCalledBefore(tempMessage.edit);
+    expect(tempMessage.edit).toHaveBeenCalledExactlyOnceWith(`<@&${roleId}>`);
 
-    await expect(open()).rejects.toThrow("Private draft thread unavailable");
-    expect(directory.list).toHaveBeenCalledExactlyOnceWith({ limit: 1000, cache: false });
-    expect(parent.threads.create).not.toHaveBeenCalled();
-    expect(reportFailure).toHaveBeenCalledExactlyOnceWith("openThread.reviewers", "No eligible staff reviewers found");
+    const discard = await review.publish("draft-id", `測試草稿 <@&${roleId}>`, () => Promise.resolve());
+    expect(tempMessage.edit).toHaveBeenCalledBefore(thread.members.fetch);
+    expect(thread.members.fetch).toHaveBeenCalledExactlyOnceWith({ cache: false });
+    const [payload] = thread.send.mock.calls[1]!;
+    expect(typeof payload === "string" ? payload : payload.content).not.toContain("<@&");
+    await discard();
+    expect(tempMessage.delete).not.toHaveBeenCalled();
   });
 
-  it("deletes the thread if a listed reviewer fails verification after being added", async () => {
+  it("討論串內有身分未通過驗證的成員時，保留討論串並停止發佈", async () => {
     const { directory, thread, parent, open, reportFailure } = shadowFixture();
     directory.fetch.mockResolvedValue(member(reviewerId));
 
-    await expect(open()).rejects.toThrow("Private draft thread unavailable");
+    const review = await open();
+    await expect(review.publish("draft-id", "測試草稿", () => Promise.resolve(), reportFailure))
+      .rejects.toThrow("Private draft thread unavailable");
     expect(parent.threads.create).toHaveBeenCalledOnce();
-    expect(thread.members.add).toHaveBeenCalledExactlyOnceWith(reviewerId);
-    expect(thread.members.fetch).toHaveBeenCalledTimes(2);
     expect(directory.fetch).toHaveBeenCalledExactlyOnceWith({ user: reviewerId, force: true, cache: false });
-    expect(thread.delete).toHaveBeenCalledOnce();
-    expect(thread.send).not.toHaveBeenCalled();
-    expect(reportFailure).toHaveBeenCalledExactlyOnceWith("openThread.verifyAfterAdd", "Thread member is not a verified staff reviewer");
+    expect(thread.delete).not.toHaveBeenCalled();
+    expect(thread.send).toHaveBeenCalledExactlyOnceWith("正在初始化討論串...");
+    expect(reportFailure).toHaveBeenCalledExactlyOnceWith("publish.verify", "Thread member is not a verified staff reviewer");
   });
 
-  it("invites the reviewer and suppresses further drafts when their role is revoked", async () => {
+  it("客服人員失去身分組後，停止發佈後續草稿", async () => {
     const { directory, thread, open } = shadowFixture();
     const assertCurrent = () => Promise.resolve();
     const review = await open();
-    expect(thread.members.add).toHaveBeenCalledExactlyOnceWith(reviewerId);
-    await review.publish("draft-id", "Synthetic draft", assertCurrent);
-    expect(thread.send).toHaveBeenCalledOnce();
+    await review.publish("draft-id", "測試草稿", assertCurrent);
+    expect(thread.send).toHaveBeenCalledTimes(2);
     expect(directory.fetch).toHaveBeenCalledWith({ user: reviewerId, force: true, cache: false });
 
     directory.fetch.mockResolvedValue(member(reviewerId));
-    await expect(review.publish("next-id", "Next draft", assertCurrent)).rejects.toThrow("Private draft thread unavailable");
-    expect(thread.send).toHaveBeenCalledOnce();
+    await expect(review.publish("next-id", "後續草稿", assertCurrent)).rejects.toThrow("Private draft thread unavailable");
+    expect(thread.send).toHaveBeenCalledTimes(2);
   });
 });

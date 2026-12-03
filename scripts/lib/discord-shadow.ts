@@ -3,6 +3,7 @@ import type { ReportShadowDraftFailure, ShadowThread } from "@support-ai-agent/t
 import { DiscordAPIError, HTTPError, PermissionFlagsBits, RESTJSONErrorCodes } from "discord.js";
 
 export const DRAFT_THREAD_NAME = "Support draft review";
+export const TICKET_STAFF_ROLE_ID = "1211252450066169948";
 
 type FetchChannel = (id: string) => Promise<unknown>;
 
@@ -18,6 +19,7 @@ interface GuildMemberDirectory {
 }
 
 interface StaffRoleMembers {
+  readonly roleIds: ReadonlySet<string>;
   get(userId: string): Promise<GuildRoleMember | undefined>;
   has(userId: string): Promise<boolean>;
   list(): Promise<ReadonlyMap<string, GuildRoleMember>>;
@@ -33,6 +35,7 @@ export function discordStaffRoleMembers(members: GuildMemberDirectory, roleIds: 
     } catch { return undefined; }
   }
   return {
+    roleIds,
     get,
     async has(userId) { return (await get(userId)) !== undefined; },
     async list() {
@@ -70,11 +73,10 @@ interface PrivateThread {
   invitable: boolean;
   ownerId: string;
   members: {
-    add(id: string): Promise<unknown>;
-    fetch(options: { cache: false }): Promise<{ keys(): IterableIterator<string> }>;
+    fetch(options: { cache: false }): Promise<{ keys(): IterableIterator<string>; has(id: string): boolean }>;
   };
+  send(content: string): Promise<{ edit(content: string): Promise<unknown> }>;
   send(options: { content: string; allowedMentions: { parse: []; repliedUser: false }; flags: number }): Promise<{ delete(): Promise<unknown> }>;
-  delete(): Promise<unknown>;
 }
 
 class PrivateDraftThreadError extends Error {
@@ -86,10 +88,10 @@ function discordDraftErrorMessage(error: unknown): string | undefined {
   // Discord REST errors can include request bodies and URLs. Use only known codes or an HTTP status.
   if (error instanceof DiscordAPIError && typeof error.code === "number") {
     const name = RESTJSONErrorCodes[error.code];
-    if (name) return `Discord API error ${error.code} (${name})`;
+    if (name) return `Discord API 錯誤 ${error.code} (${name})`;
   }
   if (error instanceof HTTPError && Number.isInteger(error.status) && error.status >= 100 && error.status <= 599) {
-    return `Discord HTTP error ${error.status}`;
+    return `Discord HTTP 錯誤 ${error.status}`;
   }
 }
 
@@ -102,6 +104,9 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
       throw new PrivateDraftThreadError("Ticket parent channel could not be verified");
     }
     const customer = await channel.guild.members.fetch({ user: scope.discordUserId, force: true });
+    if ([...(roleMembers?.roleIds ?? [])].some(id => customer.roles.cache.has(id))) {
+      throw new PrivateDraftThreadError("客服單建立者具有審閱人員身分組");
+    }
     const permissions = channel.permissionsFor(customer);
     // Manage Threads and Administrator can see private threads without an invitation.
     if (!permissions) throw new PrivateDraftThreadError("Ticket customer permissions could not be verified");
@@ -115,48 +120,14 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
     const member = await channel.guild.members.fetch({ user: id, force: true, cache: false });
     if (member.id === id && !member.user.bot) return member;
   }
-  async function eligibleReviewers(channel: ParentChannel, reportSkipped?: ReportShadowDraftFailure) {
-    const listed = await roleMembers?.list();
-    const candidates = new Set([...staff, ...(listed?.keys() ?? [])]);
-    if (candidates.has(scope.discordUserId)) throw new PrivateDraftThreadError("Ticket customer is in the reviewer roster");
-    const eligible = new Map<string, { has(permission: bigint): boolean }>();
-    for (const id of candidates) {
-      if (id === botId) continue;
-      let reviewer: GuildRoleMember | undefined;
-      try {
-        reviewer = listed?.get(id) ?? await currentReviewer(channel, id);
-      } catch (error) {
-        reportSkipped?.("openThread.reviewers", discordDraftErrorMessage(error) ?? "Could not verify staff reviewer", id);
-        continue;
-      }
-      const permissions = reviewer && channel.permissionsFor(reviewer);
-      // An invitation does not grant access to the parent channel.
-      if (!permissions?.has(PermissionFlagsBits.ViewChannel)) {
-        reportSkipped?.("openThread.reviewers", "Staff reviewer cannot view the ticket channel", id);
-        continue;
-      }
-      eligible.set(id, permissions);
-    }
-    return eligible;
-  }
-  async function verify(thread: PrivateThread | null, created: PrivateThread, channel: ParentChannel) {
-    if (thread?.type !== 12 || thread.id !== created.id || thread.parentId !== scope.channelId ||
+  function verifyThread(thread: PrivateThread | null, threadId: string) {
+    if (thread?.type !== 12 || thread.id !== threadId || thread.parentId !== scope.channelId ||
         thread.guildId !== scope.guildId || thread.invitable !== false || thread.ownerId !== botId) {
       throw new PrivateDraftThreadError("Private review thread metadata did not match the ticket");
     }
-    const members = await thread.members.fetch({ cache: false });
-    let staffCanView = false;
-    for (const id of members.keys()) {
-      if (id === scope.discordUserId) throw new PrivateDraftThreadError("Ticket customer is a private thread member");
-      if (id === botId) continue;
-      const reviewer = await currentReviewer(channel, id);
-      if (!reviewer) throw new PrivateDraftThreadError("Thread member is not a verified staff reviewer");
-      staffCanView ||= channel.permissionsFor(reviewer)?.has(PermissionFlagsBits.ViewChannel) === true;
-    }
-    return { thread, staffCanView };
+    return thread;
   }
   let openStage = "openThread.checkParticipants";
-  let setupFailure: { error: unknown } | undefined;
   let created: PrivateThread;
   try {
     if (!botId || botId === scope.discordUserId || staff.has(scope.discordUserId)) {
@@ -164,53 +135,65 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
     }
     openStage = "openThread.parent";
     const channel = await parent();
-    openStage = "openThread.reviewers";
-    const reviewers = await eligibleReviewers(channel, reportFailure);
-    if (!reviewers.size) throw new PrivateDraftThreadError("No eligible staff reviewers found");
     openStage = "openThread.create";
     created = await channel.threads.create({ name: DRAFT_THREAD_NAME, type: 12, invitable: false });
-    try {
-      openStage = "openThread.verifyBeforeAdd";
-      await verify(created, created, channel);
-      openStage = "openThread.addReviewers";
-      for (const id of reviewers.keys()) {
-        try { await created.members.add(id); }
-        catch (error) { reportFailure?.(openStage, discordDraftErrorMessage(error) ?? "Could not invite staff reviewer", id); }
-      }
-      if (roleMembers) {
-        openStage = "openThread.verifyAfterAdd";
-        await verify(created, created, channel);
-      }
-    } catch (error) {
-      // Preserve the setup failure for the journal while keeping the caller's error generic.
-      setupFailure = { error };
-      await created.delete();
-      throw new Error("Private draft thread unavailable");
-    }
+    openStage = "openThread.verifyBeforeMention";
+    verifyThread(created, created.id);
   } catch (error) {
-    reportFailure?.(openStage, discordDraftErrorMessage(setupFailure ? setupFailure.error : error));
+    reportFailure?.(openStage, discordDraftErrorMessage(error));
     throw error;
+  }
+  let checkRoster = roleMembers?.roleIds.has(TICKET_STAFF_ROLE_ID) === true;
+  if (checkRoster) {
+    let error: string | undefined;
+    try {
+      // 沿用客服單機器人的方式，在編輯既有訊息時加入身分組提及。
+      const tempMessage = await created.send("正在初始化討論串...");
+      await tempMessage.edit(`<@&${TICKET_STAFF_ROLE_ID}>`);
+    } catch (cause) {
+      error = discordDraftErrorMessage(cause) ?? "無法透過編輯訊息提及客服身分組";
+    }
+    const line = JSON.stringify({ event: "shadow_draft", channelId: scope.channelId,
+      outcome: error ? "failed" : "succeeded", stage: "openThread.roleMention", error });
+    try {
+      if (error) console.error(line);
+      else console.log(line);
+    } catch { /* 日誌寫入失敗時仍繼續檢查發佈條件。 */ }
   }
   return {
     id: created.id,
     async publish(id, text, assertCurrent, reportPublishFailure) {
       const sent: Awaited<ReturnType<PrivateThread["send"]>>[] = [];
       const discard = async () => { await Promise.all(sent.map(message => message.delete())); };
-      let remaining = `Draft ${id}\nReview here with \`!draft ${id} accept\`, \`!draft ${id} edit <replacement>\`, or \`!draft ${id} reject\`.\n\n${text}`;
+      let remaining = `Draft ${id}\nReview here with \`!draft ${id} accept\`, \`!draft ${id} edit <replacement>\`, or \`!draft ${id} reject\`.\n\n${text.replaceAll("<@&", "<\\@&")}`;
       let stage = "publish";
       try {
         while (remaining) {
           stage = "publish.parent";
           const channel = await parent();
           stage = "publish.verify";
-          const { thread, staffCanView } = await verify(await fetchChannel(created.id) as PrivateThread | null, created, channel);
+          const thread = verifyThread(await fetchChannel(created.id) as PrivateThread | null, created.id);
+          const members = await thread.members.fetch({ cache: false });
+          if (checkRoster) {
+            checkRoster = false;
+            const roster = await roleMembers?.list().catch(() => undefined);
+            for (const [reviewerId, reviewer] of roster ?? []) {
+              if (reviewer.roles.cache.has(TICKET_STAFF_ROLE_ID) && !members.has(reviewerId)) {
+                reportPublishFailure?.("openThread.reviewers", "客服身分組成員未加入私人審閱討論串", reviewerId);
+              }
+            }
+          }
+          let staffCanView = false;
+          for (const memberId of members.keys()) {
+            if (memberId === scope.discordUserId) throw new PrivateDraftThreadError("Ticket customer is a private thread member");
+            if (memberId === botId) continue;
+            const reviewer = await currentReviewer(channel, memberId);
+            if (!reviewer) throw new PrivateDraftThreadError("Thread member is not a verified staff reviewer");
+            staffCanView ||= channel.permissionsFor(reviewer)?.has(PermissionFlagsBits.ViewChannel) === true;
+          }
           if (!staffCanView) {
             stage = "publish.reviewers";
-            const reviewers = await eligibleReviewers(channel);
-            // Staff with Manage Threads can view private threads without an invitation.
-            if (![...reviewers.values()].some(permissions => permissions.has(PermissionFlagsBits.ManageThreads))) {
-              throw new PrivateDraftThreadError("No verified staff reviewers can view the private thread");
-            }
+            throw new PrivateDraftThreadError("沒有具備檢視權限的客服人員加入私人審閱討論串");
           }
           stage = "publish.assertCurrent";
           await assertCurrent();
