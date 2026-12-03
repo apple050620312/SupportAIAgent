@@ -1057,7 +1057,7 @@ describe("ticket shadow observer", () => {
   it("正式模式時問候發在客服單頻道，不進審閱討論串", async () => {
     const channelMessages: string[] = [];
     const f = await fixture({ draftOnly: false,
-      sendChannelMessage: async (_channelId, text) => { channelMessages.push(text); } });
+      sendChannelMessage: (_channelId, text) => { channelMessages.push(text); return Promise.resolve(); } });
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
     await vi.waitFor(() => expect(channelMessages.length).toBeGreaterThan(0));
