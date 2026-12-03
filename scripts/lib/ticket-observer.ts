@@ -85,6 +85,8 @@ interface ObserverDependencies {
   guildMembers: GuildMemberDirectory;
   coreFetch?: typeof fetch;
   escalate?: EscalateShadowHandoff;
+  /** 覆寫連續訊息的靜默等待期（毫秒），預設 SHADOW_BURST_QUIET_MS；測試用短值加速。 */
+  burstQuietMs?: number;
 }
 interface TicketObserver {
   app: ReturnType<typeof buildApp>;
@@ -459,9 +461,10 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     // 客服已回覆的歷史訊息略過補稿，後續客戶訊息仍可處理。
     const staffByAuthor = new Map<string, boolean>();
     const staffIds: bigint[] = [];
+    const earliestCandidate = BigInt(candidates[0]!.id);
     for (const message of messages.values()) {
       const author = message.author.id;
-      if (author === owner || !humanMessage(message) || deleted.has(message.id)) continue;
+      if (author === owner || !humanMessage(message) || deleted.has(message.id) || BigInt(message.id) <= earliestCandidate) continue;
       let staff = staffByAuthor.get(author);
       if (staff === undefined) {
         staff = isStaff(await verifiedMember(author));
@@ -562,7 +565,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     const outcome = Promise.withResolvers<"drafted" | "sent" | "silenced" | "ignored">();
     ticket.burstWaiters.push(outcome);
     clearBurstTimer(ticket);
-    ticket.burstTimer = setTimeout(() => { void flushBurst(ticket); }, SHADOW_BURST_QUIET_MS).unref();
+    ticket.burstTimer = setTimeout(() => { void flushBurst(ticket); }, deps.burstQuietMs ?? SHADOW_BURST_QUIET_MS).unref();
     return outcome.promise;
   }
 
