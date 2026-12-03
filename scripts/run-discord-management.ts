@@ -1,6 +1,7 @@
 import { once } from "node:events";
 import { Client, Events, GatewayIntentBits, Partials } from "discord.js";
 import { DiscordManagementConfigError, managementIntents, prepareDiscordManagement } from "./lib/discord-management-setup.js";
+import { attachPublicChannelAgent } from "./lib/public-channel-runtime.js";
 import { attachTicketObserver } from "./lib/ticket-observer-runtime.js";
 import { prepareTicketObserver, TicketSupportSetupError } from "./lib/ticket-support-setup.js";
 
@@ -9,10 +10,16 @@ const startupFailure = "Discord 管理 bot 的 Gateway 啟動失敗";
 export async function startDiscordManagement(environment: NodeJS.ProcessEnv) {
   let management: ReturnType<typeof prepareDiscordManagement>;
   let observer: Awaited<ReturnType<typeof attachTicketObserver>> | undefined;
+  let publicAgent: Awaited<ReturnType<typeof attachPublicChannelAgent>> | undefined;
   try {
     management = prepareDiscordManagement(environment, undefined, async (ticket, id, text) => {
       if (!observer) throw new TicketSupportSetupError("客服單觀察器尚未就緒");
       await observer.publishRelayDraft(ticket, id, text);
+    }, {
+      postAnswer: async (channelId, _sourceMessageId, text) => {
+        if (!publicAgent) throw new TicketSupportSetupError("公開頻道代理尚未就緒");
+        await publicAgent.postAnswer(channelId, text);
+      }
     });
   } catch (error) {
     if (error instanceof DiscordManagementConfigError) throw error;
@@ -31,7 +38,7 @@ export async function startDiscordManagement(environment: NodeJS.ProcessEnv) {
   const detach = management.attach(client, () => console.error("Discord 管理 bot 無法處理事件"));
   const close = async () => {
     detach();
-    await Promise.all([observer?.close(), client.destroy()]);
+    await Promise.all([observer?.close(), publicAgent?.close(), client.destroy()]);
   };
 
   const startup = new AbortController();
@@ -48,6 +55,8 @@ export async function startDiscordManagement(environment: NodeJS.ProcessEnv) {
       console.log(`Discord 管理 bot 已就緒。伺服器 ${channel.guildId} 的管理頻道 ${channel.id} 可存取。`);
       observer = await attachTicketObserver(client, observerSetup, environment,
         (ticket, handoff) => management.escalate(client, ticket, handoff));
+      publicAgent = await attachPublicChannelAgent(client, observerSetup, environment,
+        { escalate: (source, handoff) => management.escalatePublic(client, source, handoff) });
     }
   } catch (error) {
     await close().catch(() => undefined);
