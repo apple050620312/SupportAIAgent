@@ -17,39 +17,39 @@ export interface SupportProbeObservation {
 type Environment = Readonly<Record<string, string | undefined>>;
 function requireValue(environment: Environment, name: string): string {
   const value = environment[name];
-  if (!value?.trim() || value.startsWith("REPLACE_")) throw new SupportProbeSetupError(`${name} is required`);
+  if (!value?.trim() || value.startsWith("REPLACE_")) throw new SupportProbeSetupError(`必須設定 ${name}`);
   return value;
 }
 function serviceId(value: string): string {
   if (!/^[1-9][0-9]{0,15}$/.test(value) || BigInt(value) > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new SupportProbeSetupError("Test service IDs must be canonical positive safe integers");
+    throw new SupportProbeSetupError("測試服務 ID 必須是標準十進位格式的正安全整數");
   }
   return value;
 }
 
-/** Manual opt-in integration check. Outputs no actor/client/service/server identifiers. */
+/** 供人工執行的唯讀整合測試，輸出僅含階段、結果與固定錯誤代碼等資訊。 */
 export async function probeReadOnlySupport(
   environment: Environment, fetchImpl: typeof fetch = fetch
 ): Promise<readonly SupportProbeObservation[]> {
   if (environment.SUPPORT_PROBE_ACK !== "I_HAVE_AUTHORIZATION") {
-    throw new SupportProbeSetupError("SUPPORT_PROBE_ACK must equal I_HAVE_AUTHORIZATION");
+    throw new SupportProbeSetupError("SUPPORT_PROBE_ACK 必須設為 I_HAVE_AUTHORIZATION");
   }
   if (environment.GETCLIENTID_REVIEW_ACK !== "I_HAVE_REVIEWED_IDENTITY_CONTRACT") {
-    throw new SupportProbeSetupError("Review the GetClientID characterization before running the full read-only probe");
+    throw new SupportProbeSetupError("執行完整唯讀測試前，請先核對 GetClientID 測試結果");
   }
   if (environment.PTERODACTYL_EXTERNAL_ID_ACK !== "WHMCS_SERVICE_ID") {
-    throw new SupportProbeSetupError("Confirm the deployed external ID mapping before running this probe");
+    throw new SupportProbeSetupError("執行唯讀測試前，請先確認部署環境的 external ID 對應");
   }
   const discordUserId = requireValue(environment, "TEST_LINKED_DISCORD_ID");
-  if (!isCanonicalDiscordSnowflake(discordUserId)) throw new SupportProbeSetupError("TEST_LINKED_DISCORD_ID must be a canonical snowflake string");
+  if (!isCanonicalDiscordSnowflake(discordUserId)) throw new SupportProbeSetupError("TEST_LINKED_DISCORD_ID 必須符合 Discord snowflake 格式");
   const ownId = serviceId(requireValue(environment, "TEST_OWNED_SERVICE_ID"));
   const foreignId = environment.TEST_OTHER_CUSTOMER_SERVICE_ID ? serviceId(environment.TEST_OTHER_CUSTOMER_SERVICE_ID) : null;
-  if (foreignId === ownId) throw new SupportProbeSetupError("Owned and foreign test service IDs must differ");
+  if (foreignId === ownId) throw new SupportProbeSetupError("自有測試服務與其他客戶的測試服務 ID 必須不同");
   const whmcsConfig = {
     baseUrl: requireValue(environment, "WHMCS_BASE_URL"), apiIdentifier: requireValue(environment, "WHMCS_API_IDENTIFIER"),
     apiSecret: requireValue(environment, "WHMCS_API_SECRET")
   };
-  // Construct and validate all configuration before any request.
+  // 送出請求前先建構介接器並驗證設定。
   let support: HostingSupportService;
   try {
     const identities = new VerifiedWhmcsCustomerResolver(new WhmcsCustomerIdentityResolver(whmcsConfig, fetchImpl), whmcsConfig, fetchImpl);
@@ -62,7 +62,7 @@ export async function probeReadOnlySupport(
       }, fetchImpl) });
   } catch (error: unknown) {
     if (error instanceof SupportProbeSetupError) throw error;
-    throw new SupportProbeSetupError("Provider configuration is invalid; require HTTPS installation bases and runtime credentials");
+    throw new SupportProbeSetupError("供應商設定無效。請提供 HTTPS 安裝根址及執行時憑證。");
   }
   const actor = { actor: { discordUserId }, correlationId: "manual-read-only-probe" };
   const results: SupportProbeObservation[] = [];

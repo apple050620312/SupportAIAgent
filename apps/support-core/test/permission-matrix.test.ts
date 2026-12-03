@@ -72,7 +72,7 @@ describe("permission matrix negative regressions (offline)", () => {
     try {
       const response = await h.app.inject({ url: "/v1/me/servers/whmcs-service:2/status", headers: h.headers });
       expect(response.statusCode).toBe(404);
-      expect(response.json()).toEqual({ code: "SERVICE_NOT_FOUND", message: "The requested hosting service was not found" });
+      expect(response.json()).toEqual({ code: "SERVICE_NOT_FOUND", message: "找不到指定的託管服務" });
       expect((await h.post("/v1/me/invoice")).statusCode).toBe(404);
       expect((await h.app.inject({ url: `/v1/me/servers/${serviceRef}/status`, headers: h.headers })).statusCode).toBe(200);
       h.relink();

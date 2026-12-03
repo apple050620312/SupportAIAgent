@@ -130,7 +130,7 @@ describe("local Markdown knowledge", () => {
     const provider = { search: vi.fn(), read: vi.fn() };
     const service = new SupportKnowledgeService(provider);
     provider.search.mockRejectedValueOnce(new Error("private-password-and-path"));
-    await expect(service.search({ query: "test" })).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE", message: "Support knowledge is currently unavailable" });
+    await expect(service.search({ query: "test" })).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE", message: "目前無法使用客服知識庫" });
     provider.search.mockResolvedValueOnce({ trust: "reference_only", matches: [], privateField: "private-value" });
     await expect(service.search({ query: "test" })).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
     provider.read.mockResolvedValueOnce({ content: "private-value" });

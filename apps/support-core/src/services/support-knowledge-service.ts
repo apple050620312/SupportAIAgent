@@ -11,25 +11,25 @@ export class SupportKnowledgeService {
   constructor(private readonly provider: SupportKnowledgeProvider) {}
 
   async search(request: KnowledgeSearchRequest, signal?: AbortSignal): Promise<KnowledgeSearchResponse> {
-    if (!Value.Check(KnowledgeSearchRequestSchema, request) || !request.query.trim()) throw new UpstreamUnavailableError("Support knowledge");
+    if (!Value.Check(KnowledgeSearchRequestSchema, request) || !request.query.trim()) throw new UpstreamUnavailableError("客服知識庫");
     try {
       signal?.throwIfAborted();
       const result = await this.provider.search(request, signal);
       signal?.throwIfAborted();
       if (!Value.Check(KnowledgeSearchResponseSchema, result)) throw new Error();
       return result;
-    } catch { throw new UpstreamUnavailableError("Support knowledge"); }
+    } catch { throw new UpstreamUnavailableError("客服知識庫"); }
   }
 
   async read(request: KnowledgeReadRequest, signal?: AbortSignal): Promise<KnowledgeReadResponse> {
-    if (!Value.Check(KnowledgeReadRequestSchema, request)) throw new UpstreamUnavailableError("Support knowledge");
+    if (!Value.Check(KnowledgeReadRequestSchema, request)) throw new UpstreamUnavailableError("客服知識庫");
     let result: KnowledgeReadResponse | null;
     try {
       signal?.throwIfAborted();
       result = await this.provider.read(request, signal);
       signal?.throwIfAborted();
       if (result !== null && !Value.Check(KnowledgeReadResponseSchema, result)) throw new Error();
-    } catch { throw new UpstreamUnavailableError("Support knowledge"); }
+    } catch { throw new UpstreamUnavailableError("客服知識庫"); }
     if (result === null) throw new KnowledgeNotFoundError();
     return result;
   }

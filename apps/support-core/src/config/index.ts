@@ -9,7 +9,7 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Suppor
   const port = Number(portText);
 
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-    throw new Error("SUPPORT_CORE_PORT must be an integer between 1 and 65535");
+    throw new Error("SUPPORT_CORE_PORT 必須是介於 1 與 65535 的整數");
   }
 
   return {

@@ -50,22 +50,22 @@ export class HostingSupportService {
   async getInvoice(actor: ActorContext, invoiceRef: string) {
     const customer = await this.resolveCustomer(actor);
     if (!this.dependencies.invoices) throw new ServiceNotFoundError();
-    const record = await this.callUpstream("Invoice provider", () => this.dependencies.invoices!.find(invoiceRef, actor));
+    const record = await this.callUpstream("帳單介接器", () => this.dependencies.invoices!.find(invoiceRef, actor));
     if (!record || record.customerRef !== customer.customerRef) throw new ServiceNotFoundError();
-    if (!Value.Check(OwnInvoiceSchema, record.invoice)) throw new UpstreamUnavailableError("Invoice provider");
+    if (!Value.Check(OwnInvoiceSchema, record.invoice)) throw new UpstreamUnavailableError("帳單介接器");
     return record.invoice;
   }
 
   async getServerLogs(actor: ActorContext, serviceRef: string) {
     const server = await this.getMyServer(actor, serviceRef);
     if (!this.dependencies.logs) throw new ServiceNotFoundError();
-    const logs = await this.callUpstream("Redacted server logs", () => this.dependencies.logs!.read(server, actor));
-    if (!Value.Check(RedactedServerLogsSchema, logs)) throw new UpstreamUnavailableError("Redacted server logs");
+    const logs = await this.callUpstream("已遮蔽的伺服器日誌", () => this.dependencies.logs!.read(server, actor));
+    if (!Value.Check(RedactedServerLogsSchema, logs)) throw new UpstreamUnavailableError("已遮蔽的伺服器日誌");
     return logs;
   }
 
   async resolveCustomer(actorContext: ActorContext): Promise<CustomerIdentity> {
-    const customer = await this.callUpstream("Customer identity provider", () =>
+    const customer = await this.callUpstream("客戶身分介接器", () =>
       this.dependencies.identityResolver.resolveActor(actorContext)
     );
 
@@ -73,21 +73,21 @@ export class HostingSupportService {
       throw new IdentityNotLinkedError();
     }
 
-    if (!Value.Check(CustomerIdentitySchema, customer)) throw new UpstreamUnavailableError("Customer identity provider");
+    if (!Value.Check(CustomerIdentitySchema, customer)) throw new UpstreamUnavailableError("客戶身分介接器");
 
     return customer;
   }
 
   async listMyServices(actorContext: ActorContext): Promise<readonly HostingService[]> {
     const customer = await this.resolveCustomer(actorContext);
-    const services = await this.callUpstream("Hosting service provider", () =>
+    const services = await this.callUpstream("託管服務介接器", () =>
       this.dependencies.hostingServices.listForCustomer(customer, actorContext)
     );
 
     // Treat a faulty adapter as an authorization failure, never as usable data.
     const rawServices: unknown = services;
     if (!Array.isArray(rawServices) || rawServices.some((service: unknown) => !Value.Check(HostingServiceSchema, service))) {
-      throw new UpstreamUnavailableError("Hosting service provider");
+      throw new UpstreamUnavailableError("託管服務介接器");
     }
     if (services.some((service) => service.customerRef !== customer.customerRef) ||
         new Set(services.map((service) => service.serviceRef)).size !== services.length) {
@@ -102,7 +102,7 @@ export class HostingSupportService {
     serviceRef: string
   ): Promise<GameServer> {
     const customer = await this.resolveCustomer(actorContext);
-    const service = await this.callUpstream("Hosting service provider", () =>
+    const service = await this.callUpstream("託管服務介接器", () =>
       this.dependencies.hostingServices.findByReference(serviceRef, actorContext)
     );
 
@@ -110,7 +110,7 @@ export class HostingSupportService {
       throw new ServiceNotFoundError();
     }
 
-    if (!Value.Check(HostingServiceSchema, service)) throw new UpstreamUnavailableError("Hosting service provider");
+    if (!Value.Check(HostingServiceSchema, service)) throw new UpstreamUnavailableError("託管服務介接器");
     if (service.serviceRef !== serviceRef) throw new ServiceNotFoundError();
 
     if (service.customerRef !== customer.customerRef) {
@@ -119,7 +119,7 @@ export class HostingSupportService {
 
     if (service.status !== "active") throw new ServerNotFoundError();
 
-    const server = await this.callUpstream("Game server provider", () =>
+    const server = await this.callUpstream("遊戲伺服器介接器", () =>
       this.dependencies.gameServers.findForOwnedService(service, actorContext)
     );
 
@@ -127,18 +127,18 @@ export class HostingSupportService {
       throw new ServerNotFoundError();
     }
 
-    if (!Value.Check(GameServerSchema, server)) throw new UpstreamUnavailableError("Game server provider");
+    if (!Value.Check(GameServerSchema, server)) throw new UpstreamUnavailableError("遊戲伺服器介接器");
 
     return server;
   }
 
   async getMyService(actorContext: ActorContext, serviceRef: string): Promise<HostingService> {
     const customer = await this.resolveCustomer(actorContext);
-    const service = await this.callUpstream("Hosting service provider", () =>
+    const service = await this.callUpstream("託管服務介接器", () =>
       this.dependencies.hostingServices.findByReference(serviceRef, actorContext)
     );
     if (service === null) throw new ServiceNotFoundError();
-    if (!Value.Check(HostingServiceSchema, service)) throw new UpstreamUnavailableError("Hosting service provider");
+    if (!Value.Check(HostingServiceSchema, service)) throw new UpstreamUnavailableError("託管服務介接器");
     if (service.serviceRef !== serviceRef) throw new ServiceNotFoundError();
     if (service.customerRef !== customer.customerRef) throw new ServiceNotOwnedError();
     return service;
@@ -150,11 +150,11 @@ export class HostingSupportService {
     const seen = new Set<string>();
     for (const service of services) {
       if (service.runtimeProvider !== "pterodactyl" || service.status !== "active") continue;
-      const server = await this.callUpstream("Game server provider", () =>
+      const server = await this.callUpstream("遊戲伺服器介接器", () =>
         this.dependencies.gameServers.findForOwnedService(service, actorContext)
       );
       if (server === null) continue;
-      if (!Value.Check(GameServerSchema, server)) throw new UpstreamUnavailableError("Game server provider");
+      if (!Value.Check(GameServerSchema, server)) throw new UpstreamUnavailableError("遊戲伺服器介接器");
       if (server.serviceRef !== service.serviceRef || seen.has(server.serverRef)) throw new ServerNotFoundError();
       seen.add(server.serverRef);
       servers.push(server);
@@ -165,19 +165,19 @@ export class HostingSupportService {
   async listMyFiles(actorContext: ActorContext, serviceRef: string, path = "/"): Promise<FileListResponse> {
     const server = await this.getMyServer(actorContext, serviceRef);
     if (!this.dependencies.gameServerFiles) throw new MutationNotAllowedError();
-    return this.callUpstream("Game server file provider", () => this.dependencies.gameServerFiles!.listFiles(server, path, actorContext));
+    return this.callUpstream("遊戲伺服器檔案介接器", () => this.dependencies.gameServerFiles!.listFiles(server, path, actorContext));
   }
 
   async readMyFile(actorContext: ActorContext, serviceRef: string, path: string): Promise<FileContentsResponse> {
     const server = await this.getMyServer(actorContext, serviceRef);
     if (!this.dependencies.gameServerFiles) throw new MutationNotAllowedError();
-    return this.callUpstream("Game server file provider", () => this.dependencies.gameServerFiles!.readFile(server, path, actorContext));
+    return this.callUpstream("遊戲伺服器檔案介接器", () => this.dependencies.gameServerFiles!.readFile(server, path, actorContext));
   }
 
   async getMyStartupConfig(actorContext: ActorContext, serviceRef: string): Promise<StartupConfigResponse> {
     const server = await this.getMyServer(actorContext, serviceRef);
     if (!this.dependencies.gameServerFiles) throw new MutationNotAllowedError();
-    return this.callUpstream("Game server startup provider", () => this.dependencies.gameServerFiles!.getStartupConfig(server, actorContext));
+    return this.callUpstream("遊戲伺服器啟動設定介接器", () => this.dependencies.gameServerFiles!.getStartupConfig(server, actorContext));
   }
 
   /** Called only by the approval workflow after it has consumed a single-use approval. */
@@ -191,16 +191,16 @@ export class HostingSupportService {
     if (server.serviceRef !== operation.serviceRef) throw new ServiceNotOwnedError();
     if (operation.operation === "update_startup_variable") {
       if (!this.dependencies.gameServerFiles) throw new MutationNotAllowedError();
-      const startup = await this.callUpstream("Game server startup provider", () =>
+      const startup = await this.callUpstream("遊戲伺服器啟動設定介接器", () =>
         this.dependencies.gameServerFiles!.getStartupConfig(server, actorContext));
       const variable = startup.variables.find((item) => item.key === operation.key);
       if (!variable?.editable) throw new MutationNotAllowedError();
     }
-    await this.callUpstream("Game server mutation provider", () =>
+    await this.callUpstream("遊戲伺服器變更介接器", () =>
       this.dependencies.gameServerMutations!.execute(operation, server, actorContext)
     );
     const verified = await this.getMyServer(actorContext, operation.serviceRef);
-    if (verified.status === "unknown") throw new UpstreamUnavailableError("Game server mutation verification");
+    if (verified.status === "unknown") throw new UpstreamUnavailableError("遊戲伺服器變更結果驗證");
   }
 
   /** Low-risk, reversible remediation. Ownership and active state are checked immediately before execution. */
@@ -216,7 +216,7 @@ export class HostingSupportService {
     // readback may leave the provider mutation uncertain, so never retry it
     // immediately from the same actor/service pair.
     this.#restartAt.set(key, now);
-    await this.callUpstream("Game server mutation provider", () =>
+    await this.callUpstream("遊戲伺服器變更介接器", () =>
       this.dependencies.gameServerMutations!.restart(server, actorContext)
     );
     // Read back through the same ownership path before reporting the request as
@@ -224,7 +224,7 @@ export class HostingSupportService {
     // the target is still resolvable and the provider returned a known status.
     const verified = await this.getMyServer(actorContext, serviceRef);
     if (!Value.Check(GameServerSchema, verified) || verified.status === "unknown") {
-      throw new UpstreamUnavailableError("Game server mutation verification");
+      throw new UpstreamUnavailableError("遊戲伺服器變更結果驗證");
     }
   }
 

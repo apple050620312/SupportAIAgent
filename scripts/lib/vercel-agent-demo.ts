@@ -1,10 +1,10 @@
-/** Offline-only bridge around the existing synthetic harness. Not a production host adapter. */
+/** 由合成資料提供離線展示的客服單脈絡。 */
 import { MockLanguageModelV4 } from "ai/test";
 import { createVercelTicketRunner, FileHistoryStore, SupportCoreClient, type DraftVerifier, type TrustedAgentSession } from "@support-ai-agent/agent-loop";
 import type { LanguageModel } from "ai";
 import type { createMockSupport } from "./mock-support.js";
 
-export const DEMO_PASSAGE = "Query status and confirm the result with the customer.";
+export const DEMO_PASSAGE = "請查詢伺服器狀態（status），再向客戶確認結果。";
 export const DEMO_ANSWER = `${DEMO_PASSAGE} [synthetic/recovery.md:1-2]`;
 export function mockText(text: string) {
   return {

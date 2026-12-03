@@ -23,7 +23,7 @@ describe("manual read-only support probe", () => {
   it("requires every target to be HTTPS before making WHMCS requests", async () => {
     const env = { ...environment(), PTERODACTYL_BASE_URL: "http://remote.example.invalid" };
     const fetchMock = vi.fn<typeof fetch>();
-    await expect(probeReadOnlySupport(env, fetchMock)).rejects.toThrow("configuration");
+    await expect(probeReadOnlySupport(env, fetchMock)).rejects.toThrow("供應商設定無效");
     expect(fetchMock).not.toHaveBeenCalled();
   });
   it("stops on identity failure without treating it as not linked", async () => {

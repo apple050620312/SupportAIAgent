@@ -22,10 +22,10 @@ const key = "synthetic-offline-context-key-not-for-deployment";
 export const MOCK_ARTICLE_REF = `kb:${"a".repeat(64)}`;
 const mockKnowledge: SupportKnowledgeProvider = {
   search: () => Promise.resolve({ trust: "reference_only", matches: [{ articleRef: MOCK_ARTICLE_REF,
-    source: "synthetic/recovery.md", title: "Synthetic recovery", heading: "Verification", startLine: 1, endLine: 2,
-    excerpt: "Query status and confirm the result with the customer." }] }),
+    source: "synthetic/recovery.md", title: "模擬的故障排查", heading: "Verification", startLine: 1, endLine: 2,
+    excerpt: "請查詢伺服器狀態（status），再向客戶確認結果。" }] }),
   read: (request) => Promise.resolve(request.articleRef === MOCK_ARTICLE_REF ? { trust: "reference_only", articleRef: MOCK_ARTICLE_REF,
-    source: "synthetic/recovery.md", title: "Synthetic recovery", content: "# Synthetic recovery\nQuery status and confirm the result with the customer.",
+    source: "synthetic/recovery.md", title: "模擬的故障排查", content: "# 模擬的故障排查\n請查詢伺服器狀態（status），再向客戶確認結果。",
     startLine: 1, endLine: 2, totalLines: 2 } : null)
 };
 function json(value: unknown): Response {

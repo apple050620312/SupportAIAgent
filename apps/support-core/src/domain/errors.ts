@@ -21,7 +21,7 @@ export class IdentityNotLinkedError extends SupportDomainError {
   readonly code = "IDENTITY_NOT_LINKED" as const;
 
   constructor() {
-    super("The Discord actor is not linked to a customer");
+    super("此 Discord 使用者尚未綁定客戶帳戶");
   }
 }
 
@@ -29,7 +29,7 @@ export class ServiceNotFoundError extends SupportDomainError {
   readonly code = "SERVICE_NOT_FOUND" as const;
 
   constructor() {
-    super("The requested hosting service was not found");
+    super("找不到指定的託管服務");
   }
 }
 
@@ -37,7 +37,7 @@ export class ServiceNotOwnedError extends SupportDomainError {
   readonly code = "SERVICE_NOT_OWNED" as const;
 
   constructor() {
-    super("The requested hosting service is not owned by the resolved customer");
+    super("指定的託管服務不屬於已驗證的客戶");
   }
 }
 
@@ -45,7 +45,7 @@ export class ServerNotFoundError extends SupportDomainError {
   readonly code = "SERVER_NOT_FOUND" as const;
 
   constructor() {
-    super("No game server was found for the owned hosting service");
+    super("找不到此自有託管服務對應的遊戲伺服器");
   }
 }
 
@@ -54,22 +54,22 @@ export class UpstreamUnavailableError extends SupportDomainError {
   readonly provider: string;
 
   constructor(provider: string, options?: ErrorOptions) {
-    super(`${provider} is currently unavailable`, options);
+    super(`目前無法使用${provider}`, options);
     this.provider = provider;
   }
 }
 
 export class MutationNotAllowedError extends SupportDomainError {
   readonly code = "MUTATION_NOT_ALLOWED" as const;
-  constructor() { super("This support operation requires a different approval"); }
+  constructor() { super("此客服操作需要符合該操作的核准"); }
 }
 
 export class MutationRateLimitedError extends SupportDomainError {
   readonly code = "MUTATION_RATE_LIMITED" as const;
-  constructor() { super("This support operation was recently requested"); }
+  constructor() { super("近期已提出此客服操作"); }
 }
 
 export class KnowledgeNotFoundError extends SupportDomainError {
   readonly code = "KNOWLEDGE_NOT_FOUND" as const;
-  constructor() { super("The knowledge article or requested lines are no longer available; search again"); }
+  constructor() { super("此知識庫文章或指定行數已無法使用，請重新搜尋"); }
 }

@@ -79,17 +79,17 @@ export function registerReadOnlyRoutes(app: FastifyInstance, delivery: ReadOnlyD
   });
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof TicketDeniedError) {
-      return reply.code(403).send({ code: "TICKET_ACCESS_DENIED", message: "Ticket access denied" });
+      return reply.code(403).send({ code: "TICKET_ACCESS_DENIED", message: "無權存取客服單" });
     }
     if (error instanceof SupportDomainError) {
-      if (error.code === "SERVICE_NOT_OWNED") return reply.code(404).send({ code: "SERVICE_NOT_FOUND", message: "The requested hosting service was not found" });
+      if (error.code === "SERVICE_NOT_OWNED") return reply.code(404).send({ code: "SERVICE_NOT_FOUND", message: "找不到指定的託管服務" });
       const status = error.code === "UPSTREAM_UNAVAILABLE" ? 503 : error.code === "MUTATION_NOT_ALLOWED" ? 403 : error.code === "MUTATION_RATE_LIMITED" ? 429 : 404;
       return reply.code(status).send({ code: error.code, message: error.message });
     }
     if (typeof error === "object" && error !== null && "validation" in error) {
-      return reply.code(400).send({ code: "INVALID_REQUEST", message: "Invalid support request" });
+      return reply.code(400).send({ code: "INVALID_REQUEST", message: "客服請求格式無效" });
     }
-    return reply.code(503).send({ code: "UPSTREAM_UNAVAILABLE", message: "Support operation unavailable" });
+    return reply.code(503).send({ code: "UPSTREAM_UNAVAILABLE", message: "客服操作無法使用" });
   });
 
   app.addHook("onRequest", async (request, reply) => {
@@ -101,7 +101,7 @@ export function registerReadOnlyRoutes(app: FastifyInstance, delivery: ReadOnlyD
       tool: operation, inputDigest: createHash("sha256").update(request.url).digest("hex"),
       approvalReference: null as string | null, decision: "pending" as "pending" | "allow" | "deny" };
     invocations.set(request, entry);
-    if (!delivery.invocationAudit) throw new UpstreamUnavailableError("Invocation audit");
+    if (!delivery.invocationAudit) throw new UpstreamUnavailableError("工具呼叫稽核");
     await delivery.invocationAudit.append({ ...entry, outcome: "attempt" });
     const authorization = request.headers.authorization;
     let scope: TicketScope;
@@ -109,13 +109,13 @@ export function registerReadOnlyRoutes(app: FastifyInstance, delivery: ReadOnlyD
       if (!authorization?.startsWith("Bearer ")) throw new Error();
       scope = delivery.tokens.verify(authorization.slice(7));
     } catch {
-      await reply.code(401).send({ code: "UNAUTHENTICATED", message: "Trusted ticket context required" });
+      await reply.code(401).send({ code: "UNAUTHENTICATED", message: "需要可信任的客服單簽章憑證" });
       return;
     }
     entry.actor = scope.discordUserId;
     let ticket;
     try { ticket = await delivery.tickets.read(scope); }
-    catch { throw new UpstreamUnavailableError("Ticket access provider"); }
+    catch { throw new UpstreamUnavailableError("客服單存取介接器"); }
     if (!ticket || ticket.scope.discordUserId !== scope.discordUserId || ticket.scope.guildId !== scope.guildId ||
         ticket.scope.channelId !== scope.channelId || !(request.routeOptions.url === "/v1/me/handoff"
           ? ["AI_ACTIVE", "WAITING_CUSTOMER", "HUMAN_NEEDED"] : ["AI_ACTIVE", "WAITING_CUSTOMER"]).includes(ticket.state)) {
@@ -174,7 +174,7 @@ export function registerReadOnlyRoutes(app: FastifyInstance, delivery: ReadOnlyD
     catch { throw new TicketDeniedError(); }
     let current;
     try { current = await delivery.tickets.read(established.scope); }
-    catch { throw new UpstreamUnavailableError("Ticket access provider"); }
+    catch { throw new UpstreamUnavailableError("客服單存取介接器"); }
     if (!current || current.scope.discordUserId !== established.scope.discordUserId ||
         current.scope.guildId !== established.scope.guildId || current.scope.channelId !== established.scope.channelId ||
         !["AI_ACTIVE", "WAITING_CUSTOMER"].includes(current.state)) throw new TicketDeniedError();
@@ -195,14 +195,14 @@ export function registerReadOnlyRoutes(app: FastifyInstance, delivery: ReadOnlyD
     schema: { body: KnowledgeSearchRequestSchema, querystring: noQuery, response: { 200: KnowledgeSearchResponseSchema, ...errors } }
   }, async (request) => {
     context(request);
-    if (!delivery.knowledge) throw new UpstreamUnavailableError("Support knowledge");
+    if (!delivery.knowledge) throw new UpstreamUnavailableError("客服知識庫");
     return delivery.knowledge.search(request.body, request.signal);
   });
   app.post<{ Body: KnowledgeReadRequest }>("/v1/me/knowledge/read", {
     schema: { body: KnowledgeReadRequestSchema, querystring: noQuery, response: { 200: KnowledgeReadResponseSchema, ...errors } }
   }, async (request) => {
     context(request);
-    if (!delivery.knowledge) throw new UpstreamUnavailableError("Support knowledge");
+    if (!delivery.knowledge) throw new UpstreamUnavailableError("客服知識庫");
     return delivery.knowledge.read(request.body, request.signal);
   });
   app.get("/v1/me/identity", { schema: { querystring: noQuery, response: { 200: Type.Object({ linked: Type.Literal(true) }), ...errors } } },
@@ -233,7 +233,7 @@ export function registerReadOnlyRoutes(app: FastifyInstance, delivery: ReadOnlyD
     schema: { params: selector, querystring: noQuery, response: { 200: ServerResourcesSchema, ...errors } }
   }, async (request) => {
     const server = await delivery.support.getMyServer(context(request).actor, request.params.serviceRef);
-    if (!server.resources) throw new UpstreamUnavailableError("Game server resources");
+    if (!server.resources) throw new UpstreamUnavailableError("遊戲伺服器資源");
     return server.resources;
   });
   app.post<{ Params: { serviceRef: string } }>("/v1/me/servers/:serviceRef/restart", {
@@ -254,7 +254,7 @@ export function registerReadOnlyRoutes(app: FastifyInstance, delivery: ReadOnlyD
   app.post<{ Body: MutationOperation }>("/v1/me/mutation-proposals", {
     schema: { body: MutationOperationSchema, querystring: noQuery, response: { 200: MutationProposalResponseSchema, ...errors } }
   }, async (request) => {
-    if (!delivery.approvals) throw new UpstreamUnavailableError("Mutation approval store");
+    if (!delivery.approvals) throw new UpstreamUnavailableError("變更核准儲存介面");
     const current = await delivery.tickets.read(context(request).scope);
     if (!current) throw new TicketDeniedError();
     const customer = await delivery.support.resolveCustomer(context(request).actor);
@@ -265,7 +265,7 @@ export function registerReadOnlyRoutes(app: FastifyInstance, delivery: ReadOnlyD
   app.post<{ Body: ExecuteMutationRequest }>("/v1/me/mutation-executions", {
     schema: { body: ExecuteMutationRequestSchema, querystring: noQuery, response: { 200: ExecuteMutationResponseSchema, ...errors } }
   }, async (request) => {
-    if (!delivery.approvals) throw new UpstreamUnavailableError("Mutation approval store");
+    if (!delivery.approvals) throw new UpstreamUnavailableError("變更核准儲存介面");
     const current = await delivery.tickets.read(context(request).scope);
     if (!current) throw new TicketDeniedError();
     const approval = delivery.approvals.consume(request.body.approvalId, context(request).scope, current.revision);
@@ -286,15 +286,15 @@ export function registerReadOnlyRoutes(app: FastifyInstance, delivery: ReadOnlyD
   app.post<{ Params: { approvalId: string } }>("/v1/staff/mutation-approvals/:approvalId/approve", {
     schema: { params: Type.Object({ approvalId: Type.String() }), response: { 200: Type.Object({ approved: Type.Literal(true) }), ...errors } }
   }, async (request, reply) => {
-    if (!delivery.approvals || !delivery.staffApprovalToken || request.headers["x-staff-approval"] !== delivery.staffApprovalToken) return reply.code(403).send({ code: "TICKET_ACCESS_DENIED", message: "Staff approval required" });
-    if (!delivery.approvals.approve(request.params.approvalId)) return reply.code(404).send({ code: "MUTATION_NOT_ALLOWED", message: "Approval is missing or expired" });
+    if (!delivery.approvals || !delivery.staffApprovalToken || request.headers["x-staff-approval"] !== delivery.staffApprovalToken) return reply.code(403).send({ code: "TICKET_ACCESS_DENIED", message: "需要客服人員核准" });
+    if (!delivery.approvals.approve(request.params.approvalId)) return reply.code(404).send({ code: "MUTATION_NOT_ALLOWED", message: "缺少有效的操作核准" });
     return { approved: true as const };
   });
   app.post<{ Body: HandoffRequest }>("/v1/me/handoff", {
     schema: { body: HandoffRequestSchema, querystring: noQuery, response: { 200: Type.Object({ requested: Type.Literal(true) }), ...errors } }
   }, async (request) => {
     try { await delivery.tickets.handoff(context(request).scope, request.body); }
-    catch { throw new UpstreamUnavailableError("Ticket handoff provider"); }
+    catch { throw new UpstreamUnavailableError("客服單交接介接器"); }
     return { requested: true };
   });
 }

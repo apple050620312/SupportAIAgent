@@ -181,7 +181,7 @@ describe("characterization execution safety", () => {
     environment.TEST_UNLINKED_DISCORD_ID = LINKED_DISCORD_ID;
     const fetchMock = vi.fn();
     await expect(characterizeGetClientId(environment, fetchMock))
-      .rejects.toThrow("must be different");
+      .rejects.toThrow("測試帳戶必須不同");
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -248,7 +248,7 @@ describe("characterization execution safety", () => {
     const remoteFetch = vi.fn();
     await expect(
       characterizeGetClientId(remoteEnvironment, remoteFetch)
-    ).rejects.toThrow("must use HTTPS");
+    ).rejects.toThrow("必須使用 HTTPS");
     expect(remoteFetch).not.toHaveBeenCalled();
 
     const localEnvironment = validEnvironment();

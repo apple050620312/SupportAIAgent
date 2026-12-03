@@ -95,7 +95,7 @@ function requireValue(
 ): string {
   const value = environment[name];
   if (value === undefined || value.length === 0) {
-    throw new CharacterizationSetupError(`${name} is required`);
+    throw new CharacterizationSetupError(`必須設定 ${name}`);
   }
   return value;
 }
@@ -107,7 +107,7 @@ function requireSnowflake(
   const value = requireValue(environment, name);
   if (!isCanonicalDiscordSnowflake(value)) {
     throw new CharacterizationSetupError(
-      `${name} must be a canonical 17-20 digit Discord snowflake`
+      `${name} 必須是 17 至 20 位的有效 Discord snowflake`
     );
   }
   return value;
@@ -123,7 +123,7 @@ function optionalSnowflake(
   }
   if (!isCanonicalDiscordSnowflake(value)) {
     throw new CharacterizationSetupError(
-      `${name} must be a canonical 17-20 digit Discord snowflake when provided`
+      `${name} 如有設定，須為 17 至 20 位的有效 Discord snowflake`
     );
   }
   return value;
@@ -134,17 +134,17 @@ function createEndpoint(baseUrlValue: string): URL {
   try {
     baseUrl = new URL(baseUrlValue);
   } catch {
-    throw new CharacterizationSetupError("WHMCS_BASE_URL must be a valid URL");
+    throw new CharacterizationSetupError("WHMCS_BASE_URL 必須是有效的 URL");
   }
 
   if (baseUrl.username !== "" || baseUrl.password !== "") {
     throw new CharacterizationSetupError(
-      "WHMCS_BASE_URL must not contain credentials"
+      "WHMCS_BASE_URL 不得包含帳密"
     );
   }
   if (baseUrl.search !== "" || baseUrl.hash !== "") {
     throw new CharacterizationSetupError(
-      "WHMCS_BASE_URL must not contain a query string or fragment"
+      "WHMCS_BASE_URL 不得包含查詢字串或片段"
     );
   }
 
@@ -153,12 +153,12 @@ function createEndpoint(baseUrlValue: string): URL {
     baseUrl.protocol === "http:" && localhostNames.has(baseUrl.hostname);
   if (baseUrl.protocol !== "https:" && !isLocalHttp) {
     throw new CharacterizationSetupError(
-      "WHMCS_BASE_URL must use HTTPS unless the host is localhost"
+      "遠端的 WHMCS_BASE_URL 必須使用 HTTPS"
     );
   }
   if (baseUrl.pathname.endsWith(".php")) {
     throw new CharacterizationSetupError(
-      "WHMCS_BASE_URL must be the WHMCS installation base, not an API file"
+      "WHMCS_BASE_URL 必須指向 WHMCS 安裝根址"
     );
   }
 
@@ -171,7 +171,7 @@ function loadConfiguration(
 ): CharacterizationConfig {
   if (environment.CHARACTERIZATION_ACK !== CHARACTERIZATION_ACKNOWLEDGEMENT) {
     throw new CharacterizationSetupError(
-      `CHARACTERIZATION_ACK must equal ${CHARACTERIZATION_ACKNOWLEDGEMENT}`
+      `CHARACTERIZATION_ACK 必須設為 ${CHARACTERIZATION_ACKNOWLEDGEMENT}`
     );
   }
 
@@ -182,7 +182,7 @@ function loadConfiguration(
   const unlinked = requireSnowflake(environment, "TEST_UNLINKED_DISCORD_ID");
   if (linked === unlinked) {
     throw new CharacterizationSetupError(
-      "Linked and unlinked test identities must be different"
+      "已綁定與未綁定的測試帳戶必須不同"
     );
   }
   const closed = optionalSnowflake(

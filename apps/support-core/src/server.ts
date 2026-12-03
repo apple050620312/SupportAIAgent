@@ -7,6 +7,6 @@ const app = buildApp({ logger: { level: config.logLevel } });
 try {
   await app.listen({ host: config.host, port: config.port });
 } catch (error: unknown) {
-  app.log.error({ err: error }, "Support Core failed to start");
+  app.log.error({ err: error }, "Support Core 啟動失敗");
   process.exitCode = 1;
 }
