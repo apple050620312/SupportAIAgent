@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { buildApp } from "../../apps/support-core/dist/src/app.js";
 import { ServiceNotFoundError } from "../../apps/support-core/dist/src/domain/errors.js";
 import { prepareTicketObserver, prepareTicketSupport } from "../lib/ticket-support-setup.js";
 
@@ -67,6 +68,13 @@ describe("手動啟動原版 bot 的草稿模式設定", () => {
 const actor = { actor: { discordUserId: "18446744073709551610" }, correlationId: "synthetic" };
 const serviceRef = "whmcs-service:1";
 const serverPath = "/api/client/servers/00000000-0000-4000-8000-000000000001";
+const resources = {
+  memoryBytes: 1024,
+  cpuPercent: 5.5,
+  diskBytes: 2048,
+  memoryLimitBytes: 536_870_912,
+  diskLimitBytes: 1_073_741_824
+};
 
 function providerFixture() {
   const env = environment();
@@ -124,7 +132,7 @@ function providerFixture() {
 }
 
 describe("Pterodactyl 唯讀服務設定", () => {
-  it("透過 Core 讀取自有伺服器的檔案目錄、內容及啟動設定", async () => {
+  it("透過 Core 讀取自有伺服器的檔案、啟動設定、日誌與資源用量", async () => {
     const { support } = providerFixture();
     await expect(support.listMyFiles(actor, serviceRef)).resolves.toEqual({
       path: "/", entries: [{ name: "server.properties", directory: false }]
@@ -136,13 +144,10 @@ describe("Pterodactyl 唯讀服務設定", () => {
       startupCommand: "java -jar server.jar", dockerImages: ["ghcr.io/example/java"],
       variables: [{ key: "SERVER_JARFILE", value: "server.jar", editable: true }]
     });
-  });
-
-  it("透過 Core 讀取自有伺服器已遮蔽的日誌", async () => {
-    const { support } = providerFixture();
     await expect(support.getServerLogs(actor, serviceRef)).resolves.toEqual({
       trust: "untrusted_data", lines: ["伺服器啟動", "password=[REDACTED]"]
     });
+    await expect(support.getMyServer(actor, serviceRef)).resolves.toMatchObject({ status: "running", resources });
   });
 
   it("在聯絡 Pterodactyl 前拒絕讀取其他客戶的伺服器資料", async () => {
@@ -152,6 +157,40 @@ describe("Pterodactyl 唯讀服務設定", () => {
     await expect(support.readMyFile(actor, foreignRef, "/server.properties")).rejects.toBeInstanceOf(ServiceNotFoundError);
     await expect(support.getMyStartupConfig(actor, foreignRef)).rejects.toBeInstanceOf(ServiceNotFoundError);
     await expect(support.getServerLogs(actor, foreignRef)).rejects.toBeInstanceOf(ServiceNotFoundError);
+    await expect(support.getMyServer(actor, foreignRef)).rejects.toBeInstanceOf(ServiceNotFoundError);
     expect(fetchMock.mock.calls.every(([url]) => url === `${env.WHMCS_BASE_URL}/includes/api.php`)).toBe(true);
+  });
+
+  it("透過既有的 Core 路由回傳客服單所選伺服器的狀態及資源用量", async () => {
+    const { support, tokens, guildId, channelIds } = providerFixture();
+    const scope = { discordUserId: actor.actor.discordUserId, guildId, channelId: [...channelIds][0]! };
+    const app = buildApp({
+      logger: false,
+      readOnly: {
+        support,
+        tokens,
+        tickets: {
+          read: () => Promise.resolve({ scope, revision: 1, state: "AI_ACTIVE" }),
+          handoff: () => Promise.resolve()
+        },
+        selectedResources: {
+          serviceForTicket: () => Promise.resolve(serviceRef),
+          invoiceForTicket: () => Promise.resolve(null)
+        },
+        invocationAudit: { append: () => Promise.resolve() }
+      }
+    });
+    try {
+      const headers = { authorization: `Bearer ${tokens.issue(scope)}` };
+      const route = `/v1/me/servers/${encodeURIComponent(serviceRef)}`;
+      const status = await app.inject({ method: "GET", url: `${route}/status`, headers });
+      expect(status.statusCode).toBe(200);
+      expect(status.json()).toEqual({ serviceRef, status: "running" });
+      const usage = await app.inject({ method: "GET", url: `${route}/resources`, headers });
+      expect(usage.statusCode).toBe(200);
+      expect(usage.json()).toEqual(resources);
+    } finally {
+      await app.close();
+    }
   });
 });
