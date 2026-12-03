@@ -31,6 +31,17 @@ describe("draft intent guidance", () => {
     expect(DRAFT_INTENT_GUIDANCE).toMatch(/read-only tools/i);
   });
 
+  it("is open-ended: the listed situations are examples, not a fixed classification", () => {
+    expect(DRAFT_INTENT_GUIDANCE).toMatch(/EXAMPLES.*not an exhaustive list/i);
+    expect(DRAFT_INTENT_GUIDANCE).toMatch(/not a classification to force/i);
+    expect(DRAFT_INTENT_GUIDANCE).toMatch(/Use your own judgment/i);
+    expect(DRAFT_INTENT_GUIDANCE).toMatch(/frustrated/i);
+    expect(DRAFT_INTENT_GUIDANCE).toMatch(/several parts/i);
+    expect(DRAFT_INTENT_GUIDANCE).toMatch(/cannot fulfil/i);
+    expect(DRAFT_INTENT_GUIDANCE).toMatch(/testing or joking/i);
+    expect(DRAFT_INTENT_GUIDANCE).toMatch(/changes their request/i);
+  });
+
   it("keeps the live prompt free of shadow-only intent guidance and ticket context", async () => {
     const { root, harness, request, signal } = await setup();
     const model = new MockLanguageModelV4({ doGenerate: [mockCall("search_support_knowledge", { query: "status" }), mockText(DEMO_ANSWER)] });
