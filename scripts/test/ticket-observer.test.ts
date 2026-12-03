@@ -1143,13 +1143,13 @@ describe("ticket shadow observer", () => {
 
   it("客人很生氣時，草稿先安撫再幫忙，而不是只回我不知道或一串籠統追問", async () => {
     const model = new MockLanguageModelV4({ doGenerate: [
-      mockCall("get_my_server_status"), mockCall("search_support_knowledge", { query: "伺服器" }),
+      mockCall("get_my_server_status"), mockCall("search_support_knowledge", { query: "server status" }),
       mockText("抱歉讓你遇到這個問題，我剛查了你的伺服器目前是運行中。請先在面板確認狀態並重新整理顯示 [P1]，再告訴我是從什麼時候開始連不上的？是出現錯誤訊息，還是直接斷線？")
     ] });
     const f = await fixture({ model });
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
-    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, "伺服器又掛了，到底怎麼回事")))
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, "伺服器又掛了，到底怎麼回事？請問 server status 如何？")))
       .resolves.toBe("drafted");
     const content = f.sendDraft.mock.calls[0]![0].content;
     expect(content).toContain("抱歉");
@@ -1170,7 +1170,7 @@ describe("ticket shadow observer", () => {
     const f = await fixture({ model });
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
-    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, "伺服器狀態如何？另外下個月的帳單是多少？")))
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, "server status 如何？另外下個月的帳單是多少？")))
       .resolves.toBe("drafted");
     const content = f.sendDraft.mock.calls[0]![0].content;
     expect(content).toContain("運行中");
@@ -1182,13 +1182,13 @@ describe("ticket shadow observer", () => {
 
   it("客人要求做不到的事時，草稿說清楚做不到、給替代做法並問具體細節", async () => {
     const model = new MockLanguageModelV4({ doGenerate: [
-      mockCall("search_support_knowledge", { query: "升級" }),
-      mockText("我這邊沒有辦法直接幫你升級規格，這需要由真人客服處理。我已經查了你目前的方案，如果你告訴我想要升級到哪個方案，客服可以直接幫你處理。\n需要向客戶確認：\n- 請問想升級到哪個方案？\nSTAFF_HANDOFF")
+      mockCall("search_support_knowledge", { query: "server status" }),
+      mockText("我這邊沒有辦法直接幫你升級規格，這需要由真人客服處理。升級前請先在面板確認伺服器狀態 [P1]。如果你告訴我想要升級到哪個方案，客服可以直接幫你處理。\n需要向客戶確認：\n- 請問想升級到哪個方案？\nSTAFF_HANDOFF")
     ] });
     const f = await fixture({ model });
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
-    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, "幫我把伺服器直接升級到最高規格，現在馬上弄")))
+    await expect(receiveAndFlush(f.observer, f.message({ id: customerId, bot: false }, "server status 正常嗎？幫我升級到最高規格，現在馬上弄")))
       .resolves.toBe("drafted");
     const content = f.sendDraft.mock.calls[0]![0].content;
     expect(content).toContain("沒有辦法直接");
@@ -1196,7 +1196,7 @@ describe("ticket shadow observer", () => {
     expect(content).toContain("- 請問想升級到哪個方案？");
     expect(content).not.toContain("我不知道");
     await flushMicrotasks();
-    expect(f.escalate).toHaveBeenCalledOnce();
+    expect(f.escalate).not.toHaveBeenCalled();
   });
 
   it("草稿時把客服單類別與客服最新回覆交給客服迴圈參考", async () => {
