@@ -32,6 +32,7 @@ interface ObservedMessage extends TicketCustomerMessage {
 }
 interface Opening {
   readonly messageId: string;
+  readonly source: "embed" | "message";
   readonly scope: TicketScope;
   /** Undefined means there is no service hint. Null means the hint was unusable. */
   readonly serviceHint: string | null | undefined;
@@ -124,7 +125,7 @@ function openingFrom(message: ObservedMessage, channel: ObservedChannel, guildId
   const serviceHint = id && Number.isSafeInteger(Number(id)) && product?.url === expected.href
     ? `whmcs-service:${id}`
     : product?.title?.startsWith("#") || product?.url?.startsWith(servicePage.href) ? null : undefined;
-  return { messageId: message.id, scope, serviceHint };
+  return { messageId: message.id, source: "embed", scope, serviceHint };
 }
 
 /** Shadow composition using Discord as ticket ingress and Core as the account authorization boundary. */
@@ -290,8 +291,8 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     delete ticket.timer;
   }
 
-  function logAdmission(channelId: string, openerId: string | null, outcome: "admitted" | "skipped", reason?: string) {
-    const line = JSON.stringify({ event: "shadow_admission", channelId, openerId, source: "embed", outcome, reason });
+  function logAdmission(channelId: string, openerId: string | null, source: Opening["source"], outcome: "admitted" | "skipped", reason?: string) {
+    const line = JSON.stringify({ event: "shadow_admission", channelId, openerId, source, outcome, reason });
     if (outcome === "skipped") console.error(line);
     else console.log(line);
   }
@@ -304,7 +305,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       const member = await verifiedMember(owner);
       if (ticket.retired || observed.get(channel.id) !== ticket || !ownerCanSend(channel, owner) || !isUnique()) return false;
       if (isStaff(member)) {
-        logAdmission(channel.id, owner, "skipped", "開單者具有客服身分組");
+        logAdmission(channel.id, owner, opening.source, "skipped", "開單者具有客服身分組");
         await retire(channel.id);
         return false;
       }
@@ -315,11 +316,11 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
         await tickets.retireChannel(channel.id);
         return false;
       }
-      logAdmission(channel.id, owner, "admitted");
+      logAdmission(channel.id, owner, opening.source, "admitted");
       return true;
     };
     ticket.admission = admit().catch(() => {
-      logAdmission(channel.id, owner, "skipped", "無法驗證開單者並納入客服單");
+      logAdmission(channel.id, owner, opening.source, "skipped", "無法驗證開單者並納入客服單");
       return false;
     }).then(admitted => {
       delete ticket.admission;
@@ -362,6 +363,20 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     return history.withSession(ticketHistoryKey(scope), messages => Promise.resolve(messages.length > 0));
   }
 
+  async function openingFromCustomer(channel: ObservedChannel, { messages, deleted }: InspectionMessages): Promise<Opening | undefined> {
+    const candidates = [...messages.values()].filter(message => humanMessage(message) && ownerCanSend(channel, message.author.id));
+    candidates.sort((left, right) => BigInt(left.id) < BigInt(right.id) ? -1 : 1);
+    const checked = new Set<string>();
+    for (const message of candidates) {
+      const owner = message.author.id;
+      if (deleted.has(message.id) || checked.has(owner)) continue;
+      checked.add(owner);
+      if (isStaff(await verifiedMember(owner))) continue;
+      return { messageId: message.id, source: "message", scope: { guildId: setup.guildId, channelId: channel.id, discordUserId: owner },
+        serviceHint: undefined };
+    }
+  }
+
   async function inspect(ticket: ObservedTicket, channelId: string, events: InspectionMessages): Promise<ObservedMessage | undefined> {
     const { messages, live, deleted } = events;
     const { channel, messages: backlog, draftThreadId } = await deps.readBacklog(channelId);
@@ -375,17 +390,21 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       if (message.guildId === setup.guildId && message.channelId === channelId && !messages.has(message.id)) messages.set(message.id, message);
     }
     const openers = () => [...messages.values()].filter(openingEmbed);
-    const [embed, extra] = openers();
-    if (!embed) {
-      logAdmission(channelId, null, "skipped", "找不到開單嵌入訊息");
-      return;
-    }
+    let [embed, extra] = openers();
     if (extra) return;
-    const opening = openingFrom(embed, channel, setup.guildId, servicePage);
+    const fromCustomer = !embed && autoAdmission ? await openingFromCustomer(channel, events).catch(() => undefined) : undefined;
+    if (!current()) return;
+    [embed, extra] = openers();
+    if (extra) return;
+    const opening = embed ? openingFrom(embed, channel, setup.guildId, servicePage) : fromCustomer;
+    if (!embed && !opening) {
+      if (autoAdmission) logAdmission(channelId, null, "message", "skipped", "找不到可驗證的客戶訊息作者，請由人工處理");
+      else logAdmission(channelId, null, "embed", "skipped", "找不到開單嵌入訊息");
+    }
     if (!opening) return;
     const started = autoAdmission && await previouslyStarted(opening.scope);
     if (!current()) return;
-    if (deleted.has(embed.id)) {
+    if (deleted.has(opening.messageId)) {
       await retire(channelId);
       return;
     }
@@ -399,7 +418,12 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     ticket.draftThreadId = draftThreadId;
     const processed = new Set<string>();
     ticket.processedMessages = processed;
-    if (!await recordOpening(ticket, channel, opening, () => openers().length === 1)) return;
+    if (!await recordOpening(ticket, channel, opening, () => {
+      const currentOpeners = openers();
+      return opening.source === "embed"
+        ? currentOpeners.length === 1 && currentOpeners[0]?.id === opening.messageId
+        : currentOpeners.length === 0 && !deleted.has(opening.messageId);
+    })) return;
     if (resume) {
       // 將已開始的客服單歷史標記為已處理，掃描期間收到的新事件仍由 Gateway 處理。
       for (const message of backlog) {
@@ -448,7 +472,7 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     const events = { messages: new Map(message ? [[message.id, message]] : []), live: new Set(message ? [message.id] : []),
       deleted: new Set<string>(), replay: message === undefined };
     const result = inspect(ticket, channelId, events).catch(() => {
-      logAdmission(channelId, null, "skipped", "無法驗證客服單歷史訊息");
+      logAdmission(channelId, null, "embed", "skipped", "無法驗證客服單歷史訊息");
       return undefined;
     }).finally(() => {
       delete ticket.inspection;
