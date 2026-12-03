@@ -23,7 +23,7 @@ const mockVerifier: DraftVerifier = ({ draft, passages }) => Promise.resolve({
   references: passages.filter(({ label }) => draft.includes(label)).map(({ label }) => label)
 });
 
-export function demoRunner(harness: ReturnType<typeof createMockSupport>, historyRoot: string, model: LanguageModel = createDemoModel(), selection?: string, semanticRelevance?: Parameters<typeof createVercelTicketRunner>[0]["semanticRelevance"], verifyDraft = mockVerifier, prefetchSemanticEvidence = false) {
+export function demoRunner(harness: ReturnType<typeof createMockSupport>, historyRoot: string, model: LanguageModel = createDemoModel(), selection?: string, semanticRelevance?: Parameters<typeof createVercelTicketRunner>[0]["semanticRelevance"], verifyDraft = mockVerifier, prefetchSemanticEvidence = false, draftOnly = false) {
   const coreFetch: typeof fetch = async (url, init) => {
     const parsed = new URL(typeof url === "string" ? url : url instanceof URL ? url.href : url.url);
     const response = await harness.withRequestSignal(init?.signal, () => harness.app.inject({
@@ -34,7 +34,7 @@ export function demoRunner(harness: ReturnType<typeof createMockSupport>, histor
     }));
     return new Response(response.body, { status: response.statusCode, headers: { "content-type": "application/json" } });
   };
-  return createVercelTicketRunner({ model, verifyDraft, prefetchSemanticEvidence, ...(semanticRelevance ? { semanticRelevance } : {}), core: new SupportCoreClient("https://synthetic-core.example.invalid/", coreFetch), history: new FileHistoryStore(historyRoot),
+  return createVercelTicketRunner({ model, verifyDraft, prefetchSemanticEvidence, draftOnly, ...(semanticRelevance ? { semanticRelevance } : {}), core: new SupportCoreClient("https://synthetic-core.example.invalid/", coreFetch), history: new FileHistoryStore(historyRoot),
     authenticate: async ({ sessionId, ticketToken }): Promise<TrustedAgentSession> => {
       const { scope, expiresAtMs } = harness.tokens.verifyContext(ticketToken);
       if (scope.channelId !== sessionId) throw new Error("Wrong session");
