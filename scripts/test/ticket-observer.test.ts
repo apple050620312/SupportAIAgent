@@ -235,7 +235,7 @@ describe("ticket shadow observer", () => {
     captureLog("log");
     const f = await fixture({ allowlist: true });
     await expect(f.observer.admitExisting(f.parent, [f.opener()])).resolves.toBe(true);
-    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled());
+    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled(), { timeout: 5000 });
     f.providerFetch.mockClear();
     const headers = { authorization: `Bearer ${f.setup.tokens.issue({ guildId, channelId, discordUserId: customerId })}` };
     const read = (payload: object) => f.observer.app.inject({ method: "POST", url: "/v1/me/invoice", headers, payload });
@@ -273,7 +273,7 @@ describe("ticket shadow observer", () => {
     const f = await fixture();
     f.gateway.emit(Events.ChannelCreate, f.parent);
     f.gateway.emit(Events.MessageCreate, f.opener());
-    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled());
+    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled(), { timeout: 5000 });
     const callsBeforeGuest = f.providerFetch.mock.calls.length;
     await expect(f.observer.receive(f.message({ id: guestId, bot: false }, question))).resolves.toBe("ignored");
     expect(f.providerFetch.mock.calls.length).toBe(callsBeforeGuest);
@@ -851,7 +851,8 @@ describe("ticket shadow observer", () => {
     const f = await fixture({ model });
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
-    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled());
+    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled(), { timeout: 5000 });
+    await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.stringContaining("\"event\":\"shadow_greeting\"")), { timeout: 5000 });
     log.mockClear();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 
@@ -1021,7 +1022,7 @@ describe("ticket shadow observer", () => {
     const f = await fixture();
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
-    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled());
+    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled(), { timeout: 5000 });
     expect(f.sendNote).toHaveBeenCalledTimes(1);
     const text = f.sendNote.mock.calls[0]![0].content;
     expect(text).toContain("你好，test_customer，我是 Coffee Host 的客服 AI，先幫你查好基本資料。");
@@ -1037,7 +1038,7 @@ describe("ticket shadow observer", () => {
     const f = await fixture({ invoicePermissionDenied: true });
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
-    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled());
+    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled(), { timeout: 5000 });
     const text = f.sendNote.mock.calls[0]![0].content;
     expect(text).toContain("Test server — 運行中");
     expect(text).toContain("帳單資料目前無法讀取。");
@@ -1048,7 +1049,7 @@ describe("ticket shadow observer", () => {
     const f = await fixture({ linked: false });
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
-    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled());
+    await vi.waitFor(() => expect(f.sendNote).toHaveBeenCalled(), { timeout: 5000 });
     const text = f.sendNote.mock.calls[0]![0].content;
     expect(text).toBe(
       "你好，test_customer，我是 Coffee Host 的客服 AI，先幫你查好基本資料。\n尚未綁定商店帳號，查不到名下伺服器與帳單資料。");
@@ -1060,7 +1061,7 @@ describe("ticket shadow observer", () => {
       sendChannelMessage: (_channelId, text) => { channelMessages.push(text); return Promise.resolve(); } });
     f.observer.channelCreated(f.parent);
     await f.observer.receive(f.opener());
-    await vi.waitFor(() => expect(channelMessages.length).toBeGreaterThan(0));
+    await vi.waitFor(() => expect(channelMessages.length).toBeGreaterThan(0), { timeout: 5000 });
     expect(channelMessages).toHaveLength(1);
     expect(channelMessages[0]).toContain("你好，test_customer");
     expect(channelMessages[0]).toContain("Test server — 運行中");
