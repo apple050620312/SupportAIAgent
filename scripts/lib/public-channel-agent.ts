@@ -3,9 +3,7 @@
 // 與客服單共用同一顆腦（SYSTEM_PROMPT + SHARED_INTENT_GUIDANCE），
 // 差別只在呈現方式：公開頻道直接回覆，客服單走草稿審閱。
 import { ToolLoopAgent, jsonSchema, stepCountIs, tool, type LanguageModel, type ToolSet } from "ai";
-import { Type, type TSchema } from "@sinclair/typebox";
-import { Value } from "@sinclair/typebox/value";
-import { ChannelType, PermissionFlagsBits } from "discord.js";
+import { ChannelType, PermissionFlagsBits, type GuildMember, type TextChannel } from "discord.js";
 import {
   ANSWER_LIMIT_MS, citation, evaluateCitationGate, extractHandoffClarification, renderPassageIds,
   retrievalConfidence, SHARED_INTENT_GUIDANCE, SYSTEM_PROMPT, TurnTimeout,
@@ -162,7 +160,7 @@ interface PublicRunnerInput {
 }
 
 // 轉人工時附上的「已確認」說明（給內部群的 relay 看）。
-function buildChecks(attempted: ReadonlySet<string>, linked: boolean, evidence: readonly KnowledgeSearchResponse["matches"]): string {
+function buildChecks(attempted: ReadonlySet<string>, linked: boolean, evidence: ReadonlyArray<KnowledgeSearchResponse["matches"][number]>): string {
   const parts: string[] = [];
   if (attempted.has("search_support_knowledge")) {
     parts.push(evidence.length ? `已查詢知識庫，找到 ${evidence.length} 段相關說明。` : "已查詢知識庫，未找到相關說明。");
@@ -181,13 +179,12 @@ async function runPublicReply(input: PublicRunnerInput, deps: PublicChannelAgent
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new TurnTimeout("draft")), ANSWER_LIMIT_MS);
   try {
-    const makeTool = (name: string, schema: TSchema, description: string,
+    // 工具輸入不經 Value.Check（scripts 未直接依賴 TypeBox）：
+    // schema 由 jsonSchema 傳給模型，execute 內再做防禦性檢查。
+    const makeTool = (name: string, schema: Parameters<typeof jsonSchema>[0], description: string,
       execute: (input: unknown, signal: AbortSignal) => Promise<unknown>) => tool({
       description,
-      inputSchema: jsonSchema<unknown>(schema, {
-        validate: (value) => Value.Check(schema, value)
-          ? { success: true, value } : { success: false, error: new Error("Invalid tool input") }
-      }),
+      inputSchema: jsonSchema(schema),
       execute: async (toolInput, { abortSignal = controller.signal }) => {
         abortSignal.throwIfAborted();
         attempted.add(name);
@@ -197,9 +194,11 @@ async function runPublicReply(input: PublicRunnerInput, deps: PublicChannelAgent
     const tools: ToolSet = {
       search_support_knowledge: makeTool("search_support_knowledge", KnowledgeSearchRequestSchema,
         "Search reviewed KB; reference-only passages with citations.", async (toolInput, signal) => {
-          const request = Value.Check(KnowledgeSearchRequestSchema, toolInput)
-            ? toolInput as { query: string; limit?: number }
-            : { query: prompt.slice(0, 300), limit: 8 };
+          const query = typeof (toolInput as { query?: unknown } | null)?.query === "string"
+            ? (toolInput as { query: string }).query.trim() : "";
+          const limit = typeof (toolInput as { limit?: unknown } | null)?.limit === "number"
+            ? Math.min(Math.max(Math.floor((toolInput as { limit: number }).limit), 1), 8) : 8;
+          const request = { query: query || prompt.slice(0, 300), limit };
           const response = await deps.knowledge.search(request, signal);
           const scored = response.matches.map(match => ({ match, score: retrievalConfidence(prompt, match.excerpt) }));
           let admitted = scored.filter(item => item.score >= 0.2).map(item => item.match);
@@ -220,9 +219,10 @@ async function runPublicReply(input: PublicRunnerInput, deps: PublicChannelAgent
     if (linked) {
       const refs = new Set(services.map(service => service.serviceRef));
       tools.get_my_server_status = makeTool("get_my_server_status",
-        Type.Object({ serviceRef: Type.String({ minLength: 1 }) }),
-        "Read the asker's own server status. serviceRef must be one of the listed services.", async (toolInput, signal) => {
-          const ref = (toolInput as { serviceRef: string }).serviceRef;
+        { type: "object", properties: { serviceRef: { type: "string", minLength: 1 } }, required: ["serviceRef"], additionalProperties: false },
+        "Read the asker's own server status. serviceRef must be one of the listed services.", async (toolInput, _signal) => {
+          const ref = (toolInput as { serviceRef?: unknown } | null)?.serviceRef;
+          if (typeof ref !== "string" || !ref) return "沒有這個服務，請使用清單中的 serviceRef。";
           if (!refs.has(ref)) return "沒有這個服務，請使用清單中的 serviceRef。";
           try {
             const server = await deps.support.getMyServer(actor, ref);
@@ -233,9 +233,10 @@ async function runPublicReply(input: PublicRunnerInput, deps: PublicChannelAgent
           }
         });
       tools.get_server_logs = makeTool("get_server_logs",
-        Type.Object({ serviceRef: Type.String({ minLength: 1 }) }),
-        "Read bounded redacted logs of the asker's own server.", async (toolInput, signal) => {
-          const ref = (toolInput as { serviceRef: string }).serviceRef;
+        { type: "object", properties: { serviceRef: { type: "string", minLength: 1 } }, required: ["serviceRef"], additionalProperties: false },
+        "Read bounded redacted logs of the asker's own server.", async (toolInput, _signal) => {
+          const ref = (toolInput as { serviceRef?: unknown } | null)?.serviceRef;
+          if (typeof ref !== "string" || !ref) return "沒有這個服務，請使用清單中的 serviceRef。";
           if (!refs.has(ref)) return "沒有這個服務，請使用清單中的 serviceRef。";
           try {
             const logs = await deps.support.getServerLogs(actor, ref);
@@ -246,7 +247,7 @@ async function runPublicReply(input: PublicRunnerInput, deps: PublicChannelAgent
           }
         });
       tools.get_invoice = makeTool("get_invoice",
-        Type.Object({}, { additionalProperties: false }),
+        { type: "object", properties: {}, additionalProperties: false },
         "Read the asker's latest invoice status. Never paste amounts, invoice numbers, or dates in a public reply.", async () => {
           try {
             const invoice = await deps.support.getInvoice(actor, WHMCS_LATEST_INVOICE_REF);
@@ -295,7 +296,7 @@ async function runPublicReply(input: PublicRunnerInput, deps: PublicChannelAgent
     const handoff: AgentHandoff = {
       question: prompt,
       checks: buildChecks(attempted, linked, evidence),
-      questions: clarification.questions
+      ...(clarification.questions.length ? { questions: clarification.questions.join("\n") } : {})
     };
     if (requestedHandoff) return { kind: "handoff", text: "", handoff };
     if (socialReply) return { kind: "social", text: reply };
@@ -407,8 +408,7 @@ export function createPublicChannelAgent(deps: PublicChannelAgentDependencies): 
       if (error instanceof TurnTimeout) {
         if (hosting && (await openRelay(message, {
           question: content,
-          checks: "60 秒內未能完成回答。",
-          questions: []
+          checks: "60 秒內未能完成回答。"
         }))) return "relayed";
         return "silent";
       }
@@ -443,9 +443,7 @@ export function createPublicChannelAgent(deps: PublicChannelAgentDependencies): 
 
 // 啟動時檢查：機器人能否在該頻道看訊息、發訊息、讀歷史。
 // 回傳 false 表示該頻道不可用（啟動時記錄，不讓整個代理掛掉）。
-export function canUsePublicChannel(channel: {
-  permissionsFor: (member: unknown) => { has: (permissions: bigint | bigint[]) => boolean } | null;
-}, botMember: unknown): boolean {
+export function canUsePublicChannel(channel: TextChannel, botMember: GuildMember): boolean {
   const permissions = channel.permissionsFor(botMember);
   if (!permissions) return false;
   return permissions.has([

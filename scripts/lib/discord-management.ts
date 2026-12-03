@@ -56,7 +56,7 @@ export class DiscordManagementAdapter {
     private readonly links: (proposal: TeachingProposal) => ProposalLinks = () => ({}),
     private readonly shadow?: { publishDraft: PublishShadowRelayDraft; judgeReusability: JudgeRelayReusability },
     // 公開頻道 relay 的回答貼回公開頻道（去提及）；未提供時公開 relay 無法完成。
-    private readonly public?: { postAnswer: (channelId: string, sourceMessageId: string, text: string) => Promise<void> }
+    private readonly publicAnswer?: { postAnswer: (channelId: string, sourceMessageId: string, text: string) => Promise<void> }
   ) {}
 
   private inManagement(guildId: string | null, channelId: string): boolean {
@@ -237,9 +237,9 @@ export class DiscordManagementAdapter {
     try {
       const record = await this.relay.questionForAnswer(actor, id, original.messageId!);
       const { answer, draft, messageId, outcome } = record;
-      if (!this.public || !answer || !draft || !messageId || !sourceMessageId) throw new TeachingError("conflict");
+      if (!this.publicAnswer || !answer || !draft || !messageId || !sourceMessageId) throw new TeachingError("conflict");
       if (outcome) return outcome.text;
-      await this.public.postAnswer(ticket.channelId, sourceMessageId, draft.text);
+      await this.publicAnswer.postAnswer(ticket.channelId, sourceMessageId, draft.text);
       const result = "已在公開頻道回覆。";
       await this.relay.recordOutcome(actor, id, result, "manual");
       return result;
