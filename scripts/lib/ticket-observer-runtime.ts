@@ -2,7 +2,8 @@ import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { ChannelType, Events, PermissionFlagsBits, type Client, type Message, type PrivateThreadChannel, type TextChannel } from "discord.js";
 import { createLiveDraftVerifier, createLiveModel } from "@support-ai-agent/agent-loop";
-import { DRAFT_THREAD_NAME } from "./discord-shadow.js";
+import { DRAFT_THREAD_NAME, TICKET_STAFF_ROLE_ID } from "./discord-shadow.js";
+import { attachDraftVerdictHandler } from "./draft-verdict.js";
 import { attachTicketObserverEvents, createTicketObserver, type EscalateShadowHandoff } from "./ticket-observer.js";
 import { loadTicketKnowledge, OBSERVER_BOT_ID, TicketSupportSetupError, type prepareTicketObserver } from "./ticket-support-setup.js";
 
@@ -104,12 +105,14 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
   };
   const revokeForGuild = (unavailable: { id: string }) => { if (unavailable.id === setup.guildId) revoke(); };
   let detach: (() => void) | undefined;
+  let detachVerdict: (() => void) | undefined;
   const close = async () => {
     clearInterval(sweepInterval);
     activeScan?.abort();
     client.off(Events.ShardDisconnect, revoke);
     client.off(Events.GuildUnavailable, revokeForGuild);
     client.off(Events.GuildDelete, revokeForGuild);
+    detachVerdict?.();
     if (detach) detach();
     else observer.dispose();
     await observer.app.close();
@@ -140,6 +143,11 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
     client.on(Events.GuildUnavailable, revokeForGuild);
     client.on(Events.GuildDelete, revokeForGuild);
     detach = attachTicketObserverEvents(client, observer, handlerFailure);
+    detachVerdict = attachDraftVerdictHandler(client, {
+      guildId: setup.guildId,
+      staffRoleIds: new Set([...setup.staffRoleIds, TICKET_STAFF_ROLE_ID]),
+      root, fetchChannel, botId: OBSERVER_BOT_ID
+    });
 
     for (const channelId of setup.channelIds) {
       try {
