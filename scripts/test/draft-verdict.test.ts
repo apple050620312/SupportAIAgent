@@ -37,21 +37,21 @@ function fixture(root: string, messages: FixtureMessage[]) {
   const thread = {
     id: threadId, type: 12, guildId, parentId: ticketChannelId,
     messages: {
-      fetch: vi.fn(async ({ limit, before }: { limit: number; before?: string }) => {
+      fetch: vi.fn(({ limit, before }: { limit: number; before?: string }) => {
         const all = [...map.values()].sort((a, b) => BigInt(b.id) < BigInt(a.id) ? 1 : -1);
         const filtered = before ? all.filter(message => BigInt(message.id) < BigInt(before)) : all;
-        return new Map(filtered.slice(0, limit).map(message => [message.id, message]));
+        return Promise.resolve(new Map(filtered.slice(0, limit).map(message => [message.id, message])));
       })
     },
-    send: vi.fn(async (content: string) => {
+    send: vi.fn((content: string) => {
       const id = (nextId++).toString();
       map.set(id, { id, author: { id: botId }, content });
-      return {};
+      return Promise.resolve({});
     })
   };
   const parent = {
     id: ticketChannelId, type: 0, guildId,
-    send: vi.fn(async () => ({}))
+    send: vi.fn(() => Promise.resolve({}))
   };
   const fetchChannel = (id: string) => Promise.resolve(id === threadId ? thread : id === ticketChannelId ? parent : null);
   const deps: DraftVerdictDependencies = {
@@ -71,12 +71,12 @@ function buttonInteraction(userId: string, customId: string, roles: string[] = [
     isModalSubmit: () => false,
     get deferred() { return state.deferred; },
     get replied() { return state.replied; },
-    deferUpdate: vi.fn(async () => { state.deferred = true; }),
-    reply: vi.fn(async () => { state.replied = true; }),
-    followUp: vi.fn(async () => undefined),
-    editReply: vi.fn(async () => undefined),
-    showModal: vi.fn(async () => undefined),
-    message: { edit: vi.fn(async () => undefined) }
+    deferUpdate: vi.fn(() => { state.deferred = true; }),
+    reply: vi.fn(() => { state.replied = true; }),
+    followUp: vi.fn(() => undefined),
+    editReply: vi.fn(() => undefined),
+    showModal: vi.fn(() => undefined),
+    message: { edit: vi.fn(() => undefined) }
   };
   return interaction;
 }
@@ -91,9 +91,10 @@ function modalInteraction(userId: string, customId: string, replacement: string,
   };
 }
 
-async function verdicts(root: string) {
+async function verdicts(root: string): Promise<Record<string, unknown>[]> {
   try {
-    return (await readFile(join(root, "verdicts.jsonl"), "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line));
+    return (await readFile(join(root, "verdicts.jsonl"), "utf8")).split("\n").filter(Boolean)
+      .map((line): Record<string, unknown> => JSON.parse(line) as Record<string, unknown>);
   } catch {
     return [];
   }
@@ -256,8 +257,7 @@ describe("草稿審閱按鈕", () => {
         { id: "2000000000000000010", authorId: botId, content: draftHeader(draftId, newInstruction) + draftBody }
       ]);
       const emitter = new EventEmitter();
-      const detach = attachDraftVerdictHandler(
-        emitter as unknown as Parameters<typeof attachDraftVerdictHandler>[0], f.deps);
+      const detach = attachDraftVerdictHandler(emitter, f.deps);
       const interaction = buttonInteraction(staffId, draftAcceptCustomId(draftId));
       emitter.emit("interactionCreate", interaction);
       await vi.waitFor(() => expect(f.parent.send).toHaveBeenCalledOnce());

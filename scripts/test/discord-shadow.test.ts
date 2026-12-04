@@ -140,11 +140,11 @@ describe("Discord shadow reviewer roles", () => {
     const { thread, open } = shadowFixture();
     const review = await open();
     await review.publish("draft-id", "測試草稿", () => Promise.resolve());
-    const [payload] = thread.send.mock.calls[1]!;
-    const content = typeof payload === "string" ? payload : payload.content;
+    const [payload] = thread.send.mock.calls[1]! as [{ content: string; components?: unknown }];
+    const content = payload.content;
     expect(content.startsWith("草稿 draft-id\n請使用下方的按鈕審閱草稿：接受、修改、拒絕。\n\n測試草稿")).toBe(true);
     expect(content).not.toContain("!draft");
-    expect(typeof payload === "string" ? undefined : payload.components).toEqual(draftVerdictButtons("draft-id"));
+    expect(payload.components).toEqual(draftVerdictButtons("draft-id"));
   });
 
   it("客服人員失去身分組後，停止發佈後續草稿", async () => {
