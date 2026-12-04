@@ -145,7 +145,7 @@ export async function attachTicketObserver(client: Client<true>, setup: ReturnTy
     detach = attachTicketObserverEvents(client, observer, handlerFailure);
     detachVerdict = attachDraftVerdictHandler(client, {
       guildId: setup.guildId,
-      staffRoleIds: new Set([...setup.staffRoleIds, TICKET_STAFF_ROLE_ID]),
+      staffRoleIds: new Set([...(setup.staffRoleIds ?? []), TICKET_STAFF_ROLE_ID]),
       root, fetchChannel, botId: OBSERVER_BOT_ID
     });
 
