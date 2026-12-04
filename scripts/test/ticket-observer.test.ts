@@ -1072,6 +1072,50 @@ describe("ticket shadow observer", () => {
     expect(f.sendDraft).toHaveBeenCalledTimes(2);
   });
 
+  it("8214 回歸：一般客服開單後 36 秒才來的客戶訊息仍要產生草稿", async () => {
+    const f = await fixture();
+    f.observer.channelCreated(f.parent);
+    const generalOpener = {
+      ...f.opener(),
+      embeds: [
+        { title: "🎫．一般客服 - 購買教學", url: null },
+        { title: "#41 - Test server", url: `${environment.WHMCS_BASE_URL}/admin/clientsservices.php?id=41` }
+      ]
+    };
+    await f.observer.receive(generalOpener);
+    await flushMicrotasks();
+    const prompt = "我卡在身份验证。明明就已经缩小到 2MB 了，它还是不给我上传。说档案太大，不能超过 10\u202fMB。";
+    const customerMessage = f.message({ id: customerId, bot: false }, prompt);
+    await expect(receiveAndFlush(f.observer, customerMessage)).resolves.toBe("drafted");
+    expect(f.sendDraft).toHaveBeenCalledOnce();
+    expect(f.parent.threads.create).toHaveBeenCalledExactlyOnceWith({
+      name: "客服草稿審閱", type: ChannelType.PrivateThread, invitable: false
+    });
+    await expect(f.started()).resolves.toBe(`${customerMessage.id}\n`);
+  });
+
+  it("草稿發佈失敗時取消已處理標記，下次掃描重新補稿而不是永遠遺失", async () => {
+    const turn = [mockCall("get_my_server_status"), mockCall("search_support_knowledge", { query: "server status" }), mockText(draft)];
+    const f = await fixture({ model: new MockLanguageModelV4({ doGenerate: [...turn, ...turn] }) });
+    f.observer.channelCreated(f.parent);
+    const opening = f.opener();
+    await f.observer.receive(opening);
+    const customerMessage = f.message({ id: customerId, bot: false }, question);
+    f.sendDraft.mockRejectedValueOnce(new Error("synthetic publish failure"));
+    const pending = f.observer.receive(customerMessage);
+    const outcome = pending.then(() => "drafted" as const, () => "failed" as const);
+    await flushBurst();
+    await expect(outcome).resolves.toBe("failed");
+    expect(f.sendDraft).toHaveBeenCalledOnce();
+    expect(f.parent.threads.create).toHaveBeenCalledOnce();
+    await expect(f.started()).rejects.toThrow();
+    f.readBacklog.mockResolvedValue({ channel: f.parent, messages: [opening, customerMessage], draftThreadId: threadId });
+    await expect(scanAndFlush(f.observer, f.parent)).resolves.toBe(true);
+    expect(f.sendDraft).toHaveBeenCalledTimes(2);
+    expect(f.parent.threads.create).toHaveBeenCalledOnce();
+    await expect(f.started()).resolves.toBe(`${customerMessage.id}\n`);
+  });
+
   it("無法自行回答時，草稿列出具體追問而不是只回我不知道", async () => {
     const model = new MockLanguageModelV4({ doGenerate: [
       mockCall("search_support_knowledge", { query: "降級" }),

@@ -197,6 +197,23 @@ describe("Discord shadow drafts", () => {
     expect(f.send).not.toHaveBeenCalled();
   });
 
+  it("logs a failed admission when a new channel's message arrives outside its category", async () => {
+    const categoryId = "18446744073709551611";
+    const otherCategoryId = "18446744073709551612";
+    const f = shadowFixture([], MOCK_SCOPE.guildId, new Set([categoryId]));
+    const channel = { id: f.message.channelId, guildId: f.message.guildId, type: 0 };
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      f.controller.observeChannelCreated({ ...channel, parentId: categoryId });
+      expect(await f.controller.receive({ ...f.message, channel: { parentId: otherCategoryId } })).toBe("ignored");
+      expect(error).toHaveBeenCalledWith(JSON.stringify({
+        event: "shadow_admission", channelId: MOCK_SCOPE.channelId, outcome: "failed", reason: "客服單會話建立失敗，稍後重試"
+      }));
+      expect(await f.controller.receive({ ...f.message, channel: { parentId: categoryId } })).toBe("drafted");
+      expect(f.publish).toHaveBeenCalledOnce();
+    } finally { error.mockRestore(); }
+  });
+
   it.each(["other guild", "thread", "outside allowlist", "disabled", "deleted"])(
     "ignores new channels when %s", async (condition) => {
       const f = shadowFixture(condition === "outside allowlist" ? [MOCK_OTHER_SCOPE.channelId] : [],

@@ -1,4 +1,4 @@
-import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ChannelType, Events, PermissionFlagsBits } from "discord.js";
 import { createVercelTicketRunner, FileHistoryStore, SupportCoreClient, ticketHistoryKey, type AgentHandoff, type AgentRunnerOptions, type TrustedAgentSession } from "@support-ai-agent/agent-loop";
@@ -337,6 +337,29 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
     for (const id of ids) markProcessed(ticket, id);
   }
 
+  /** 傳送未完成時取消已處理標記（記憶體與開始紀錄），讓下次掃描重新補稿。 */
+  async function unmarkBurstProcessed(ticket: ObservedTicket, channelId: string, ids: string[]): Promise<void> {
+    if (!ids.length) return;
+    for (const id of ids) ticket.processedMessages.delete(id);
+    ticket.processedThrough = [...ticket.processedMessages].reduce((max, id) => {
+      const snowflake = BigInt(id);
+      return snowflake > max ? snowflake : max;
+    }, 0n);
+    if (!autoAdmission) return;
+    const path = join(startedTickets, channelId);
+    try {
+      const recorded = await readFile(path, "utf8");
+      const remaining = recorded.split("\n").filter(Boolean).filter(id => !ids.includes(id));
+      if (!remaining.length) {
+        await rm(path, { force: true });
+      } else {
+        await writeFile(path, remaining.map(id => `${id}\n`).join(""), { mode: 0o600 });
+      }
+    } catch {
+      // 開始紀錄重寫失敗時，記憶體內的標記已取消；重啟後仍可能略過，但不會重複發草稿。
+    }
+  }
+
   /** 把一批連續客戶訊息合併成一則提示，依訊息順序串接；客服單背景另外帶在 context，不混進客戶訊息。 */
   function combineBurstMessages(pending: { message: ObservedMessage }[], context?: string): ObservedMessage {
     const sorted = [...pending].sort((a, b) => BigInt(a.message.id) < BigInt(b.message.id) ? -1 : 1);
@@ -639,8 +662,16 @@ export function createTicketObserver(setup: ReturnType<typeof prepareTicketObser
       const combined = combineBurstMessages(pending, ticketContext(ticket));
       const source = pending.every(entry => entry.source === "backfill") ? "backfill" as const : undefined;
       const outcome = await tickets.receive(combined, source);
+      if (outcome === "ignored") {
+        // 草稿未發佈：取消已處理標記，讓下次掃描重新補稿，並記錄原因以便追查。
+        await unmarkBurstProcessed(ticket, channelId, pending.map(({ message }) => message.id));
+        console.error(JSON.stringify({ event: "shadow_draft", channelId, outcome: "failed",
+          stage: "deliver", error: "客服單訊息未被接納，稍後重新補稿" }));
+      }
       settle(outcome === "drafted" || outcome === "sent" ? outcome : outcome === "silenced" ? "silenced" : "ignored");
     } catch (error) {
+      // 草稿未發佈：取消已處理標記，讓下次掃描重新補稿。
+      await unmarkBurstProcessed(ticket, channelId, pending.map(({ message }) => message.id)).catch(() => undefined);
       fail(error);
     }
   }

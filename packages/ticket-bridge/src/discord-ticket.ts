@@ -220,7 +220,13 @@ export class DiscordTicketSupport {
 
   private async admitNewChannel(guildId: string | null, channelId: string, parentId?: string | null): Promise<void> {
     const candidate = this.#newChannels.get(channelId);
-    if (!candidate || !guildId || guildId !== this.#shadow?.autoAdmitGuildId || !this.inAutoAdmitCategory(parentId)) return;
+    if (!candidate || !guildId || guildId !== this.#shadow?.autoAdmitGuildId || !this.inAutoAdmitCategory(parentId)) {
+      if (candidate) {
+        console.error(JSON.stringify({ event: "shadow_admission", channelId, outcome: "failed",
+          reason: "客服單會話建立失敗，稍後重試" }));
+      }
+      return;
+    }
     candidate.pending ??= this.enableChannel(guildId, channelId).then(async () => {
       if (this.#newChannels.get(channelId) !== candidate) {
         await this.retireChannel(channelId);
@@ -230,7 +236,12 @@ export class DiscordTicketSupport {
     }).catch((error: unknown) => {
       // A ticket row may not exist yet. Allow a later message to retry.
       delete candidate.pending;
-      if (!(error instanceof TicketBridgeError)) throw error;
+      if (error instanceof TicketBridgeError) {
+        console.error(JSON.stringify({ event: "shadow_admission", channelId, outcome: "failed",
+          reason: "客服單會話建立失敗，稍後重試" }));
+        return;
+      }
+      throw error;
     });
     await candidate.pending;
   }
