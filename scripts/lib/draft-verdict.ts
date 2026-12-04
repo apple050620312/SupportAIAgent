@@ -1,7 +1,7 @@
 import {
   ButtonStyle, ComponentType, MessageFlags, TextInputStyle,
   type APIActionRowComponent, type APIButtonComponent, type APIModalInteractionResponseCallbackData,
-  type Interaction
+  type ButtonInteraction, type Interaction, type ModalSubmitInteraction
 } from "discord.js";
 import type { ShadowVerdict } from "@support-ai-agent/ticket-bridge";
 import { createShadowVerdictRecorder, hasDraftVerdict } from "./shadow-verdict-log.js";
@@ -20,7 +20,7 @@ const draftHeader = /^(?:草稿|Draft) [0-9a-f-]{36}\n/u;
 const CONFIRMATION_PREFIX = "✅ ";
 
 export function draftVerdictButtons(draftId: string, disabled = false): APIActionRowComponent<APIButtonComponent>[] {
-  const button = (style: ButtonStyle, label: string, custom_id: string): APIButtonComponent =>
+  const button = (style: ButtonStyle.Success | ButtonStyle.Primary | ButtonStyle.Danger, label: string, custom_id: string): APIButtonComponent =>
     ({ type: ComponentType.Button, style, label, custom_id, disabled });
   return [{
     type: ComponentType.ActionRow,
@@ -91,7 +91,7 @@ Promise<{ messageId: string; body: string } | undefined> {
   }
   if (!header) return undefined;
   collected.sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : 1);
-  const start = collected.findIndex(message => message.id === header!.id);
+  const start = collected.findIndex(message => message.id === header.id);
   const split = header.content.indexOf("\n\n");
   const chunks = [split === -1 ? "" : header.content.slice(split + 2)];
   for (const message of collected.slice(start + 1)) {
@@ -143,14 +143,16 @@ function logVerdict(channelId: string, draftId: string, outcome: ShadowVerdict |
 function memberRoleIds(interaction: Interaction): string[] {
   const member = (interaction as { member?: unknown }).member;
   if (!member || typeof member !== "object" || !("roles" in member)) return [];
-  const roles = (member as { roles: unknown }).roles;
+  const roles: unknown = member.roles;
   if (roles && typeof roles === "object" && "cache" in roles) {
     return [...((roles as { cache: ReadonlyMap<string, unknown> }).cache.keys())];
   }
   return Array.isArray(roles) ? roles.filter((id): id is string => typeof id === "string") : [];
 }
 
-async function ephemeral(interaction: Interaction, content: string): Promise<void> {
+type VerdictInteraction = ButtonInteraction | ModalSubmitInteraction;
+
+async function ephemeral(interaction: VerdictInteraction, content: string): Promise<void> {
   try {
     if (interaction.replied || interaction.deferred) {
       await interaction.followUp({ content, flags: [MessageFlags.Ephemeral] });
@@ -160,25 +162,19 @@ async function ephemeral(interaction: Interaction, content: string): Promise<voi
   } catch { /* 回覆失敗時不影響裁決本身。 */ }
 }
 
-async function disableButtons(interaction: Interaction, draftId: string): Promise<void> {
+async function disableButtons(interaction: VerdictInteraction, draftId: string): Promise<void> {
   try {
-    if (interaction.isButton() || interaction.isModalSubmit()) {
-      await interaction.editReply({ components: draftVerdictButtons(draftId, true) });
-    }
+    await interaction.editReply({ components: draftVerdictButtons(draftId, true) });
   } catch { /* 按鈕停用失敗時不影響已發送的裁決。 */ }
 }
 
-export async function handleDraftVerdictInteraction(interaction: Interaction, deps: DraftVerdictDependencies): Promise<void> {
-  const isButton = interaction.isButton();
-  const isModal = interaction.isModalSubmit();
-  if ((!isButton && !isModal) || !interaction.inGuild() || interaction.guildId !== deps.guildId || interaction.user.bot) return;
-  const action = isButton ? buttonMatch.exec(interaction.customId) : modalMatch.exec(interaction.customId);
-  if (!action) return;
-  const draftId = action[isButton ? 2 : 1]!;
-  const kind = isButton ? action[1]! : "edit-modal";
-
-  try {
-    if (kind === "edit") {
+export async function handleDraftVerdictInteraction(interaction: VerdictInteraction, deps: DraftVerdictDependencies): Promise<void> {
+  if (!interaction.inGuild() || interaction.guildId !== deps.guildId || interaction.user.bot) return;
+  if (interaction.isButton()) {
+    const action = buttonMatch.exec(interaction.customId);
+    if (!action) return;
+    const draftId = action[2]!;
+    if (action[1] === "edit") {
       // 修改先開 modal（必須是首次回覆，不可先 defer）。
       if (!memberRoleIds(interaction).some(id => deps.staffRoleIds.has(id))) {
         await ephemeral(interaction, "此動作僅供客服人員使用。");
@@ -187,22 +183,40 @@ export async function handleDraftVerdictInteraction(interaction: Interaction, de
       await interaction.showModal(draftEditModal(draftId));
       return;
     }
+    await settleVerdict(interaction, deps, draftId, action[1] === "accept" ? "accept" : "reject", null);
+    return;
+  }
+  if (interaction.isModalSubmit()) {
+    const action = modalMatch.exec(interaction.customId);
+    if (!action) return;
+    const draftId = action[1]!;
+    const replacement = interaction.fields.getTextInputValue(DRAFT_EDIT_INPUT_ID).trim();
+    await settleVerdict(interaction, deps, draftId, "edit-modal", replacement);
+  }
+}
+
+/** 接受／拒絕／修改提交的共用流程：驗證身分、找草稿、發送、記錄、停用按鈕。 */
+async function settleVerdict(interaction: VerdictInteraction, deps: DraftVerdictDependencies, draftId: string,
+  kind: "accept" | "reject" | "edit-modal", replacement: string | null): Promise<void> {
+  try {
     await interaction.deferUpdate();
     if (!memberRoleIds(interaction).some(id => deps.staffRoleIds.has(id))) {
       await ephemeral(interaction, "此動作僅供客服人員使用。");
       return;
     }
-    const replacement = isModal
-      ? interaction.fields.getTextInputValue(DRAFT_EDIT_INPUT_ID).trim()
-      : null;
-    if (isModal && !replacement) {
+    if (kind === "edit-modal" && !replacement) {
       await ephemeral(interaction, "請輸入修改後的回覆內容。");
       return;
     }
     const previous = inFlight.get(draftId);
     if (previous) await previous.catch(() => undefined);
+    const threadChannelId = interaction.channelId;
+    if (!threadChannelId) {
+      await ephemeral(interaction, "找不到這份草稿。");
+      return;
+    }
     const task = (async () => {
-      const thread = await deps.fetchChannel(interaction.channelId) as VerdictThread | null;
+      const thread = await deps.fetchChannel(threadChannelId) as VerdictThread | null;
       if (!thread || thread.type !== 12 || thread.guildId !== deps.guildId || !thread.parentId) {
         await ephemeral(interaction, "找不到這份草稿。");
         return;
@@ -259,10 +273,14 @@ export async function handleDraftVerdictInteraction(interaction: Interaction, de
 
 /** 在客服單觀察器的 Discord 客戶端掛上草稿審閱按鈕處理；回傳取消掛接的函式。 */
 export function attachDraftVerdictHandler(client: {
-  on(event: string, listener: (...args: never[]) => void): unknown;
-  off(event: string, listener: (...args: never[]) => void): unknown;
+  on(event: "interactionCreate", listener: (interaction: Interaction) => void): unknown;
+  off(event: "interactionCreate", listener: (interaction: Interaction) => void): unknown;
 }, deps: DraftVerdictDependencies): () => void {
-  const listener = (interaction: Interaction) => { void handleDraftVerdictInteraction(interaction, deps).catch(() => undefined); };
-  client.on("interactionCreate", listener as (...args: never[]) => void);
-  return () => { client.off("interactionCreate", listener as (...args: never[]) => void); };
+  const listener = (interaction: Interaction) => {
+    if (interaction.isButton() || interaction.isModalSubmit()) {
+      void handleDraftVerdictInteraction(interaction, deps).catch(() => undefined);
+    }
+  };
+  client.on("interactionCreate", listener);
+  return () => { client.off("interactionCreate", listener); };
 }
