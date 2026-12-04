@@ -27,6 +27,8 @@ export interface ShadowVerdictEntry {
   channelId: string;
   verdict: ShadowVerdict;
   staffId: string;
+  /** 審閱的草稿 ID；文字指令的舊版裁決沒有此欄位。 */
+  draftId?: string;
 }
 export interface ShadowMode {
   readonly channelIds: ReadonlySet<string>;

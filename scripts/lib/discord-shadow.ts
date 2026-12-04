@@ -1,6 +1,8 @@
 import type { TicketScope } from "@support-ai-agent/contracts";
 import type { ReportShadowDraftFailure, ShadowThread } from "@support-ai-agent/ticket-bridge";
+import type { APIActionRowComponent, APIButtonComponent } from "discord.js";
 import { DiscordAPIError, HTTPError, PermissionFlagsBits, RESTJSONErrorCodes } from "discord.js";
+import { draftVerdictButtons } from "./draft-verdict.js";
 
 export const DRAFT_THREAD_NAME = "客服草稿審閱";
 export const TICKET_STAFF_ROLE_ID = "1211252450066169948";
@@ -78,7 +80,8 @@ interface PrivateThread {
     fetch(options: { cache: false }): Promise<{ keys(): IterableIterator<string>; has(id: string): boolean }>;
   };
   send(content: string): Promise<{ edit(content: string): Promise<unknown> }>;
-  send(options: { content: string; allowedMentions: { parse: []; repliedUser: false }; flags: number }): Promise<{ delete(): Promise<unknown> }>;
+  send(options: { content: string; allowedMentions: { parse: []; repliedUser: false }; flags: number;
+    components?: APIActionRowComponent<APIButtonComponent>[] }): Promise<{ delete(): Promise<unknown> }>;
 }
 
 class PrivateDraftThreadError extends Error {
@@ -185,8 +188,9 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
     async publish(id, text, assertCurrent, reportPublishFailure) {
       const sent: Awaited<ReturnType<PrivateThread["send"]>>[] = [];
       const discard = async () => { await Promise.all(sent.map(message => message.delete())); };
-      let remaining = `草稿 ${id}\n請在此討論串使用 \`!draft ${id} accept\`、\`!draft ${id} edit <replacement>\` 或 \`!draft ${id} reject\` 審閱草稿。\n\n${text.replaceAll("<@&", "<\\@&")}`;
+      let remaining = `草稿 ${id}\n請使用下方的按鈕審閱草稿：接受、修改、拒絕。\n\n${text.replaceAll("<@&", "<\\@&")}`;
       let stage = "publish";
+      let firstChunk = true;
       try {
         while (remaining) {
           stage = "publish.parent";
@@ -221,7 +225,9 @@ export async function openDiscordShadowThread(fetchChannel: FetchChannel, scope:
           if (end < remaining.length && /[\uD800-\uDBFF]/.test(remaining[end - 1]!)) end--;
           stage = "publish.send";
           sent.push(await thread.send({ content: remaining.slice(0, end),
-            allowedMentions: { parse: [], repliedUser: false }, flags: 4 }));
+            allowedMentions: { parse: [], repliedUser: false }, flags: 4,
+            ...(firstChunk ? { components: draftVerdictButtons(id) } : {}) }));
+          firstChunk = false;
           remaining = remaining.slice(end);
           stage = "publish.assertCurrent";
           await assertCurrent();
