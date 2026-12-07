@@ -48,15 +48,16 @@ Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and comm
 
 ### 規則
 
-- 黃金測試集（175 張）在 repo 外（`~/workspace/coffee-host-golden/golden_set.json`），不得移入，也不得被學習。`ingest-history` 以 ID 與內容雙重比對排除，讀不到測試集就中止。
+- 原始客服紀錄在 `transcripts/`（Discord HTML 匯出，6143 份，含個資），已列入 `.gitignore`，絕不能提交。
+- 舊的黃金測試集（175 張）擁有者手上沒有；新代理改用保留測試集：`ingest-history` 固定挑出 200 張有客服回覆的單，名單存於 `.agent-data/holdout.json`，永遠不學、供評估使用。若日後找回 `golden_set.json`，以 `--golden` 指定即一併排除。
 - 模型供應商由 `MODEL_PROVIDER` 設定（sub2api／openai），不得寫死；嵌入向量只用官方 OpenAI。
 - 擁有者尚未授權正式模式前，保持 `AGENT_DELIVERY_MODE=test`。
 
 ### 待辦
 
 1. ⏳ 在擁有者伺服器以測試模式試行，看好評率與學習品質。
-2. ⏳ 擁有者執行 `pnpm ingest:history`（需歷史檔與 OpenAI 嵌入金鑰）。
-3. ⏳ 把 `eval:golden` 改用新代理核心，以語意評分為主要指標。
+2. ⏳ 擁有者確認客服帳號判定後執行 `pnpm ingest:history --transcripts transcripts`（先 `--limit 50` 試品質；需 OpenAI 嵌入金鑰）。
+3. ⏳ 新評估腳本：以保留測試集（`.agent-data/holdout.json` + `transcripts/`）評估新代理，語意評分為主要指標。
 4. ⏳ 移除舊草稿路徑（`agent-loop`、`ticket-observer`、`discord-shadow`、`draft-verdict`），前提是 3 完成。
 5. ⏳ 帳務寫入（需擁有者確認 WHMCS API 與權限）。
 

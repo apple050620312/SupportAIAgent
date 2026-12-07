@@ -2,6 +2,7 @@
  * 歷史客服單匯入的純函式：解析歷史紀錄、排除黃金測試集。
  * 黃金測試集是評估答案，絕不能被學習。比對用 ID 與內容片段重疊（容忍去識別化造成的差異），任一命中就排除。
  */
+import { createHash } from "node:crypto";
 import type { ParsedTranscript } from "./transcript-html.js";
 
 export interface HistoryTicket {
@@ -133,4 +134,17 @@ export function historyFromTranscript(transcript: ParsedTranscript, staff: Reado
   if (!messages.length) return null;
   return { id: transcript.id, category: transcript.category, ...render(messages), createdAt: transcript.createdAt || null,
     hasStaff: messages.some(message => message.staff) };
+}
+
+/**
+ * 保留測試集：從有真人客服回覆的客服單中，依 ID 雜湊固定挑出 size 張，永遠不拿來學習，供評估使用。
+ * 已有名單時沿用並只補足不足的數量，確保曾經學過的客服單不會被換進測試集。
+ */
+export function selectHoldout(tickets: readonly Pick<HistoryTicket, "id" | "hasStaff">[], size: number, existing: readonly string[] = []): string[] {
+  if (existing.length >= size) return [...existing];
+  const taken = new Set(existing);
+  const pool = tickets.filter(ticket => ticket.hasStaff && !taken.has(ticket.id))
+    .map(ticket => ({ id: ticket.id, rank: createHash("sha256").update(`holdout:${ticket.id}`).digest("hex") }))
+    .sort((left, right) => left.rank.localeCompare(right.rank));
+  return [...existing, ...pool.slice(0, size - existing.length).map(item => item.id)];
 }

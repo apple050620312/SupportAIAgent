@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { goldenExclusion, historyFromTranscript, isGolden, matchGolden, parseHistoryLine } from "../lib/history-ingest.js";
+import { goldenExclusion, historyFromTranscript, isGolden, matchGolden, parseHistoryLine, selectHoldout } from "../lib/history-ingest.js";
 import { detectStaff, parseTranscriptHtml } from "../lib/transcript-html.js";
 
 const golden = JSON.stringify([{
@@ -87,5 +87,23 @@ describe("Discord HTML 客服單匯出", () => {
     const exclusion = goldenExclusion(JSON.stringify([{ id: "GS-9", customer_problem: "伺服器開不起來 一直崩潰 附上log" }]));
     const ticket = historyFromTranscript(parseTranscriptHtml("transcript-1", sample)!, new Set())!;
     expect(matchGolden(ticket, exclusion)).toBe("GS-9");
+  });
+});
+
+describe("保留測試集", () => {
+  const tickets = Array.from({ length: 50 }, (_, index) => ({ id: `transcript-${index}`, hasStaff: index % 5 !== 0 }));
+
+  it("固定挑選、只挑有客服回覆的單", () => {
+    const first = selectHoldout(tickets, 10);
+    expect(first).toHaveLength(10);
+    expect(selectHoldout([...tickets].reverse(), 10)).toEqual(first);
+    expect(first.every(id => Number(id.split("-")[1]) % 5 !== 0)).toBe(true);
+  });
+
+  it("已有名單時沿用，新增紀錄不會換掉既有題目", () => {
+    const first = selectHoldout(tickets, 10);
+    const more = [...tickets, ...Array.from({ length: 50 }, (_, index) => ({ id: `transcript-${100 + index}`, hasStaff: true }))];
+    expect(selectHoldout(more, 10, first)).toEqual(first);
+    expect(selectHoldout(more, 12, first).slice(0, 10)).toEqual(first);
   });
 });

@@ -4,20 +4,21 @@
  * 用法：
  *   pnpm ingest:history --transcripts transcripts [--dry-run]       # Discord HTML 匯出資料夾
  *   pnpm ingest:history --history categorised.jsonl [--dry-run]     # JSONL 紀錄
- * 選項：--golden <golden_set.json>、--limit N、--staff-ids id,id、--min-staff-tickets N、
- *       --exclude-window 2026-08-01:2026-11-30
+ * 選項：--holdout N（預設 200）、--golden <golden_set.json>、--limit N、--staff-ids id,id、
+ *       --min-staff-tickets N、--exclude-window 2026-08-01:2026-11-30
  *
- * 黃金測試集一律排除；讀不到測試集、或比對到的題目明顯少於測試集題數時拒絕執行。
+ * 保留測試集：固定挑出 N 張有客服回覆的客服單（名單存於 .agent-data/holdout.json），永遠不學，供評估使用。
+ * 有指定黃金測試集時一併排除；指定了卻讀不到、或比對到的題目明顯不足時拒絕執行。
  * 原始資料不進 repo；送給模型前先移除個資。
  */
-import { readdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { KnowledgeLearner, createAgentModel, scrubPersonalData, type Embedder } from "@support-ai-agent/agent";
 import { AgentStore } from "@support-ai-agent/store";
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
-import { goldenExclusion, grams, historyFromTranscript, matchGolden, parseHistoryLine, type HistoryTicket } from "./lib/history-ingest.js";
+import { goldenExclusion, grams, historyFromTranscript, matchGolden, parseHistoryLine, selectHoldout, type GoldenExclusion, type HistoryTicket } from "./lib/history-ingest.js";
 import { detectStaff, parseTranscriptHtml, type ParsedTranscript } from "./lib/transcript-html.js";
 
 for (const file of [".env.agent", ".env.ticket-support"]) {
@@ -26,13 +27,22 @@ for (const file of [".env.agent", ".env.ticket-support"]) {
 const { values: args } = parseArgs({ options: {
   history: { type: "string" }, transcripts: { type: "string" }, golden: { type: "string" }, limit: { type: "string" },
   "staff-ids": { type: "string" }, "min-staff-tickets": { type: "string" }, "exclude-window": { type: "string" },
-  "dry-run": { type: "boolean" }
+  holdout: { type: "string" }, "dry-run": { type: "boolean" }
 } });
 if (!args.history === !args.transcripts) {
   throw new Error("用法：pnpm ingest:history (--transcripts <資料夾> | --history <categorised.jsonl>) [--dry-run] [--limit N]");
 }
-const goldenPath = resolve(args.golden ?? process.env.GOLDEN_SET_PATH ?? join(homedir(), "workspace/coffee-host-golden/golden_set.json"));
-const golden = goldenExclusion(await readFile(goldenPath, "utf8"));
+// 明確指定的測試集必須讀得到；只有預設位置不存在時才視為沒有舊測試集。
+const explicitGolden = args.golden ?? process.env.GOLDEN_SET_PATH;
+let golden: GoldenExclusion | null = null;
+if (explicitGolden) golden = goldenExclusion(await readFile(resolve(explicitGolden), "utf8"));
+else {
+  const source = await readFile(join(homedir(), "workspace/coffee-host-golden/golden_set.json"), "utf8").catch(() => null);
+  golden = source === null ? null : goldenExclusion(source);
+}
+if (!golden) console.log("沒有舊的黃金測試集，改用保留測試集評估。");
+const holdoutSize = Number.parseInt(args.holdout ?? "200", 10);
+const holdoutPath = resolve(dirname(resolve(process.env.AGENT_DB_PATH || ".agent-data/agent.db")), "holdout.json");
 const limit = args.limit ? Number.parseInt(args.limit, 10) : Number.POSITIVE_INFINITY;
 let window: [number, number] | null = null;
 if (args["exclude-window"]) {
@@ -70,21 +80,29 @@ let excluded = 0;
 const kept: HistoryTicket[] = [];
 for (const ticket of tickets) {
   const inWindow = window !== null && ticket.createdAt !== null && ticket.createdAt >= window[0] && ticket.createdAt < window[1];
-  const hit = matchGolden(ticket, golden, grams(ticket.rawText));
+  const hit = golden ? matchGolden(ticket, golden, grams(ticket.rawText)) : null;
   if (hit) matchedGolden.add(hit);
   if (hit || inWindow) excluded++;
   else kept.push(ticket);
 }
-const coverage = matchedGolden.size / golden.items.length;
-console.log(`可解析 ${tickets.length} 張；排除 ${excluded} 張（比對到黃金題目 ${matchedGolden.size}/${golden.items.length}${window ? "，另依日期區間排除" : ""}）。`);
-if (coverage < 0.9 && !window) {
+console.log(`可解析 ${tickets.length} 張；排除 ${excluded} 張${golden ? `（比對到黃金題目 ${matchedGolden.size}/${golden.items.length}）` : ""}${window ? "（含日期區間）" : ""}。`);
+if (golden && matchedGolden.size / golden.items.length < 0.9 && !window) {
   // 比對不到的黃金題目可能以不同文字存在於歷史中；寧可停下來也不學到測試答案。
   console.error("比對到的黃金題目少於 90%，無法確定已完全排除測試集。請加上 --exclude-window <測試集取樣期間>（例如 2026-08-01:2026-11-30）後重試。");
   process.exit(1);
 }
-const candidates = kept.filter(ticket => ticket.hasStaff).slice(0, limit);
+// ── 保留測試集 ─────────────────────────────────────────────
+const previous = await readFile(holdoutPath, "utf8").then(text => (JSON.parse(text) as { ids: string[] }).ids).catch(() => [] as string[]);
+const holdout = selectHoldout(kept, holdoutSize, previous);
+const held = new Set(holdout);
+console.log(`保留測試集 ${holdout.length} 張（${previous.length ? "沿用" : "新建"}，${holdoutPath}），不會被學習。`);
+const candidates = kept.filter(ticket => ticket.hasStaff && !held.has(ticket.id)).slice(0, limit);
 console.log(`沒有真人客服回覆 ${kept.filter(ticket => !ticket.hasStaff).length} 張；本次處理 ${candidates.length} 張。`);
 if (args["dry-run"]) process.exit(0);
+
+// 正式執行前先存下名單，之後一律沿用，學過的客服單不會被換進測試集。
+await mkdir(dirname(holdoutPath), { recursive: true });
+await writeFile(holdoutPath, JSON.stringify({ createdAt: new Date().toISOString(), source: args.transcripts ? "transcripts" : "history", ids: holdout }, null, 1));
 
 // ── 擷取經驗 ──────────────────────────────────────────────
 const store = new AgentStore(resolve(process.env.AGENT_DB_PATH || ".agent-data/agent.db"));
