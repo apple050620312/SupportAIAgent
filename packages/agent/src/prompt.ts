@@ -48,8 +48,9 @@ function ticketHeader(ticket: TicketRecord): string {
 }
 
 /** 組成單輪代理的使用者訊息：客服單資訊、完整對話與本輪要處理的事件。 */
-export function buildTurnPrompt(input: Pick<AgentTurnInput, "ticket" | "transcript" | "staffAnswer" | "systemNote" | "accountUnavailableReason">, now: Date): string {
+export function buildTurnPrompt(input: Pick<AgentTurnInput, "ticket" | "transcript" | "staffAnswer" | "systemNote" | "accountUnavailableReason" | "channelGuidance">, now: Date): string {
   const parts = [
+    input.channelGuidance ? `<場合規則>\n${input.channelGuidance}\n</場合規則>` : "",
     `現在時間（UTC）：${now.toISOString().slice(0, 16).replace("T", " ")}`,
     ticketHeader(input.ticket),
     input.accountUnavailableReason ? `帳戶工具無法使用：${input.accountUnavailableReason}` : "",

@@ -1,0 +1,127 @@
+import { ChannelType, Events, type Client, type Message, type TextChannel } from "discord.js";
+import type { LanguageModel } from "ai";
+import { SupportAgent, type KnowledgeRetriever, type Learner } from "@support-ai-agent/agent";
+import { isCanonicalDiscordSnowflake } from "@support-ai-agent/contracts";
+import type { AgentStore, TicketRecord, TranscriptMessage } from "@support-ai-agent/store";
+import type { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
+import type { DiscordAgentAdapter } from "./discord-agent.js";
+import { chunkText } from "./discord-agent.js";
+
+const HOSTING_TERMS = /伺服器|面板|帳單|付款|續費|續約|退款|SFTP|模組|插件|外掛|連線|連不上|錯誤|版本|備份|還原|重啟|開服|延遲|掉線|崩潰|當機|白名單|客服|開單|綁定|帳號|登入|密碼|網域|DNS|IP|端口|port|檔案|上傳|安裝|設定|資料庫|方案|升級|折扣|優惠|server|panel|invoice|billing|sftp|mod|plugin|connect|error|version|backup|restart|lag|crash|ticket|account|domain|upload|install|refund/iu;
+const QUESTION = /[?？]|怎麼|如何|請問|為什麼|怎樣|能不能|是否|可不可以/u;
+export const PUBLIC_CASUAL_PROBABILITY = 0.1;
+export const PUBLIC_CASUAL_COOLDOWN_MS = 30 * 60_000;
+
+export const PUBLIC_GUIDANCE = `你現在在 Discord 的公開頻道，不是客服單。
+- 回覆要簡短（幾句話），只回答提問者需要的部分。
+- 不要在公開頻道談任何個人帳戶細節（帳單、到期日、IP、伺服器狀態）；需要查帳戶或需要真人處理時，請對方開客服單：技術問題開「售後服務」，帳務問題開「帳務支援」，其他開「一般客服」。購買過的服務要先綁定 Discord。
+- 與你無關、別人已經回答、或只是閒聊不需要你時，reply_to_customer 的 message 只填 NO_REPLY。
+- 閒聊可以自然、友善地簡短回應，但不要洗版。`;
+
+export function isHostingQuestion(text: string): boolean {
+  const normalized = text.normalize("NFKC");
+  return HOSTING_TERMS.test(normalized) || QUESTION.test(normalized);
+}
+
+interface PublicDependencies {
+  store: AgentStore;
+  model: LanguageModel;
+  knowledge: KnowledgeRetriever;
+  support: HostingSupportService;
+  adapter: DiscordAgentAdapter;
+  log: (event: Record<string, unknown>) => void;
+  learner?: Learner;
+  random?: () => number;
+}
+
+/** 公開頻道：與客服單共用同一個代理核心，簡短回答託管問題、低機率閒聊、不懂就問真人。 */
+export async function attachPublicAgent(client: Client<true>, env: NodeJS.ProcessEnv, deps: PublicDependencies): Promise<(() => void) | undefined> {
+  const ids = (env.PUBLIC_CHANNEL_IDS ?? "").split(",").map(id => id.trim()).filter(isCanonicalDiscordSnowflake);
+  if (!ids.length) return undefined;
+  const channels = new Set<string>();
+  for (const id of ids) {
+    const channel = await client.channels.fetch(id).catch(() => null);
+    if (channel?.type === ChannelType.GuildText) channels.add(id);
+    else deps.log({ event: "public_channel_unavailable", channelId: id });
+  }
+  if (!channels.size) return undefined;
+  const agent = new SupportAgent({ model: deps.model, maxSteps: 8, timeoutMs: 90_000 });
+  const lastCasual = new Map<string, number>();
+  const busy = new Set<string>();
+  const random = deps.random ?? Math.random;
+
+  async function transcriptFor(message: Message<true>): Promise<TranscriptMessage[]> {
+    const recent = await message.channel.messages.fetch({ limit: 15, before: message.id }).catch(() => null);
+    const items = [...(recent?.values() ?? []), message].sort((left, right) => left.createdTimestamp - right.createdTimestamp);
+    return items.filter(item => item.content.trim()).map(item => ({
+      id: item.id, channelId: item.channelId, authorId: item.author.id, createdAt: item.createdTimestamp, delivered: true,
+      role: item.author.id === client.user.id ? "agent" : item.author.id === message.author.id ? "customer" : "system",
+      content: item.author.id === client.user.id || item.author.id === message.author.id ? item.content.slice(0, 1_500)
+        : `其他成員 ${item.member?.displayName ?? item.author.username}：${item.content.slice(0, 600)}`
+    }));
+  }
+
+  async function handle(message: Message): Promise<void> {
+    if (!message.inGuild() || !channels.has(message.channelId) || message.author.bot || message.webhookId) return;
+    const content = message.content.trim();
+    if (!content || content.length > 2_000 || busy.has(message.channelId)) return;
+    if (await deps.adapter.isStaff(message.author.id)) return;
+    const addressed = message.mentions.users.has(client.user.id) ||
+      (message.reference?.messageId ? (await message.fetchReference().catch(() => null))?.author.id === client.user.id : false);
+    if (!addressed && !isHostingQuestion(content)) {
+      const last = lastCasual.get(message.channelId) ?? 0;
+      if (random() >= PUBLIC_CASUAL_PROBABILITY || Date.now() - last < PUBLIC_CASUAL_COOLDOWN_MS) return;
+      lastCasual.set(message.channelId, Date.now());
+    }
+    busy.add(message.channelId);
+    try {
+      const ticket: TicketRecord = { channelId: `public:${message.channelId}`, guildId: message.guildId, customerId: message.author.id,
+        categoryId: null, categoryLabel: `公開頻道 #${(message.channel as TextChannel).name}`, state: "AI_ACTIVE", revision: 0, mode: "live",
+        serviceRef: null, reviewThreadId: null, createdAt: Date.now(), updatedAt: Date.now() };
+      const result = await agent.run({ ticket, transcript: await transcriptFor(message), tools: null, knowledge: deps.knowledge,
+        channelGuidance: PUBLIC_GUIDANCE });
+      const decision = result.decision;
+      // 思考期間客服已經回覆：不搶話。
+      const after = await message.channel.messages.fetch({ limit: 10, after: message.id }).catch(() => null);
+      for (const later of after?.values() ?? []) if (!later.author.bot && await deps.adapter.isStaff(later.author.id)) return;
+      let text: string | null = null;
+      if (decision.type === "reply") text = /^NO_REPLY\b/u.test(decision.text.trim()) ? null : decision.text;
+      else if (decision.type === "handoff") text = decision.customerNotice;
+      else if (decision.type === "ask_staff") {
+        text = decision.customerNotice;
+        const relay = deps.store.createRelay(`public:${message.channelId}:${message.id}`, decision.question,
+          `公開頻道 <#${message.channelId}>，提問者：${content.slice(0, 600)}\nhttps://discord.com/channels/${message.guildId}/${message.channelId}/${message.id}`);
+        const pseudo = { ...ticket, channelId: message.channelId, mode: "live" as const };
+        const managementId = await deps.adapter.staffChannel().askStaff(pseudo, relay).catch(() => undefined);
+        if (managementId) deps.store.setRelayMessage(relay.id, managementId);
+      }
+      if (!text) return;
+      const chunks = chunkText(text.slice(0, 1_900));
+      await message.reply({ content: chunks[0]!, allowedMentions: { parse: [], repliedUser: false } });
+      deps.store.logEvent("reply", null, { public: true, decision: decision.type });
+    } finally {
+      busy.delete(message.channelId);
+    }
+  }
+
+  const listener = (message: Message) => { void handle(message).catch(error => deps.log({ event: "public_agent_error", error: error instanceof Error ? error.message : String(error) })); };
+  client.on(Events.MessageCreate, listener);
+  deps.adapter.setPublicRelayHandler(async (relay, answer) => {
+    const [, channelId, messageId] = relay.channelId.split(":");
+    const channel = await client.channels.fetch(channelId ?? "").catch(() => null);
+    if (channel?.type !== ChannelType.GuildText || !messageId) return;
+    const source = await channel.messages.fetch(messageId).catch(() => null);
+    const ticket: TicketRecord = { channelId: relay.channelId, guildId: channel.guildId, customerId: source?.author.id ?? "0", categoryId: null,
+      categoryLabel: `公開頻道 #${channel.name}`, state: "AI_ACTIVE", revision: 0, mode: "live", serviceRef: null, reviewThreadId: null,
+      createdAt: Date.now(), updatedAt: Date.now() };
+    void deps.learner?.fromStaffAnswer(ticket, relay).catch(() => undefined);
+    const result = await agent.run({ ticket, transcript: source ? await transcriptFor(source) : [], tools: null,
+      knowledge: deps.knowledge, channelGuidance: PUBLIC_GUIDANCE, staffAnswer: { question: relay.question, answer } });
+    const text = result.decision.type === "reply" ? result.decision.text : "customerNotice" in result.decision ? result.decision.customerNotice : null;
+    if (!text || /^NO_REPLY\b/u.test(text)) return;
+    const payload = { content: chunkText(text.slice(0, 1_900))[0]!, allowedMentions: { parse: [] as [], repliedUser: false } };
+    await (source ? source.reply(payload) : channel.send(payload));
+  });
+  deps.log({ event: "public_agent_ready", channels: [...channels] });
+  return () => { client.off(Events.MessageCreate, listener); };
+}

@@ -75,5 +75,7 @@ export interface AgentTurnInput {
   readonly systemNote?: string;
   /** 帳戶工具無法使用時的原因（例如 Discord 未綁定 WHMCS），讓代理據此回覆。 */
   readonly accountUnavailableReason?: string;
+  /** 額外的場合規則（例如公開頻道）。 */
+  readonly channelGuidance?: string;
   readonly signal?: AbortSignal;
 }

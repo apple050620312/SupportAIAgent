@@ -1,0 +1,98 @@
+import { once } from "node:events";
+import { Client, Events, GatewayIntentBits, Partials } from "discord.js";
+import {
+  CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createAgentModel, createGroundingChecker,
+  type Embedder, type KnowledgeRetriever
+} from "@support-ai-agent/agent";
+import { AgentStore } from "@support-ai-agent/store";
+import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
+import { AgentSetupError, agentPaths, loadAgentDiscordConfig, prepareAgentProviders } from "./lib/agent-setup.js";
+import { coreActionExecutor, customerToolsFor, docsRetriever, publicFailure } from "./lib/agent-services.js";
+import { DiscordAgentAdapter } from "./lib/discord-agent.js";
+import { attachPublicAgent } from "./lib/public-agent.js";
+import { loadTicketKnowledge } from "./lib/ticket-support-setup.js";
+
+function log(event: Record<string, unknown>): void {
+  console.log(JSON.stringify({ at: new Date().toISOString(), ...event }));
+}
+
+/** 組合並啟動自主客服代理（ADR 0010）。 */
+export async function startAgent(env: NodeJS.ProcessEnv) {
+  const config = loadAgentDiscordConfig(env);
+  const { support, allowWrites } = prepareAgentProviders(env);
+  const paths = agentPaths(env);
+  const store = new AgentStore(paths.dbPath);
+  const model = createAgentModel(env);
+  const learningModel = env.LEARNING_MODEL_ID ? createAgentModel(env, { modelId: env.LEARNING_MODEL_ID }) : model;
+  let embedder: Embedder | undefined;
+  if (env.EMBEDDING_PROVIDER === "openai" && env.OPENAI_API_KEY) {
+    const embeddings = new OpenAIEmbeddings(env);
+    embedder = { embed: (texts, signal) => embeddings.embed([...texts], signal) };
+  }
+  let docs: KnowledgeRetriever | undefined;
+  if (paths.knowledgeRoot) {
+    try { docs = docsRetriever(await loadTicketKnowledge(paths.knowledgeRoot, env)); }
+    catch { log({ event: "startup_warning", message: "文件知識庫無法載入，代理只使用學到的知識" }); }
+  }
+  const knowledge = new CombinedRetriever(docs, new LearnedKnowledgeRetriever(store, embedder));
+
+  const client = new Client({
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMembers],
+    partials: [Partials.Message, Partials.Channel]
+  });
+  client.on(Events.Error, error => log({ event: "gateway_error", error: error.message }));
+
+
+  const learner: KnowledgeLearner = new KnowledgeLearner({ store, model: learningModel, ...(embedder ? { embedder } : {}),
+    notify: (entry): Promise<string | undefined> => adapter.notifyLearned(entry) });
+  const adapter: DiscordAgentAdapter = new DiscordAgentAdapter(client, config, store, log, async (text, userId) => {
+    const extraction = await learner.extract(text, "客服人員直接教 AI 的規定或做法。整理成一筆知識（通常是 fact）。");
+    if (!extraction) return null;
+    // 擁有者親自教的內容直接生效；其他客服教的敏感內容仍待擁有者批准。
+    return learner.save(userId === config.ownerUserId ? { ...extraction, sensitive: false } : extraction, "owner", null);
+  });
+  const coordinator = new TicketCoordinator({
+    store, knowledge, learner, log,
+    agent: new SupportAgent({ model, grounding: createGroundingChecker(learningModel) }),
+    delivery: adapter.delivery(),
+    staff: adapter.staffChannel(),
+    ...(allowWrites ? { executor: coreActionExecutor(support) } : {}),
+    tools: ticket => Promise.resolve(support.resolveCustomer({ actor: { discordUserId: ticket.customerId }, correlationId: "agent-identity" }))
+      .then(() => ({ tools: customerToolsFor(ticket, support, store) }))
+      .catch((error: unknown) => ({ tools: null, unavailableReason: publicFailure(error).publicMessage })),
+    quietMs: Number(env.AGENT_QUIET_MS ?? 8_000)
+  });
+  adapter.bind(coordinator);
+  const detach = adapter.attach();
+
+  const ready = once(client, Events.ClientReady, { signal: AbortSignal.timeout(30_000) });
+  await client.login(config.botToken);
+  await ready;
+  if (!client.isReady()) throw new AgentSetupError("Discord 連線未就緒");
+  log({ event: "agent_ready", mode: config.mode, liveCategories: [...config.liveCategoryIds], serverActions: allowWrites,
+    docs: !!docs, embeddings: !!embedder, knowledge: store.activeKnowledge().length });
+  await adapter.scan().catch(error => log({ event: "scan_failed", error: error instanceof Error ? error.message : String(error) }));
+  const publicAgent = await attachPublicAgent(client, env, { store, model, knowledge, support, adapter, log, learner })
+    .catch(error => { log({ event: "public_agent_failed", error: error instanceof Error ? error.message : String(error) }); return undefined; });
+
+  return async () => {
+    publicAgent?.();
+    detach();
+    coordinator.dispose();
+    await client.destroy();
+    store.close();
+  };
+}
+
+if (import.meta.main) {
+  try { process.loadEnvFile(".env.ticket-support"); } catch { /* 允許只用環境變數 */ }
+  try {
+    const close = await startAgent(process.env);
+    const shutdown = () => { void close().catch(() => { process.exitCode = 1; }); };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  } catch (error) {
+    console.error(error instanceof AgentSetupError ? error.message : `代理啟動失敗：${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  }
+}

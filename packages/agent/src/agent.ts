@@ -54,13 +54,13 @@ export class SupportAgent {
     const transcriptText = input.transcript.map(message => `${message.role}: ${message.content}`).join("\n");
     if (first.decision.type === "reply" && this.options.grounding && POLICY_CLAIM.test(first.decision.text)) {
       const check = await this.options.grounding({ reply: first.decision.text, passages: [...passages.values()], transcript: transcriptText, signal })
-        .catch(() => null);
+        .catch(() => ({ supported: false, issue: "無法驗證這段說法的依據" }));
       if (check && !check.supported) {
         rewrites = 1;
         const retry = await this.#attempt(input, signal, passages,
           `你上一版回覆有沒有依據的內容：${check.issue}\n請重新查詢知識庫；若仍找不到依據，不要自行斷言，改用 ask_staff 向真人確認。`);
         const again = retry.decision.type === "reply" && POLICY_CLAIM.test(retry.decision.text)
-          ? await this.options.grounding({ reply: retry.decision.text, passages: [...passages.values()], transcript: transcriptText, signal }).catch(() => null)
+          ? await this.options.grounding({ reply: retry.decision.text, passages: [...passages.values()], transcript: transcriptText, signal }).catch(() => ({ supported: false, issue: "無法驗證這段說法的依據" }))
           : null;
         first = again && !again.supported
           ? { ...retry, decision: { type: "ask_staff", question: `客戶的問題需要確認公司規定：${again.issue}`,

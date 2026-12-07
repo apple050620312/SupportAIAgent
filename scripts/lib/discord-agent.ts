@@ -1,0 +1,596 @@
+import {
+  ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, ComponentType, Events, LabelBuilder, ModalBuilder, PermissionFlagsBits, TextInputBuilder, TextInputStyle,
+  type ButtonInteraction, type Client, type Guild, type GuildMember, type Interaction, type Message, type ModalSubmitInteraction,
+  type PartialMessage, type TextChannel, type ThreadChannel
+} from "discord.js";
+import type { StaffChannel, TicketCoordinator, TicketDelivery } from "@support-ai-agent/agent";
+import type { ActionRecord, AgentStore, DeliveryMode, KnowledgeEntry, RelayRecord, TicketRecord } from "@support-ai-agent/store";
+
+export const OPENER_TITLE = /^(?:🎫．一般客服|💰．帳務支援|🔔．售後服務) - \S/u;
+export const CLOSED_TITLE = "🔒．客服單已關閉";
+const DISCORD_LIMIT = 1_900;
+const PREVIEW_THREAD_NAME = "AI 測試模式預覽";
+
+export interface DiscordAgentConfig {
+  readonly guildId: string;
+  readonly categoryIds: ReadonlySet<string>;
+  readonly staffRoleIds: ReadonlySet<string>;
+  readonly managementChannelId: string;
+  readonly adminRoleId: string;
+  readonly ownerUserId: string;
+  readonly ticketBotId: string;
+  readonly mode: DeliveryMode;
+  /** 正式模式只開放這些分類；空集合表示全部分類。 */
+  readonly liveCategoryIds: ReadonlySet<string>;
+  /** WHMCS 後台服務頁網址，用於辨識開單訊息中的服務。 */
+  readonly whmcsServicePage: URL | null;
+}
+
+export interface OpeningInfo {
+  readonly customerId: string;
+  readonly categoryLabel: string | null;
+  readonly serviceRef: string | null;
+}
+
+interface EmbedLike { readonly title: string | null; readonly url: string | null }
+interface OpenerMessage {
+  readonly author: { readonly id: string; readonly bot: boolean };
+  readonly webhookId: string | null;
+  readonly embeds: readonly EmbedLike[];
+  readonly mentions: { readonly users: { keys(): IterableIterator<string> } };
+}
+
+/** 解析客服單 bot 的開單訊息：唯一被提及的使用者即開單客戶。 */
+export function parseOpening(message: OpenerMessage, ticketBotId: string, servicePage: URL | null): OpeningInfo | null {
+  if (message.author.id !== ticketBotId || !message.author.bot || message.webhookId !== null) return null;
+  const title = message.embeds[0]?.title ?? "";
+  if (!OPENER_TITLE.test(title)) return null;
+  const users = [...message.mentions.users.keys()];
+  if (users.length !== 1 || !/^\d{17,20}$/u.test(users[0]!)) return null;
+  const product = message.embeds[1];
+  const id = /^#([1-9][0-9]{0,15}) - /u.exec(product?.title ?? "")?.[1];
+  let serviceRef: string | null = null;
+  if (id && servicePage && product?.url) {
+    try {
+      const url = new URL(product.url);
+      if (url.origin === servicePage.origin && url.pathname === servicePage.pathname && url.searchParams.get("id") === id) serviceRef = `whmcs-service:${id}`;
+    } catch { serviceRef = null; }
+  }
+  return { customerId: users[0]!, categoryLabel: title.replace(/^[^\s．]+．\s*/u, ""), serviceRef };
+}
+
+export function isClosedNotice(message: OpenerMessage, ticketBotId: string): boolean {
+  return message.author.id === ticketBotId && message.embeds[0]?.title === CLOSED_TITLE;
+}
+
+/** 依 Discord 長度上限切段，不切斷代理對（surrogate pair）。 */
+export function chunkText(text: string, limit = DISCORD_LIMIT): string[] {
+  const chunks: string[] = [];
+  let remaining = text;
+  while (remaining.length > limit) {
+    let end = remaining.lastIndexOf("\n", limit);
+    if (end < limit / 2) end = limit;
+    if (/[\uD800-\uDBFF]/u.test(remaining[end - 1] ?? "")) end--;
+    chunks.push(remaining.slice(0, end));
+    remaining = remaining.slice(end).replace(/^\n/u, "");
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
+const ACTION_LABELS: Readonly<Record<string, string>> = {
+  restart: "重新啟動伺服器", start: "啟動伺服器", stop: "關閉伺服器", kill: "強制關閉伺服器", reinstall: "重新安裝伺服器（會清除資料）",
+  update_startup_variable: "修改啟動參數", update_docker_image: "更換 Docker 映像", write_file: "寫入檔案", move_file: "搬移／重新命名檔案"
+};
+export function actionLabel(kind: string): string { return ACTION_LABELS[kind] ?? kind; }
+
+function quote(text: string): string { return text.split("\n").map(line => `> ${line}`).join("\n"); }
+function row(...buttons: ButtonBuilder[]) { return new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons); }
+function button(id: string, label: string, style: ButtonStyle, disabled = false) {
+  return new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style).setDisabled(disabled);
+}
+const noMentions = { parse: [] as [] };
+
+/** Discord 與客服單協調器之間的介接層。 */
+export class DiscordAgentAdapter {
+  #coordinator: TicketCoordinator | undefined;
+  #staffCache: { at: number; ids: Set<string> } | undefined;
+  readonly #threadLocks = new Map<string, Promise<ThreadChannel>>();
+  readonly #pendingAdmissions = new Set<string>();
+
+  constructor(private readonly client: Client, private readonly config: DiscordAgentConfig, private readonly store: AgentStore,
+    private readonly log: (event: Record<string, unknown>) => void = event => console.log(JSON.stringify(event)),
+    private readonly teach?: (text: string, userId: string) => Promise<KnowledgeEntry | null>) {}
+
+  #publicRelay: ((relay: RelayRecord, answer: string) => Promise<void>) | undefined;
+
+  bind(coordinator: TicketCoordinator): void { this.#coordinator = coordinator; }
+
+  /** 公開頻道提問的回答由公開頻道代理處理。 */
+  setPublicRelayHandler(handler: (relay: RelayRecord, answer: string) => Promise<void>): void { this.#publicRelay = handler; }
+
+  get #agent(): TicketCoordinator {
+    if (!this.#coordinator) throw new Error("客服單協調器尚未綁定");
+    return this.#coordinator;
+  }
+
+  #guild(): Guild {
+    const guild = this.client.guilds.cache.get(this.config.guildId);
+    if (!guild?.available) throw new Error("無法存取客服 Discord 伺服器");
+    return guild;
+  }
+
+  async #textChannel(id: string): Promise<TextChannel> {
+    const channel = await this.client.channels.fetch(id);
+    if (channel?.type !== ChannelType.GuildText) throw new Error("無法存取文字頻道");
+    return channel;
+  }
+
+  modeFor(categoryId: string | null): DeliveryMode {
+    if (this.config.mode !== "live") return "test";
+    return !this.config.liveCategoryIds.size || (categoryId !== null && this.config.liveCategoryIds.has(categoryId)) ? "live" : "test";
+  }
+
+  // ── 身分 ──────────────────────────────────────────────────
+
+  async #member(userId: string): Promise<GuildMember | null> {
+    try { return await this.#guild().members.fetch({ user: userId }); }
+    catch { return null; }
+  }
+
+  #isStaffMember(member: Pick<GuildMember, "roles"> | null | undefined): boolean {
+    if (!member) return false;
+    return member.roles.cache.has(this.config.adminRoleId) || [...this.config.staffRoleIds].some(id => member.roles.cache.has(id));
+  }
+
+  async isStaff(userId: string): Promise<boolean> {
+    if (userId === this.config.ownerUserId) return true;
+    return this.#isStaffMember(await this.#member(userId));
+  }
+
+  async #staffMemberIds(): Promise<Set<string>> {
+    if (this.#staffCache && Date.now() - this.#staffCache.at < 10 * 60_000) return this.#staffCache.ids;
+    const members = await this.#guild().members.fetch();
+    const ids = new Set([...members.values()].filter(member => !member.user.bot && this.#isStaffMember(member)).map(member => member.id));
+    this.#staffCache = { at: Date.now(), ids };
+    return ids;
+  }
+
+  // ── 投遞（給協調器） ──────────────────────────────────────
+
+  delivery(): TicketDelivery {
+    return {
+      sendToCustomer: async (ticket, text) => {
+        const channel = await this.#textChannel(ticket.channelId);
+        let first: string | undefined;
+        for (const chunk of chunkText(text)) {
+          const sent = await channel.send({ content: chunk, allowedMentions: noMentions });
+          first ??= sent.id;
+        }
+        return first!;
+      },
+      postPreview: async (ticket, preview) => {
+        const thread = await this.#previewThread(ticket);
+        const header = { reply: "🧪 **AI 將發送給客戶：**", notice: "🧪 **AI 將發送給客戶（並向內部提問）：**",
+          handoff: "🧪 **AI 將轉人工，並發送給客戶：**", action: "🧪 **AI 將請求操作，並發送給客戶：**" }[preview.kind];
+        const body = `${header}\n${quote(preview.text)}${preview.note ? `\n-# ${preview.note.replace(/\n/gu, " ").slice(0, 900)}` : ""}`;
+        const chunks = chunkText(body);
+        let last: Message | undefined;
+        for (const [index, chunk] of chunks.entries()) {
+          last = await thread.send({ content: chunk, allowedMentions: noMentions,
+            ...(index === chunks.length - 1 ? { components: [row(button("ag:fb:good", "👍 好", ButtonStyle.Success), button("ag:fb:bad", "👎 不好", ButtonStyle.Danger))] } : {}) });
+        }
+        return last!.id;
+      },
+      postActionConfirmation: async (ticket, action) => {
+        const buttons = row(button(`ag:act:yes:${action.id}`, "確認執行", ButtonStyle.Primary), button(`ag:act:no:${action.id}`, "取消", ButtonStyle.Secondary));
+        if (ticket.mode === "live") {
+          const channel = await this.#textChannel(ticket.channelId);
+          await channel.send({ content: `<@${ticket.customerId}> 請確認是否要**${actionLabel(action.kind)}**？`, components: [buttons],
+            allowedMentions: { users: [ticket.customerId] } });
+        } else {
+          const thread = await this.#previewThread(ticket);
+          await thread.send({ content: `🧪 客戶會看到確認按鈕：**${actionLabel(action.kind)}**（測試模式由客服代按，只模擬不執行）`, components: [buttons], allowedMentions: noMentions });
+        }
+      },
+      showTyping: async ticket => { await (await this.#textChannel(ticket.channelId)).sendTyping(); }
+    };
+  }
+
+  /** 每張客服單一個私人預覽討論串；客戶看不到。 */
+  #previewThread(ticket: TicketRecord): Promise<ThreadChannel> {
+    const existing = this.#threadLocks.get(ticket.channelId);
+    if (existing) return existing;
+    const work = (async () => {
+      const channel = await this.#textChannel(ticket.channelId);
+      const known = this.store.getTicket(ticket.channelId)?.reviewThreadId;
+      if (known) {
+        const thread = await this.client.channels.fetch(known).catch(() => null);
+        if (thread?.isThread() && thread.parentId === channel.id) {
+          if (thread.archived) await thread.setArchived(false).catch(() => undefined);
+          return thread;
+        }
+      }
+      const customer = await this.#member(ticket.customerId);
+      const permissions = customer ? channel.permissionsFor(customer) : null;
+      if (permissions?.has(PermissionFlagsBits.ManageThreads) || permissions?.has(PermissionFlagsBits.Administrator)) {
+        throw new Error("客服單客戶可以看到私人討論串，不能貼預覽");
+      }
+      const thread = await channel.threads.create({ name: PREVIEW_THREAD_NAME, type: ChannelType.PrivateThread, invitable: false });
+      this.store.updateTicket(ticket.channelId, { reviewThreadId: thread.id });
+      const staff = await this.#staffMemberIds().catch(() => new Set<string>());
+      for (const id of [...staff].slice(0, 50)) await thread.members.add(id).catch(() => undefined);
+      return thread;
+    })();
+    this.#threadLocks.set(ticket.channelId, work);
+    work.catch(() => this.#threadLocks.delete(ticket.channelId));
+    return work;
+  }
+
+  // ── 管理頻道（給協調器） ──────────────────────────────────
+
+  async #management(): Promise<TextChannel> { return this.#textChannel(this.config.managementChannelId); }
+
+  async #post(content: string, components: ActionRowBuilder<ButtonBuilder>[] = [], mentionAdmin = true): Promise<string> {
+    const channel = await this.#management();
+    const chunks = chunkText(content);
+    let last: Message | undefined;
+    for (const [index, chunk] of chunks.entries()) {
+      const final = index === chunks.length - 1;
+      last = await channel.send({ content: (index === 0 && mentionAdmin ? `<@&${this.config.adminRoleId}> ` : "") + chunk,
+        ...(final && components.length ? { components } : {}),
+        allowedMentions: index === 0 && mentionAdmin ? { roles: [this.config.adminRoleId] } : noMentions });
+    }
+    return last!.id;
+  }
+
+  staffChannel(): StaffChannel {
+    return {
+      askStaff: async (ticket, relay) => this.#post(
+        `❓ **AI 需要協助** · <#${ticket.channelId}>${ticket.mode === "test" ? "（測試模式）" : ""}\n**問題：**${relay.question}\n**對話摘錄：**\n${quote(relay.context)}`,
+        [row(button(`ag:ans:${relay.id}`, "回答", ButtonStyle.Primary))]),
+      notifyHandoff: async (ticket, summary) => {
+        await this.#post(`🙋 **需要真人接手** · <#${ticket.channelId}>${ticket.mode === "test" ? "（測試模式）" : ""}\n${quote(summary)}\n-# 處理完後可按「交還 AI」，或在客服單輸入 \`!ai\`。`,
+          [row(button(`ag:ret:${ticket.channelId}`, "交還 AI", ButtonStyle.Secondary))]);
+      },
+      requestApproval: async (ticket, action) => {
+        const params = Object.entries(action.params).map(([key, value]) => `${key}: ${String(value).slice(0, 300)}`).join("\n");
+        await this.#post(`⚠️ **操作需要核准** · <#${ticket.channelId}>${ticket.mode === "test" ? "（測試模式，只模擬）" : ""}\n**操作：**${actionLabel(action.kind)}（${action.serviceRef}）\n${params ? `**參數：**\n\`\`\`\n${params}\n\`\`\`\n` : ""}**原因：**${action.reason}`,
+          [row(button(`ag:act:yes:${action.id}`, "核准並執行", ButtonStyle.Danger), button(`ag:act:no:${action.id}`, "拒絕", ButtonStyle.Secondary))]);
+      }
+    };
+  }
+
+  /** 新知識通知：一般知識可撤銷，敏感知識由擁有者批准。 */
+  async notifyLearned(entry: KnowledgeEntry): Promise<string | undefined> {
+    const pending = entry.status === "pending_owner";
+    const header = pending ? `📚 **學到新知識，待 <@${this.config.ownerUserId}> 批准**（涉及價格或政策）` : "📚 **學到新知識（已生效）**";
+    const source = { staff_answer: "真人回答", staff_correction: "客服修正", resolved_ticket: "結案客服單", history: "歷史客服單", owner: "擁有者" }[entry.source];
+    const components = pending
+      ? [row(button(`ag:kn:approve:${entry.id}`, "批准", ButtonStyle.Success), button(`ag:kn:reject:${entry.id}`, "拒絕", ButtonStyle.Secondary))]
+      : [row(button(`ag:kn:revoke:${entry.id}`, "撤銷", ButtonStyle.Danger))];
+    const channel = await this.#management();
+    const sent = await channel.send({
+      content: `${header}\n**${entry.kind === "case" ? "經驗" : "規定"}：${entry.title}**\n${quote(entry.body.slice(0, 1_500))}\n-# 來源：${source}`,
+      components, allowedMentions: pending ? { users: [this.config.ownerUserId] } : noMentions
+    });
+    return sent.id;
+  }
+
+  // ── 事件 ──────────────────────────────────────────────────
+
+  attach(): () => void {
+    const onMessage = (message: Message) => { void this.onMessage(message).catch(error => this.#fail("message", error)); };
+    const onInteraction = (interaction: Interaction) => { void this.onInteraction(interaction).catch(error => this.#fail("interaction", error)); };
+    const onChannelDelete = (channel: { id: string }) => { void this.#agent.closeTicket(channel.id).catch(error => this.#fail("channel_delete", error)); };
+    const onMessageUpdate = (_old: Message | PartialMessage, message: Message | PartialMessage) => {
+      if (!message.partial) void this.onMessage(message, true).catch(error => this.#fail("message_update", error));
+    };
+    this.client.on(Events.MessageCreate, onMessage);
+    this.client.on(Events.MessageUpdate, onMessageUpdate);
+    this.client.on(Events.InteractionCreate, onInteraction);
+    this.client.on(Events.ChannelDelete, onChannelDelete);
+    return () => {
+      this.client.off(Events.MessageCreate, onMessage);
+      this.client.off(Events.MessageUpdate, onMessageUpdate);
+      this.client.off(Events.InteractionCreate, onInteraction);
+      this.client.off(Events.ChannelDelete, onChannelDelete);
+    };
+  }
+
+  #fail(stage: string, error: unknown): void {
+    this.log({ event: "discord_agent_error", stage, error: error instanceof Error ? error.message : String(error) });
+  }
+
+  #isTicketChannel(channel: unknown): channel is TextChannel {
+    const text = channel as TextChannel | null;
+    return text?.type === ChannelType.GuildText && text.guildId === this.config.guildId && !!text.parentId && this.config.categoryIds.has(text.parentId);
+  }
+
+  async onMessage(message: Message, edited = false): Promise<void> {
+    if (!edited && message.inGuild() && message.channelId === this.config.managementChannelId && !message.author.bot) {
+      await this.#managementCommand(message);
+      return;
+    }
+    if (!message.inGuild() || message.guildId !== this.config.guildId || !this.#isTicketChannel(message.channel)) return;
+    const channel = message.channel;
+    if (message.author.id === this.client.user?.id) return;
+    if (message.author.bot) {
+      if (edited) return;
+      const opening = parseOpening(message, this.config.ticketBotId, this.config.whmcsServicePage);
+      if (opening) { this.#admit(channel, opening); return; }
+      if (isClosedNotice(message, this.config.ticketBotId)) await this.#agent.closeTicket(channel.id);
+      return;
+    }
+    if (edited || message.webhookId || !message.content.trim()) return;
+    let ticket = this.store.getTicket(channel.id);
+    if (!ticket) {
+      await this.admitFromHistory(channel);
+      ticket = this.store.getTicket(channel.id);
+      if (!ticket || this.store.hasMessage(message.id)) return;
+    }
+    const content = message.content;
+    if (message.author.id === ticket.customerId) {
+      this.#agent.customerMessage({ channelId: channel.id, messageId: message.id, authorId: message.author.id, content, createdAt: message.createdTimestamp });
+      return;
+    }
+    if (!await this.isStaff(message.author.id)) return;
+    if (/^!ai\s*$/iu.test(content.trim())) {
+      const returned = await this.#agent.returnToAi(channel.id, message.author.id);
+      await message.react(returned ? "🤖" : "❔").catch(() => undefined);
+      return;
+    }
+    this.#agent.staffMessage({ channelId: channel.id, messageId: message.id, authorId: message.author.id, content, createdAt: message.createdTimestamp });
+  }
+
+  /** 管理頻道指令：!ai 狀態、!ai 待批准、!ai 教 <內容>。 */
+  async #managementCommand(message: Message<true>): Promise<void> {
+    const match = /^!ai\s+(\S+)\s*([\s\S]*)$/u.exec(message.content.trim());
+    if (!match || !await this.isStaff(message.author.id)) return;
+    const [, command, rest] = match;
+    const reply = (content: string) => message.reply({ content: content.slice(0, 2_000), allowedMentions: noMentions });
+    if (command === "狀態" || command === "stats") {
+      const days = Math.min(90, Math.max(1, Number.parseInt(rest ?? "", 10) || 7));
+      const metrics = this.store.metrics(Date.now() - days * 86_400_000);
+      const rate = (part: number, whole: number) => whole ? `${Math.round(part / whole * 100)}%` : "—";
+      await reply([
+        `📊 **最近 ${days} 天**`,
+        `客服單：開 ${metrics.ticketsOpened}、結 ${metrics.ticketsClosed}，其中 AI 獨立完成 ${metrics.closedWithoutHuman}（${rate(metrics.closedWithoutHuman, metrics.ticketsClosed)}，目標 80%）`,
+        `AI 回覆 ${metrics.replies}、問真人 ${metrics.askStaff}、轉人工 ${metrics.handoffs}`,
+        `測試模式評分：👍 ${metrics.feedbackGood}、👎 ${metrics.feedbackBad}（好評率 ${rate(metrics.feedbackGood, metrics.feedbackGood + metrics.feedbackBad)}）`,
+        `學到 ${metrics.learned} 筆知識，撤銷 ${metrics.revoked} 筆；目前生效 ${this.store.activeKnowledge().length} 筆`
+      ].join("\n"));
+      return;
+    }
+    if (command === "待批准" || command === "pending") {
+      const pending = this.store.listKnowledge("pending_owner", 10);
+      await reply(pending.length ? pending.map(entry => `• ${entry.title}${entry.notifyMessageId ? ` — https://discord.com/channels/${message.guildId}/${message.channelId}/${entry.notifyMessageId}` : ""}`).join("\n") : "沒有待批准的知識。");
+      return;
+    }
+    if ((command === "教" || command === "teach") && rest?.trim() && this.teach) {
+      const entry = await this.teach(rest.trim(), message.author.id).catch(() => null);
+      await reply(entry ? `已記住：**${entry.title}**（${entry.status === "active" ? "已生效" : "待擁有者批准"}）` : "沒有整理出可以記住的內容。");
+      return;
+    }
+    await reply("指令：`!ai 狀態 [天數]`、`!ai 待批准`、`!ai 教 <要 AI 記住的規定>`");
+  }
+
+  #admit(channel: TextChannel, opening: OpeningInfo): TicketRecord {
+    const ticket = this.#agent.openTicket({ channelId: channel.id, guildId: channel.guildId, customerId: opening.customerId,
+      categoryId: channel.parentId, categoryLabel: opening.categoryLabel, mode: this.modeFor(channel.parentId), serviceRef: opening.serviceRef });
+    this.log({ event: "ticket_admitted", channelId: channel.id, mode: ticket.mode });
+    return ticket;
+  }
+
+  /** 從頻道歷史找出開單者並匯入對話；用於啟動掃描與重啟後補登。 */
+  async admitFromHistory(channel: TextChannel): Promise<TicketRecord | null> {
+    if (this.store.getTicket(channel.id) || this.#pendingAdmissions.has(channel.id)) return this.store.getTicket(channel.id);
+    this.#pendingAdmissions.add(channel.id);
+    try {
+      const fetched = await channel.messages.fetch({ limit: 100 });
+      const messages = [...fetched.values()].sort((left, right) => left.createdTimestamp - right.createdTimestamp);
+      if (messages.some(message => isClosedNotice(message, this.config.ticketBotId))) return null;
+      let opening: OpeningInfo | null = null;
+      for (const message of messages) {
+        opening = parseOpening(message, this.config.ticketBotId, this.config.whmcsServicePage);
+        if (opening) break;
+      }
+      if (!opening) {
+        // 沒有開單訊息時，以第一位可在頻道發言、不是客服的使用者為客戶。
+        for (const message of messages) {
+          if (message.author.bot || message.webhookId) continue;
+          const allow = channel.permissionOverwrites.cache.get(message.author.id)?.allow;
+          if (!allow?.has(PermissionFlagsBits.SendMessages) || await this.isStaff(message.author.id)) continue;
+          opening = { customerId: message.author.id, categoryLabel: null, serviceRef: null };
+          break;
+        }
+      }
+      if (!opening) return null;
+      const ticket = this.#admit(channel, opening);
+      const staffCache = new Map<string, boolean>();
+      for (const message of messages) {
+        if (message.webhookId || !message.content.trim()) continue;
+        let role: "customer" | "staff" | "agent" | null = null;
+        if (message.author.id === this.client.user?.id) role = "agent";
+        else if (message.author.bot) continue;
+        else if (message.author.id === ticket.customerId) role = "customer";
+        else {
+          if (!staffCache.has(message.author.id)) staffCache.set(message.author.id, await this.isStaff(message.author.id));
+          if (staffCache.get(message.author.id)) role = "staff";
+        }
+        if (role) this.store.appendMessage({ id: message.id, channelId: channel.id, role, authorId: role === "agent" ? null : message.author.id,
+          content: message.content.slice(0, 4_000), createdAt: message.createdTimestamp, delivered: true });
+      }
+      // 歷史中真人客服已經回覆過：維持真人接手，避免 AI 插話。
+      if (messages.some(message => staffCache.get(message.author.id))) this.store.updateTicket(channel.id, { state: "HUMAN" });
+      return this.store.getTicket(channel.id);
+    } finally {
+      this.#pendingAdmissions.delete(channel.id);
+    }
+  }
+
+  /** 啟動時掃描客服分類：補登客服單，並恢復重啟前未回應的訊息。 */
+  async scan(): Promise<void> {
+    const channels = await this.#guild().channels.fetch();
+    const open = new Set<string>();
+    for (const channel of channels.values()) {
+      if (!this.#isTicketChannel(channel)) continue;
+      open.add(channel.id);
+      const ticket = this.store.getTicket(channel.id) ?? await this.admitFromHistory(channel).catch(() => null);
+      if (ticket) this.#agent.resume(channel.id);
+    }
+    for (const ticket of this.store.listTickets(["AI_ACTIVE", "WAITING_STAFF", "WAITING_APPROVAL", "HUMAN"])) {
+      if (!open.has(ticket.channelId)) await this.#agent.closeTicket(ticket.channelId);
+    }
+  }
+
+  // ── 按鈕與彈窗 ────────────────────────────────────────────
+
+  async onInteraction(interaction: Interaction): Promise<void> {
+    if (!interaction.isButton() && !interaction.isModalSubmit()) return;
+    if (!interaction.customId.startsWith("ag:") || !interaction.inGuild() || interaction.user.bot) return;
+    const [, kind, arg1, arg2] = interaction.customId.split(":");
+    if (interaction.isButton()) {
+      switch (kind) {
+        case "fb": return this.#feedbackButton(interaction, arg1 === "good");
+        case "act": return this.#actionButton(interaction, arg1 === "yes", arg2 ?? "");
+        case "ans": return this.#answerButton(interaction, arg1 ?? "");
+        case "ret": return this.#returnButton(interaction, arg1 ?? "");
+        case "kn": return this.#knowledgeButton(interaction, arg1 ?? "", arg2 ?? "");
+      }
+      return;
+    }
+    if (kind === "fbm") return this.#feedbackModal(interaction, arg1 ?? "");
+    if (kind === "ansm") return this.#answerModal(interaction, arg1 ?? "");
+  }
+
+  async #ephemeral(interaction: ButtonInteraction | ModalSubmitInteraction, content: string): Promise<void> {
+    const payload = { content, flags: 64 as const };
+    await (interaction.replied || interaction.deferred ? interaction.followUp(payload) : interaction.reply(payload)).catch(() => undefined);
+  }
+
+  async #requireStaff(interaction: ButtonInteraction | ModalSubmitInteraction): Promise<boolean> {
+    if (await this.isStaff(interaction.user.id)) return true;
+    await this.#ephemeral(interaction, "這個動作只限客服人員。");
+    return false;
+  }
+
+  async #disable(interaction: ButtonInteraction, note: string): Promise<void> {
+    const rows = interaction.message.components.map(component => {
+      const next = new ActionRowBuilder<ButtonBuilder>();
+      if ("components" in component) {
+        for (const child of component.components) {
+          if (child.type === ComponentType.Button && "customId" in child && child.customId) {
+            next.addComponents(button(child.customId, ("label" in child ? child.label : null) ?? "—", ButtonStyle.Secondary, true));
+          }
+        }
+      }
+      return next;
+    }).filter(item => item.components.length);
+    await interaction.update({ content: `${interaction.message.content}\n-# ${note}`.slice(0, 2_000), components: rows }).catch(() => undefined);
+  }
+
+  async #feedbackButton(interaction: ButtonInteraction, good: boolean): Promise<void> {
+    if (!await this.#requireStaff(interaction)) return;
+    const channelId = interaction.channel?.isThread() ? interaction.channel.parentId : null;
+    if (!channelId) return this.#ephemeral(interaction, "找不到對應的客服單。");
+    if (good) {
+      const ok = this.#agent.feedback({ channelId, messageId: interaction.message.id, rating: "good", reason: null, correction: null, staffId: interaction.user.id });
+      if (!ok) return this.#ephemeral(interaction, "這則已經評過了。");
+      return this.#disable(interaction, `👍 ${interaction.user.username} 評為好`);
+    }
+    const modal = new ModalBuilder().setCustomId(`ag:fbm:${interaction.message.id}`).setTitle("這則回覆哪裡不好？").addLabelComponents(
+      new LabelBuilder().setLabel("原因（選填）").setTextInputComponent(new TextInputBuilder().setCustomId("reason")
+        .setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(300)),
+      new LabelBuilder().setLabel("正確的回覆（選填，AI 會學習）").setTextInputComponent(new TextInputBuilder().setCustomId("correction")
+        .setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(3_000)));
+    await interaction.showModal(modal);
+  }
+
+  async #feedbackModal(interaction: ModalSubmitInteraction, messageId: string): Promise<void> {
+    if (!await this.#requireStaff(interaction)) return;
+    const channelId = interaction.channel?.isThread() ? interaction.channel.parentId : null;
+    if (!channelId) return this.#ephemeral(interaction, "找不到對應的客服單。");
+    const reason = interaction.fields.getTextInputValue("reason").trim() || null;
+    const correction = interaction.fields.getTextInputValue("correction").trim() || null;
+    const ok = this.#agent.feedback({ channelId, messageId, rating: "bad", reason, correction, staffId: interaction.user.id });
+    if (!ok) return this.#ephemeral(interaction, "這則已經評過了。");
+    await this.#ephemeral(interaction, correction ? "已記錄，AI 會從你的正確回覆學習。" : "已記錄。");
+    if (interaction.channel?.isThread()) {
+      const message = await interaction.channel.messages.fetch(messageId).catch(() => null);
+      await message?.edit({ content: `${message.content}\n-# 👎 ${interaction.user.username}${reason ? `：${reason}` : ""}`.slice(0, 2_000), components: [] }).catch(() => undefined);
+    }
+  }
+
+  async #actionButton(interaction: ButtonInteraction, approve: boolean, actionId: string): Promise<void> {
+    const action = this.store.getAction(actionId);
+    const ticket = action ? this.store.getTicket(action.channelId) : null;
+    if (!action || !ticket) return this.#ephemeral(interaction, "找不到這個操作。");
+    const actor = interaction.user.id === ticket.customerId ? { kind: "customer" as const, id: interaction.user.id }
+      : await this.isStaff(interaction.user.id) ? { kind: "staff" as const, id: interaction.user.id } : null;
+    if (!actor) return this.#ephemeral(interaction, "只有客服單的客戶或客服人員可以操作。");
+    await interaction.deferUpdate().catch(() => undefined);
+    const result = await this.#agent.actionDecision(actionId, approve, actor);
+    if (!result.ok) return this.#ephemeral(interaction, result.message);
+    await interaction.editReply({ content: `${interaction.message.content}\n-# ${approve ? "✅ 已確認" : "❌ 已取消"}（${interaction.user.username}）`.slice(0, 2_000), components: [] })
+      .catch(() => undefined);
+  }
+
+  async #answerButton(interaction: ButtonInteraction, relayId: string): Promise<void> {
+    if (!await this.#requireStaff(interaction)) return;
+    const relay = this.store.getRelay(relayId);
+    if (!relay || relay.status !== "open") return this.#ephemeral(interaction, "這個問題已經回答過或已取消。");
+    const modal = new ModalBuilder().setCustomId(`ag:ansm:${relayId}`).setTitle("回答 AI 的問題").addLabelComponents(
+      new LabelBuilder().setLabel(relay.question.slice(0, 45)).setDescription("AI 會用你的回答回覆客戶，並記住通用的部分")
+        .setTextInputComponent(new TextInputBuilder().setCustomId("answer").setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(3_000)));
+    await interaction.showModal(modal);
+  }
+
+  async #answerModal(interaction: ModalSubmitInteraction, relayId: string): Promise<void> {
+    if (!await this.#requireStaff(interaction)) return;
+    const answer = interaction.fields.getTextInputValue("answer").trim();
+    await interaction.deferReply({ flags: 64 }).catch(() => undefined);
+    let relay: RelayRecord | null;
+    if (this.store.getRelay(relayId)?.channelId.startsWith("public:")) {
+      relay = this.store.answerRelay(relayId, answer, interaction.user.id);
+      if (relay) await this.#publicRelay?.(relay, answer).catch(error => this.#fail("public_relay", error));
+    } else {
+      relay = await this.#agent.relayAnswered(relayId, answer, interaction.user.id);
+    }
+    await interaction.editReply({ content: relay ? "已交給 AI 回覆客戶。" : "這個問題已經回答過或已取消。" }).catch(() => undefined);
+    if (relay && interaction.message) {
+      await interaction.message.edit({ content: `${interaction.message.content}\n-# ✅ ${interaction.user.username} 已回答：${answer.replace(/\n/gu, " ").slice(0, 300)}`.slice(0, 2_000), components: [] })
+        .catch(() => undefined);
+    }
+  }
+
+  async #returnButton(interaction: ButtonInteraction, channelId: string): Promise<void> {
+    if (!await this.#requireStaff(interaction)) return;
+    await interaction.deferUpdate().catch(() => undefined);
+    const returned = await this.#agent.returnToAi(channelId, interaction.user.id);
+    if (!returned) return this.#ephemeral(interaction, "這張客服單目前不是真人接手狀態。");
+    await interaction.editReply({ content: `${interaction.message.content}\n-# 🤖 ${interaction.user.username} 已交還 AI`.slice(0, 2_000), components: [] }).catch(() => undefined);
+  }
+
+  async #knowledgeButton(interaction: ButtonInteraction, verb: string, id: string): Promise<void> {
+    const ownerOnly = verb === "approve" || verb === "reject";
+    if (ownerOnly ? interaction.user.id !== this.config.ownerUserId : !await this.isStaff(interaction.user.id)) {
+      return this.#ephemeral(interaction, ownerOnly ? "只有擁有者可以批准或拒絕。" : "這個動作只限客服人員。");
+    }
+    const transitions: Readonly<Record<string, [KnowledgeEntry["status"][], KnowledgeEntry["status"], string]>> = {
+      revoke: [["active"], "revoked", "已撤銷"], restore: [["revoked"], "active", "已恢復"],
+      approve: [["pending_owner"], "active", "已批准並生效"], reject: [["pending_owner"], "rejected", "已拒絕"]
+    };
+    const transition = transitions[verb];
+    if (!transition) return;
+    const entry = this.store.decideKnowledge(id, transition[0], transition[1], interaction.user.id);
+    if (!entry) return this.#ephemeral(interaction, "這筆知識的狀態已經改變。");
+    if (transition[1] === "revoked") this.store.logEvent("knowledge_revoked", null, { knowledgeId: id });
+    const next = entry.status === "active" ? [row(button(`ag:kn:revoke:${id}`, "撤銷", ButtonStyle.Danger))]
+      : entry.status === "revoked" ? [row(button(`ag:kn:restore:${id}`, "恢復", ButtonStyle.Secondary))] : [];
+    await interaction.update({ content: `${interaction.message.content}\n-# ${transition[2]}（${interaction.user.username}）`.slice(0, 2_000), components: next })
+      .catch(() => undefined);
+  }
+}
+
+export type { ActionRecord };
