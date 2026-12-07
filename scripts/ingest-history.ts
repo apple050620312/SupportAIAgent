@@ -21,13 +21,16 @@ import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semanti
 import { goldenExclusion, grams, historyFromTranscript, matchGolden, parseHistoryLine, selectHoldout, type GoldenExclusion, type HistoryTicket } from "./lib/history-ingest.js";
 import { detectStaff, parseTranscriptHtml, type ParsedTranscript } from "./lib/transcript-html.js";
 
+// 推理模型不支援 temperature，AI SDK 每次呼叫都會警告；這不影響結果，關掉以免洗版。
+(globalThis as { AI_SDK_LOG_WARNINGS?: boolean }).AI_SDK_LOG_WARNINGS = false;
+
 for (const file of [".env.agent", ".env.ticket-support"]) {
   try { process.loadEnvFile(file); break; } catch { /* 檔案不存在 */ }
 }
 const { values: args } = parseArgs({ options: {
   history: { type: "string" }, transcripts: { type: "string" }, golden: { type: "string" }, limit: { type: "string" },
   "staff-ids": { type: "string" }, "min-staff-tickets": { type: "string" }, "exclude-window": { type: "string" },
-  holdout: { type: "string" }, "holdout-only": { type: "boolean" }, "dry-run": { type: "boolean" }
+  holdout: { type: "string" }, concurrency: { type: "string" }, "holdout-only": { type: "boolean" }, "dry-run": { type: "boolean" }
 } });
 if (!args.history === !args.transcripts) {
   throw new Error("用法：pnpm ingest:history (--transcripts <資料夾> | --history <categorised.jsonl>) [--dry-run] [--limit N]");
@@ -119,21 +122,30 @@ const model = createAgentModel(process.env, process.env.LEARNING_MODEL_ID ? { mo
 const learner = new KnowledgeLearner({ store, model, ...(embedder ? { embedder } : {}) });
 
 const counts = { learned: 0, pending: 0, skipped: 0, failed: 0 };
-for (const [index, ticket] of candidates.entries()) {
-  // 失敗時重試幾次：供應商偶爾會有暫時性錯誤。
-  let entry = undefined;
-  for (let attempt = 0; attempt < 3 && entry === undefined; attempt++) {
-    entry = await learner.fromHistoricalTicket(ticket.id, ticket.category, scrubPersonalData(ticket.text), AbortSignal.timeout(120_000))
-      .catch(() => undefined);
+let done = 0;
+let next = 0;
+// 同時送出的請求數（--concurrency 或 AGENT_CONCURRENCY，預設 5）；每張客服單的來源不同，並行寫入不會衝突。
+const concurrency = Math.max(1, Number.parseInt(args.concurrency ?? process.env.AGENT_CONCURRENCY ?? "5", 10));
+await Promise.all(Array.from({ length: concurrency }, async () => {
+  while (next < candidates.length) {
+    const ticket = candidates[next++];
+    if (!ticket) break;
+    // 失敗時重試幾次：供應商偶爾會有暫時性錯誤。
+    let entry = undefined;
+    for (let attempt = 0; attempt < 3 && entry === undefined; attempt++) {
+      entry = await learner.fromHistoricalTicket(ticket.id, ticket.category, scrubPersonalData(ticket.text), AbortSignal.timeout(120_000))
+        .catch(() => undefined);
+    }
+    if (entry === undefined) counts.failed++;
+    else if (entry === null) counts.skipped++;
+    else if (entry.status === "active") counts.learned++;
+    else counts.pending++;
+    done++;
+    if (done % 10 === 0 || done === candidates.length) {
+      console.log(`${done}/${candidates.length}：生效 ${counts.learned}、待擁有者批准 ${counts.pending}、略過 ${counts.skipped}、失敗 ${counts.failed}`);
+    }
   }
-  if (entry === undefined) counts.failed++;
-  else if (entry === null) counts.skipped++;
-  else if (entry.status === "active") counts.learned++;
-  else counts.pending++;
-  if ((index + 1) % 10 === 0 || index + 1 === candidates.length) {
-    console.log(`${index + 1}/${candidates.length}：生效 ${counts.learned}、待擁有者批准 ${counts.pending}、略過 ${counts.skipped}、失敗 ${counts.failed}`);
-  }
-}
+}));
 store.close();
 // 匯入的知識沒有逐筆發通知；請在管理頻道檢視並撤銷不正確的條目。
 console.log("完成。請在管理頻道輸入 `!ai 知識 history` 檢視匯入的知識，用 `!ai 撤銷 <ID>` 移除不正確的條目。");

@@ -1,7 +1,7 @@
 /**
  * 用保留測試集評估新代理：每題只給客戶在真人回覆前說的話，看 AI 的第一個回應，再由評審模型對照真人客服的實際處理評分。
  *
- * 用法：pnpm eval:holdout [--transcripts transcripts] [--limit N] [--concurrency 4] [--staff-ids id,id]
+ * 用法：pnpm eval:holdout [--transcripts transcripts] [--limit N] [--concurrency 5] [--staff-ids id,id]
  * 需要先執行過 ingest-history（產生 .agent-data/holdout.json），或用 --holdout <檔案> 指定。
  * 評估不呼叫帳戶工具（歷史客服單沒有當時的帳戶狀態），結果分「文件可回答」與「需要帳戶狀態」兩類。
  * 結果寫入 eval-results/（不進版控，內含客戶對話）。
@@ -20,6 +20,9 @@ import { docsRetriever } from "./lib/agent-services.js";
 import { JUDGE_SYSTEM, JUDGMENT_SCHEMA, buildCase, describeDecision, judgePrompt, summarizeResults, type CaseResult, type HoldoutCase } from "./lib/holdout-eval.js";
 import { detectStaff, parseTranscriptHtml, type ParsedTranscript } from "./lib/transcript-html.js";
 import { loadTicketKnowledge } from "./lib/ticket-support-setup.js";
+
+// 推理模型不支援 temperature，AI SDK 每次呼叫都會警告；這不影響結果，關掉以免洗版。
+(globalThis as { AI_SDK_LOG_WARNINGS?: boolean }).AI_SDK_LOG_WARNINGS = false;
 
 for (const file of [".env.agent", ".env.ticket-support"]) {
   try { process.loadEnvFile(file); break; } catch { /* 檔案不存在 */ }
@@ -104,7 +107,7 @@ async function evaluate(item: HoldoutCase): Promise<CaseResult> {
 }
 
 const results: CaseResult[] = [];
-const concurrency = Math.max(1, Number.parseInt(args.concurrency ?? "4", 10));
+const concurrency = Math.max(1, Number.parseInt(args.concurrency ?? env.AGENT_CONCURRENCY ?? "5", 10));
 let next = 0;
 await Promise.all(Array.from({ length: concurrency }, async () => {
   while (next < cases.length) {
