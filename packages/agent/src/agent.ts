@@ -25,7 +25,7 @@ const TERMINAL_TOOLS = ["reply_to_customer", "ask_staff", "handoff_to_staff", "r
 const ACTION_KINDS: readonly ServerActionKind[] = ["restart", "start", "stop", "kill", "reinstall", "update_startup_variable",
   "update_docker_image", "write_file", "move_file"];
 /** 回覆中出現這些內容時，才需要檢查是否有知識庫依據。 */
-const POLICY_CLAIM = /退款|退費|補償|賠償|價格|費用|收費|折扣|優惠|方案|保證|承諾|期限|天內|小時內|工作天|NT\$|\$\s?\d|\d+\s?(?:元|塊|%|％)|政策|規定|條款|refund|price|guarantee|policy/iu;
+const POLICY_CLAIM = /退款|退費|補償|賠償|價格|費用|收費|折扣|優惠|方案|保證|承諾|期限|天內|小時內|工作天|NT\$|\$\s?\d|\d+\s?(?:元|塊|%|％)|政策|規定|條款|終止|刪除|停用|暫停|到期|續費|自動扣款|自動升級|自動開通|補繳|差額|升級|降級|轉移|轉讓|保留|refund|price|guarantee|policy/iu;
 const MAX_TOOL_TEXT = 6_000;
 
 function truncate(text: string, limit: number): string {

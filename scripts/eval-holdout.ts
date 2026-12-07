@@ -11,7 +11,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { generateText, Output } from "ai";
 import {
-  CombinedRetriever, LearnedKnowledgeRetriever, SupportAgent, createAgentModel, scrubPersonalData, type Embedder, type KnowledgeRetriever
+  CombinedRetriever, LearnedKnowledgeRetriever, SupportAgent, createAgentModel, createGroundingChecker, scrubPersonalData, type Embedder, type KnowledgeRetriever
 } from "@support-ai-agent/agent";
 import { AgentStore, type TicketRecord, type TranscriptMessage } from "@support-ai-agent/store";
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
@@ -72,7 +72,9 @@ if (paths.knowledgeRoot) {
   try { docs = docsRetriever(await loadTicketKnowledge(paths.knowledgeRoot, env)); } catch { console.warn("文件知識庫無法載入，只使用學到的知識"); }
 }
 const knowledge = new CombinedRetriever(docs, new LearnedKnowledgeRetriever(store, embedder));
-const agent = new SupportAgent({ model: createAgentModel(env), maxSteps: 12, timeoutMs: 150_000 });
+// 與正式環境一致：啟用依據檢查。
+const agentModel = createAgentModel(env);
+const agent = new SupportAgent({ model: agentModel, grounding: createGroundingChecker(agentModel), maxSteps: 12, timeoutMs: 150_000 });
 // 評審預設用不同的模型，避免自己評自己。
 const judge = createAgentModel(env, { modelId: env.JUDGE_MODEL_ID || "gpt-6.1-sol" });
 console.log(`文件知識 ${docs ? "已載入" : "無"}；學到的知識 ${store.activeKnowledge().length} 筆；嵌入 ${embedder ? "有" : "無"}`);

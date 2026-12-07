@@ -1,6 +1,6 @@
 import { ChannelType, Events, type Client, type Message, type TextChannel } from "discord.js";
 import type { LanguageModel } from "ai";
-import { SupportAgent, type KnowledgeRetriever, type Learner } from "@support-ai-agent/agent";
+import { SupportAgent, createGroundingChecker, type KnowledgeRetriever, type Learner } from "@support-ai-agent/agent";
 import { isCanonicalDiscordSnowflake } from "@support-ai-agent/contracts";
 import type { AgentStore, TicketRecord, TranscriptMessage } from "@support-ai-agent/store";
 import type { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
@@ -46,7 +46,7 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
     else deps.log({ event: "public_channel_unavailable", channelId: id });
   }
   if (!channels.size) return undefined;
-  const agent = new SupportAgent({ model: deps.model, maxSteps: 8, timeoutMs: 90_000 });
+  const agent = new SupportAgent({ model: deps.model, grounding: createGroundingChecker(deps.model), maxSteps: 8, timeoutMs: 90_000 });
   const lastCasual = new Map<string, number>();
   const busy = new Set<string>();
   const random = deps.random ?? Math.random;
