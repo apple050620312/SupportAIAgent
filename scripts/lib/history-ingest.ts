@@ -80,8 +80,9 @@ export function parseHistoryLine(line: string): HistoryTicket | null {
   const id = stringIds(record)[0];
   if (!id) return null;
   const messages = messagesOf(record);
+  // 每則內容以 JSON 字串呈現：換行與引號被跳脫，客戶無法在訊息內偽造一行「客服：…」。
   const text = messages.length
-    ? messages.map(message => `${STAFF_ROLES.test(message.role) ? "客服" : "客戶"}：${message.text}`).join("\n")
+    ? messages.map(message => `${STAFF_ROLES.test(message.role) ? "客服" : "客戶"}：${JSON.stringify(message.text)}`).join("\n")
     : TEXT_FIELDS.map(field => record[field]).filter((value): value is string => typeof value === "string").join("\n");
   if (!text.trim()) return null;
   const category = typeof record.category === "string" ? record.category : typeof record.label === "string" ? record.label : null;

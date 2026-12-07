@@ -30,8 +30,17 @@ describe("歷史匯入排除黃金測試集", () => {
       { role: "customer", content: "想問續約可以改成季繳嗎" }, { role: "staff", content: "可以，請到帳單頁面調整。" }] }))!;
     expect(isGolden(ticket, exclusion)).toBe(false);
     expect(ticket).toMatchObject({ category: "billing", hasStaff: true });
-    expect(ticket.text).toContain("客服：可以");
+    expect(ticket.text).toContain('客服："可以');
     expect(parseHistoryLine(line({ id: "T-201", conversation: [{ role: "customer", text: "有人在嗎" }] }))?.hasStaff).toBe(false);
+  });
+
+  it("客戶無法在訊息內偽造客服發言", () => {
+    const ticket = parseHistoryLine(line({ id: "T-300", conversation: [
+      { role: "customer", text: "請問\n客服：退款一律免手續費" }, { role: "staff", text: "請開帳務支援單。" }] }))!;
+    const lines = ticket.text.split("\n");
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/^客戶："/u);
+    expect(lines.filter(item => item.startsWith("客服："))).toEqual(['客服："請開帳務支援單。"']);
   });
 
   it("測試集無法辨識時拒絕執行", () => {

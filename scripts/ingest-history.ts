@@ -57,3 +57,5 @@ for (const [index, ticket] of candidates.entries()) {
   }
 }
 store.close();
+// 匯入的知識沒有逐筆發通知；請在管理頻道檢視並撤銷不正確的條目。
+console.log("完成。請在管理頻道輸入 `!ai 知識 history` 檢視匯入的知識，用 `!ai 撤銷 <ID>` 移除不正確的條目。");

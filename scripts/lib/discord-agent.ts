@@ -367,12 +367,28 @@ export class DiscordAgentAdapter {
       await reply(pending.length ? pending.map(entry => `• ${entry.title}${entry.notifyMessageId ? ` — https://discord.com/channels/${message.guildId}/${message.channelId}/${entry.notifyMessageId}` : ""}`).join("\n") : "沒有待批准的知識。");
       return;
     }
+    if (command === "知識" || command === "knowledge") {
+      // 列出最近生效的知識（可依來源篩選，例如 history），包含沒有發過通知的匯入條目。
+      const source = rest?.trim() || null;
+      const entries = this.store.listKnowledge("active", 200).filter(entry => !source || entry.source === source).slice(0, 15);
+      await reply(entries.length
+        ? `${entries.map(entry => `• \`${entry.id}\` [${entry.source}] ${entry.title}`).join("\n")}\n撤銷：\`!ai 撤銷 <ID>\``
+        : "沒有符合的生效知識。");
+      return;
+    }
+    if ((command === "撤銷" || command === "revoke") && rest?.trim()) {
+      const id = rest.trim().replace(/`/gu, "");
+      const entry = this.store.decideKnowledge(id, ["active"], "revoked", message.author.id);
+      if (entry) this.store.logEvent("knowledge_revoked", null, { knowledgeId: id });
+      await reply(entry ? `已撤銷：**${entry.title}**` : "找不到這筆生效中的知識。");
+      return;
+    }
     if ((command === "教" || command === "teach") && rest?.trim() && this.teach) {
       const entry = await this.teach(rest.trim(), message.author.id).catch(() => null);
       await reply(entry ? `已記住：**${entry.title}**（${entry.status === "active" ? "已生效" : "待擁有者批准"}）` : "沒有整理出可以記住的內容。");
       return;
     }
-    await reply("指令：`!ai 狀態 [天數]`、`!ai 待批准`、`!ai 教 <要 AI 記住的規定>`");
+    await reply("指令：`!ai 狀態 [天數]`、`!ai 待批准`、`!ai 知識 [來源]`、`!ai 撤銷 <ID>`、`!ai 教 <要 AI 記住的規定>`");
   }
 
   #admit(channel: TextChannel, opening: OpeningInfo): TicketRecord {
