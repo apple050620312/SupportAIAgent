@@ -1,0 +1,476 @@
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { randomUUID } from "node:crypto";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+
+/** 客服單在代理眼中的狀態。 */
+export type TicketState = "AI_ACTIVE" | "WAITING_STAFF" | "WAITING_APPROVAL" | "HUMAN" | "CLOSED";
+export type DeliveryMode = "test" | "live";
+
+export interface TicketRecord {
+  readonly channelId: string;
+  readonly guildId: string;
+  /** 已驗證的開單客戶 Discord ID；是所有帳戶查詢唯一的身分來源。 */
+  readonly customerId: string;
+  readonly categoryId: string | null;
+  readonly categoryLabel: string | null;
+  readonly state: TicketState;
+  readonly revision: number;
+  readonly mode: DeliveryMode;
+  /** 客戶選定（或開單時帶入）的服務代號，例如 whmcs-service:123。 */
+  readonly serviceRef: string | null;
+  readonly reviewThreadId: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export type TranscriptRole = "customer" | "staff" | "agent" | "system";
+export interface TranscriptMessage {
+  readonly id: string;
+  readonly channelId: string;
+  readonly role: TranscriptRole;
+  readonly authorId: string | null;
+  readonly content: string;
+  readonly createdAt: number;
+  /** 代理訊息在測試模式下未真正發給客戶。 */
+  readonly delivered: boolean;
+}
+
+export type RelayStatus = "open" | "answered" | "cancelled";
+export interface RelayRecord {
+  readonly id: string;
+  readonly channelId: string;
+  readonly question: string;
+  readonly context: string;
+  readonly status: RelayStatus;
+  readonly answer: string | null;
+  readonly answeredBy: string | null;
+  readonly managementMessageId: string | null;
+  readonly createdAt: number;
+  readonly answeredAt: number | null;
+}
+
+export type ActionRisk = "low" | "high";
+export type ActionStatus = "pending_customer" | "pending_staff" | "approved" | "executed" | "rejected" | "failed" | "simulated" | "expired";
+export interface ActionRecord {
+  readonly id: string;
+  readonly channelId: string;
+  readonly kind: string;
+  readonly serviceRef: string;
+  readonly params: Readonly<Record<string, unknown>>;
+  readonly risk: ActionRisk;
+  readonly reason: string;
+  readonly status: ActionStatus;
+  readonly ticketRevision: number;
+  readonly decidedBy: string | null;
+  readonly result: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export type KnowledgeKind = "fact" | "case";
+export type KnowledgeStatus = "active" | "pending_owner" | "revoked" | "rejected";
+export type KnowledgeSource = "staff_answer" | "staff_correction" | "resolved_ticket" | "history" | "owner";
+export interface KnowledgeEntry {
+  readonly id: string;
+  readonly kind: KnowledgeKind;
+  readonly title: string;
+  readonly body: string;
+  readonly tags: readonly string[];
+  readonly source: KnowledgeSource;
+  /** 來源的非個資參考，例如 relay ID 或歷史客服單 ID；不得是客戶身分。 */
+  readonly sourceRef: string | null;
+  readonly sensitive: boolean;
+  readonly status: KnowledgeStatus;
+  readonly embedding: readonly number[] | null;
+  readonly notifyMessageId: string | null;
+  readonly createdAt: number;
+  readonly decidedAt: number | null;
+  readonly decidedBy: string | null;
+}
+
+export type FeedbackRating = "good" | "bad";
+export interface FeedbackRecord {
+  readonly id: string;
+  readonly channelId: string;
+  readonly messageId: string;
+  readonly rating: FeedbackRating;
+  readonly reason: string | null;
+  readonly correction: string | null;
+  readonly staffId: string;
+  readonly createdAt: number;
+}
+
+export type AgentEventType =
+  | "ticket_opened" | "turn" | "reply" | "ask_staff" | "staff_answered" | "handoff" | "human_takeover" | "returned_to_ai"
+  | "action_requested" | "action_executed" | "action_rejected" | "ticket_closed" | "learned" | "knowledge_revoked" | "error";
+
+export interface AgentMetrics {
+  readonly ticketsOpened: number;
+  readonly ticketsClosed: number;
+  readonly closedWithoutHuman: number;
+  readonly replies: number;
+  readonly handoffs: number;
+  readonly askStaff: number;
+  readonly feedbackGood: number;
+  readonly feedbackBad: number;
+  readonly learned: number;
+  readonly revoked: number;
+}
+
+type Row = Record<string, SQLInputValue>;
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS tickets (
+  channel_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, customer_id TEXT NOT NULL,
+  category_id TEXT, category_label TEXT, state TEXT NOT NULL, revision INTEGER NOT NULL,
+  mode TEXT NOT NULL, service_ref TEXT, review_thread_id TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, role TEXT NOT NULL, author_id TEXT,
+  content TEXT NOT NULL, created_at INTEGER NOT NULL, delivered INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_channel ON messages(channel_id, created_at);
+CREATE TABLE IF NOT EXISTS relays (
+  id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, question TEXT NOT NULL, context TEXT NOT NULL,
+  status TEXT NOT NULL, answer TEXT, answered_by TEXT, management_message_id TEXT,
+  created_at INTEGER NOT NULL, answered_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS relays_channel ON relays(channel_id, status);
+CREATE TABLE IF NOT EXISTS actions (
+  id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, kind TEXT NOT NULL, service_ref TEXT NOT NULL,
+  params TEXT NOT NULL, risk TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL,
+  ticket_revision INTEGER NOT NULL, decided_by TEXT, result TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS knowledge (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, tags TEXT NOT NULL,
+  source TEXT NOT NULL, source_ref TEXT, sensitive INTEGER NOT NULL, status TEXT NOT NULL,
+  embedding TEXT, notify_message_id TEXT, created_at INTEGER NOT NULL, decided_at INTEGER, decided_by TEXT
+);
+CREATE INDEX IF NOT EXISTS knowledge_status ON knowledge(status);
+CREATE UNIQUE INDEX IF NOT EXISTS knowledge_source_ref ON knowledge(source, source_ref) WHERE source_ref IS NOT NULL;
+CREATE TABLE IF NOT EXISTS feedback (
+  id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, message_id TEXT NOT NULL, rating TEXT NOT NULL,
+  reason TEXT, correction TEXT, staff_id TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS feedback_message ON feedback(message_id);
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id TEXT, type TEXT NOT NULL, at INTEGER NOT NULL, data TEXT
+);
+CREATE INDEX IF NOT EXISTS events_at ON events(at);
+`;
+
+function str(row: Row, key: string): string {
+  const value = row[key];
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "bigint") return value.toString();
+  throw new Error(`資料庫欄位 ${key} 不是文字`);
+}
+function optStr(row: Row, key: string): string | null { return row[key] === null || row[key] === undefined ? null : str(row, key); }
+function num(row: Row, key: string): number { return Number(row[key]); }
+function optNum(row: Row, key: string): number | null { return row[key] === null || row[key] === undefined ? null : Number(row[key]); }
+
+function ticketFrom(row: Row): TicketRecord {
+  return {
+    channelId: str(row, "channel_id"), guildId: str(row, "guild_id"), customerId: str(row, "customer_id"),
+    categoryId: optStr(row, "category_id"), categoryLabel: optStr(row, "category_label"),
+    state: str(row, "state") as TicketState, revision: num(row, "revision"), mode: str(row, "mode") as DeliveryMode,
+    serviceRef: optStr(row, "service_ref"), reviewThreadId: optStr(row, "review_thread_id"),
+    createdAt: num(row, "created_at"), updatedAt: num(row, "updated_at")
+  };
+}
+function messageFrom(row: Row): TranscriptMessage {
+  return {
+    id: str(row, "id"), channelId: str(row, "channel_id"), role: str(row, "role") as TranscriptRole,
+    authorId: optStr(row, "author_id"), content: str(row, "content"), createdAt: num(row, "created_at"),
+    delivered: num(row, "delivered") === 1
+  };
+}
+function relayFrom(row: Row): RelayRecord {
+  return {
+    id: str(row, "id"), channelId: str(row, "channel_id"), question: str(row, "question"), context: str(row, "context"),
+    status: str(row, "status") as RelayStatus, answer: optStr(row, "answer"), answeredBy: optStr(row, "answered_by"),
+    managementMessageId: optStr(row, "management_message_id"), createdAt: num(row, "created_at"), answeredAt: optNum(row, "answered_at")
+  };
+}
+function actionFrom(row: Row): ActionRecord {
+  return {
+    id: str(row, "id"), channelId: str(row, "channel_id"), kind: str(row, "kind"), serviceRef: str(row, "service_ref"),
+    params: JSON.parse(str(row, "params")) as Record<string, unknown>, risk: str(row, "risk") as ActionRisk,
+    reason: str(row, "reason"), status: str(row, "status") as ActionStatus, ticketRevision: num(row, "ticket_revision"),
+    decidedBy: optStr(row, "decided_by"), result: optStr(row, "result"), createdAt: num(row, "created_at"), updatedAt: num(row, "updated_at")
+  };
+}
+function knowledgeFrom(row: Row): KnowledgeEntry {
+  const embedding = optStr(row, "embedding");
+  return {
+    id: str(row, "id"), kind: str(row, "kind") as KnowledgeKind, title: str(row, "title"), body: str(row, "body"),
+    tags: JSON.parse(str(row, "tags")) as string[], source: str(row, "source") as KnowledgeSource, sourceRef: optStr(row, "source_ref"),
+    sensitive: num(row, "sensitive") === 1, status: str(row, "status") as KnowledgeStatus,
+    embedding: embedding ? JSON.parse(embedding) as number[] : null, notifyMessageId: optStr(row, "notify_message_id"),
+    createdAt: num(row, "created_at"), decidedAt: optNum(row, "decided_at"), decidedBy: optStr(row, "decided_by")
+  };
+}
+function feedbackFrom(row: Row): FeedbackRecord {
+  return {
+    id: str(row, "id"), channelId: str(row, "channel_id"), messageId: str(row, "message_id"),
+    rating: str(row, "rating") as FeedbackRating, reason: optStr(row, "reason"), correction: optStr(row, "correction"),
+    staffId: str(row, "staff_id"), createdAt: num(row, "created_at")
+  };
+}
+
+export interface NewTicket {
+  channelId: string; guildId: string; customerId: string;
+  categoryId?: string | null; categoryLabel?: string | null; mode: DeliveryMode; serviceRef?: string | null;
+}
+export interface NewKnowledge {
+  kind: KnowledgeKind; title: string; body: string; tags?: readonly string[]; source: KnowledgeSource;
+  sourceRef?: string | null; sensitive: boolean; embedding?: readonly number[] | null;
+}
+
+/** 代理的持久狀態（ADR 0009）。所有方法同步執行，單一程序內天然序列化。 */
+export class AgentStore {
+  readonly #db: DatabaseSync;
+  readonly #now: () => number;
+
+  constructor(path: string, options: { now?: () => number } = {}) {
+    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    this.#db = new DatabaseSync(path);
+    this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+    this.#db.exec(SCHEMA);
+    this.#now = options.now ?? Date.now;
+  }
+
+  close(): void { this.#db.close(); }
+
+  transaction<T>(work: () => T): T {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = work();
+      this.#db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  // ── 客服單 ────────────────────────────────────────────────
+
+  /** 新增客服單；已存在時不覆寫，回傳既有紀錄。 */
+  openTicket(ticket: NewTicket): TicketRecord {
+    const now = this.#now();
+    this.#db.prepare(`INSERT OR IGNORE INTO tickets (channel_id, guild_id, customer_id, category_id, category_label, state, revision, mode, service_ref, review_thread_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'AI_ACTIVE', 0, ?, ?, NULL, ?, ?)`).run(
+      ticket.channelId, ticket.guildId, ticket.customerId, ticket.categoryId ?? null, ticket.categoryLabel ?? null,
+      ticket.mode, ticket.serviceRef ?? null, now, now);
+    return this.getTicket(ticket.channelId)!;
+  }
+
+  getTicket(channelId: string): TicketRecord | null {
+    const row = this.#db.prepare("SELECT * FROM tickets WHERE channel_id = ?").get(channelId) as Row | undefined;
+    return row ? ticketFrom(row) : null;
+  }
+
+  listTickets(states: readonly TicketState[]): TicketRecord[] {
+    if (!states.length) return [];
+    const rows = this.#db.prepare(`SELECT * FROM tickets WHERE state IN (${states.map(() => "?").join(",")}) ORDER BY created_at`)
+      .all(...states) as Row[];
+    return rows.map(ticketFrom);
+  }
+
+  /**
+   * 以 revision 比對寫入狀態。expectedRevision 不符時回傳 null，呼叫端應放棄這次轉換。
+   * 只有 state 改變時 revision 遞增；其他欄位（服務、討論串）不影響投遞資格。
+   */
+  updateTicket(channelId: string, patch: Partial<Pick<TicketRecord, "state" | "serviceRef" | "reviewThreadId" | "mode" | "categoryLabel">>,
+    expectedRevision?: number): TicketRecord | null {
+    const current = this.getTicket(channelId);
+    if (!current || (expectedRevision !== undefined && current.revision !== expectedRevision)) return null;
+    const next = { ...current, ...patch };
+    const revision = patch.state !== undefined && patch.state !== current.state ? current.revision + 1 : current.revision;
+    const result = this.#db.prepare(`UPDATE tickets SET state = ?, service_ref = ?, review_thread_id = ?, mode = ?, category_label = ?, revision = ?, updated_at = ?
+      WHERE channel_id = ? AND revision = ?`).run(next.state, next.serviceRef, next.reviewThreadId, next.mode, next.categoryLabel,
+      revision, this.#now(), channelId, current.revision);
+    return result.changes ? this.getTicket(channelId) : null;
+  }
+
+  // ── 逐字稿 ────────────────────────────────────────────────
+
+  /** 依 Discord 訊息 ID 去重；重複加入回傳 false。 */
+  appendMessage(message: Omit<TranscriptMessage, "createdAt"> & { createdAt?: number }): boolean {
+    const result = this.#db.prepare(`INSERT OR IGNORE INTO messages (id, channel_id, role, author_id, content, created_at, delivered)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(message.id, message.channelId, message.role, message.authorId, message.content,
+      message.createdAt ?? this.#now(), message.delivered ? 1 : 0);
+    return result.changes > 0;
+  }
+
+  hasMessage(id: string): boolean {
+    return this.#db.prepare("SELECT 1 FROM messages WHERE id = ?").get(id) !== undefined;
+  }
+
+  /** 最近的 limit 則訊息，依時間由舊到新。 */
+  transcript(channelId: string, limit = 60): TranscriptMessage[] {
+    const rows = this.#db.prepare(`SELECT * FROM (SELECT * FROM messages WHERE channel_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?)
+      ORDER BY created_at ASC`).all(channelId, limit) as Row[];
+    return rows.map(messageFrom);
+  }
+
+  // ── 問真人 ────────────────────────────────────────────────
+
+  createRelay(channelId: string, question: string, context: string): RelayRecord {
+    const id = randomUUID();
+    this.#db.prepare(`INSERT INTO relays (id, channel_id, question, context, status, answer, answered_by, management_message_id, created_at, answered_at)
+      VALUES (?, ?, ?, ?, 'open', NULL, NULL, NULL, ?, NULL)`).run(id, channelId, question, context, this.#now());
+    return this.getRelay(id)!;
+  }
+
+  getRelay(id: string): RelayRecord | null {
+    const row = this.#db.prepare("SELECT * FROM relays WHERE id = ?").get(id) as Row | undefined;
+    return row ? relayFrom(row) : null;
+  }
+
+  openRelays(channelId: string): RelayRecord[] {
+    return (this.#db.prepare("SELECT * FROM relays WHERE channel_id = ? AND status = 'open' ORDER BY created_at").all(channelId) as Row[]).map(relayFrom);
+  }
+
+  setRelayMessage(id: string, messageId: string): void {
+    this.#db.prepare("UPDATE relays SET management_message_id = ? WHERE id = ?").run(messageId, id);
+  }
+
+  /** 只有開啟中的問題能被回答一次。 */
+  answerRelay(id: string, answer: string, staffId: string): RelayRecord | null {
+    const result = this.#db.prepare("UPDATE relays SET status = 'answered', answer = ?, answered_by = ?, answered_at = ? WHERE id = ? AND status = 'open'")
+      .run(answer, staffId, this.#now(), id);
+    return result.changes ? this.getRelay(id) : null;
+  }
+
+  cancelRelays(channelId: string): void {
+    this.#db.prepare("UPDATE relays SET status = 'cancelled' WHERE channel_id = ? AND status = 'open'").run(channelId);
+  }
+
+  // ── 操作 ──────────────────────────────────────────────────
+
+  createAction(action: { channelId: string; kind: string; serviceRef: string; params: Record<string, unknown>; risk: ActionRisk;
+    reason: string; status: ActionStatus; ticketRevision: number }): ActionRecord {
+    const id = randomUUID();
+    const now = this.#now();
+    this.#db.prepare(`INSERT INTO actions (id, channel_id, kind, service_ref, params, risk, reason, status, ticket_revision, decided_by, result, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`).run(id, action.channelId, action.kind, action.serviceRef,
+      JSON.stringify(action.params), action.risk, action.reason, action.status, action.ticketRevision, now, now);
+    return this.getAction(id)!;
+  }
+
+  getAction(id: string): ActionRecord | null {
+    const row = this.#db.prepare("SELECT * FROM actions WHERE id = ?").get(id) as Row | undefined;
+    return row ? actionFrom(row) : null;
+  }
+
+  pendingActions(channelId: string): ActionRecord[] {
+    return (this.#db.prepare("SELECT * FROM actions WHERE channel_id = ? AND status IN ('pending_customer', 'pending_staff') ORDER BY created_at")
+      .all(channelId) as Row[]).map(actionFrom);
+  }
+
+  /** 狀態比對轉換；from 不符時回傳 null（例如已被別人決定）。 */
+  transitionAction(id: string, from: readonly ActionStatus[], to: ActionStatus, patch: { decidedBy?: string; result?: string } = {}): ActionRecord | null {
+    const current = this.getAction(id);
+    if (!current || !from.includes(current.status)) return null;
+    const result = this.#db.prepare("UPDATE actions SET status = ?, decided_by = COALESCE(?, decided_by), result = COALESCE(?, result), updated_at = ? WHERE id = ? AND status = ?")
+      .run(to, patch.decidedBy ?? null, patch.result ?? null, this.#now(), id, current.status);
+    return result.changes ? this.getAction(id) : null;
+  }
+
+  expireActions(channelId: string): ActionRecord[] {
+    const pending = this.pendingActions(channelId);
+    for (const action of pending) this.transitionAction(action.id, ["pending_customer", "pending_staff"], "expired");
+    return pending;
+  }
+
+  // ── 知識 ──────────────────────────────────────────────────
+
+  /** 同一來源參考只會學一次；重複時回傳 null。 */
+  addKnowledge(entry: NewKnowledge): KnowledgeEntry | null {
+    const id = randomUUID();
+    const status: KnowledgeStatus = entry.sensitive ? "pending_owner" : "active";
+    const result = this.#db.prepare(`INSERT OR IGNORE INTO knowledge (id, kind, title, body, tags, source, source_ref, sensitive, status, embedding, notify_message_id, created_at, decided_at, decided_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL)`).run(id, entry.kind, entry.title, entry.body,
+      JSON.stringify(entry.tags ?? []), entry.source, entry.sourceRef ?? null, entry.sensitive ? 1 : 0, status,
+      entry.embedding ? JSON.stringify(entry.embedding) : null, this.#now());
+    return result.changes ? this.getKnowledge(id) : null;
+  }
+
+  getKnowledge(id: string): KnowledgeEntry | null {
+    const row = this.#db.prepare("SELECT * FROM knowledge WHERE id = ?").get(id) as Row | undefined;
+    return row ? knowledgeFrom(row) : null;
+  }
+
+  hasKnowledgeSource(source: KnowledgeSource, sourceRef: string): boolean {
+    return this.#db.prepare("SELECT 1 FROM knowledge WHERE source = ? AND source_ref = ?").get(source, sourceRef) !== undefined;
+  }
+
+  activeKnowledge(): KnowledgeEntry[] {
+    return (this.#db.prepare("SELECT * FROM knowledge WHERE status = 'active' ORDER BY created_at").all() as Row[]).map(knowledgeFrom);
+  }
+
+  listKnowledge(status?: KnowledgeStatus, limit = 50): KnowledgeEntry[] {
+    const rows = status
+      ? this.#db.prepare("SELECT * FROM knowledge WHERE status = ? ORDER BY created_at DESC LIMIT ?").all(status, limit)
+      : this.#db.prepare("SELECT * FROM knowledge ORDER BY created_at DESC LIMIT ?").all(limit);
+    return (rows as Row[]).map(knowledgeFrom);
+  }
+
+  setKnowledgeEmbedding(id: string, embedding: readonly number[]): void {
+    this.#db.prepare("UPDATE knowledge SET embedding = ? WHERE id = ?").run(JSON.stringify(embedding), id);
+  }
+
+  setKnowledgeNotifyMessage(id: string, messageId: string): void {
+    this.#db.prepare("UPDATE knowledge SET notify_message_id = ? WHERE id = ?").run(messageId, id);
+  }
+
+  /** 撤銷（active→revoked）、批准（pending_owner→active）、拒絕（pending_owner→rejected）、恢復（revoked→active）。 */
+  decideKnowledge(id: string, from: readonly KnowledgeStatus[], to: KnowledgeStatus, by: string): KnowledgeEntry | null {
+    const current = this.getKnowledge(id);
+    if (!current || !from.includes(current.status)) return null;
+    const result = this.#db.prepare("UPDATE knowledge SET status = ?, decided_at = ?, decided_by = ? WHERE id = ? AND status = ?")
+      .run(to, this.#now(), by, id, current.status);
+    return result.changes ? this.getKnowledge(id) : null;
+  }
+
+  // ── 回饋與指標 ────────────────────────────────────────────
+
+  /** 每則代理訊息只接受一次回饋；重複回傳 null。 */
+  addFeedback(feedback: Omit<FeedbackRecord, "id" | "createdAt">): FeedbackRecord | null {
+    const id = randomUUID();
+    const result = this.#db.prepare(`INSERT OR IGNORE INTO feedback (id, channel_id, message_id, rating, reason, correction, staff_id, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(id, feedback.channelId, feedback.messageId, feedback.rating, feedback.reason,
+      feedback.correction, feedback.staffId, this.#now());
+    if (!result.changes) return null;
+    return feedbackFrom(this.#db.prepare("SELECT * FROM feedback WHERE id = ?").get(id) as Row);
+  }
+
+  logEvent(type: AgentEventType, channelId: string | null, data?: Record<string, unknown>): void {
+    this.#db.prepare("INSERT INTO events (channel_id, type, at, data) VALUES (?, ?, ?, ?)")
+      .run(channelId, type, this.#now(), data ? JSON.stringify(data) : null);
+  }
+
+  eventsFor(channelId: string): { type: AgentEventType; at: number; data: Record<string, unknown> | null }[] {
+    return (this.#db.prepare("SELECT type, at, data FROM events WHERE channel_id = ? ORDER BY id").all(channelId) as Row[])
+      .map(row => ({ type: str(row, "type") as AgentEventType, at: num(row, "at"),
+        data: optStr(row, "data") ? JSON.parse(str(row, "data")) as Record<string, unknown> : null }));
+  }
+
+  /** since 之後的彙總指標。closedWithoutHuman 是 80% 目標的主要量測。 */
+  metrics(since: number): AgentMetrics {
+    const count = (type: AgentEventType) => num(this.#db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = ? AND at >= ?").get(type, since) as Row, "n");
+    const closedWithoutHuman = num(this.#db.prepare(`SELECT COUNT(*) AS n FROM events e WHERE e.type = 'ticket_closed' AND e.at >= ?
+      AND NOT EXISTS (SELECT 1 FROM events h WHERE h.channel_id = e.channel_id AND h.type IN ('handoff', 'human_takeover'))`).get(since) as Row, "n");
+    const rating = (value: FeedbackRating) => num(this.#db.prepare("SELECT COUNT(*) AS n FROM feedback WHERE rating = ? AND created_at >= ?").get(value, since) as Row, "n");
+    return {
+      ticketsOpened: count("ticket_opened"), ticketsClosed: count("ticket_closed"), closedWithoutHuman,
+      replies: count("reply"), handoffs: count("handoff"), askStaff: count("ask_staff"),
+      feedbackGood: rating("good"), feedbackBad: rating("bad"), learned: count("learned"), revoked: count("knowledge_revoked")
+    };
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "@support-ai-agent/store", "version": "0.0.0", "private": true,
+  "type": "module", "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
+  "files": ["dist"],
+  "devDependencies": { "@types/node": "^24.5.2" },
+  "scripts": { "build": "tsc -p tsconfig.json", "typecheck": "tsc -p tsconfig.json --noEmit" }
+}

@@ -11,6 +11,9 @@ importers:
       '@eslint/js':
         specifier: ^9.36.0
         version: 9.39.5
+      '@support-ai-agent/agent':
+        specifier: workspace:*
+        version: link:packages/agent
       '@support-ai-agent/agent-loop':
         specifier: workspace:*
         version: link:packages/agent-loop
@@ -23,6 +26,9 @@ importers:
       '@support-ai-agent/pterodactyl':
         specifier: workspace:*
         version: link:packages/pterodactyl
+      '@support-ai-agent/store':
+        specifier: workspace:*
+        version: link:packages/store
       '@support-ai-agent/support-tools':
         specifier: workspace:*
         version: link:packages/support-tools
@@ -85,6 +91,25 @@ importers:
         specifier: ^4.20.5
         version: 4.23.15
 
+  packages/agent:
+    dependencies:
+      '@ai-sdk/openai':
+        specifier: 4.0.110
+        version: 4.0.110(zod@4.1.12)
+      '@support-ai-agent/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@support-ai-agent/store':
+        specifier: workspace:*
+        version: link:../store
+      ai:
+        specifier: 7.0.172
+        version: 7.0.172(zod@4.1.12)
+    devDependencies:
+      '@types/node':
+        specifier: ^24.5.2
+        version: 24.13.6
+
   packages/agent-loop:
     dependencies:
       '@ai-sdk/openai':
@@ -131,6 +156,12 @@ importers:
       '@support-ai-agent/provider-http':
         specifier: workspace:*
         version: link:../provider-http
+
+  packages/store:
+    devDependencies:
+      '@types/node':
+        specifier: ^24.5.2
+        version: 24.13.6
 
   packages/support-tools:
     dependencies:

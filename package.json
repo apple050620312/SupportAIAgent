@@ -41,6 +41,8 @@
     "vitest": "^3.2.4",
     "@support-ai-agent/agent-loop": "workspace:*",
     "ai": "7.0.172",
-    "discord.js": "14.28.1"
+    "discord.js": "14.28.1",
+    "@support-ai-agent/store": "workspace:*",
+    "@support-ai-agent/agent": "workspace:*"
   }
 }
