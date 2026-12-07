@@ -10,10 +10,12 @@ This repository is the foundation for an AI-assisted hosting support platform. I
 - `packages/contracts`: pure TypeBox schemas and domain types; no I/O.
 - `packages/whmcs`: future WHMCS adapter boundary; no endpoint guesses.
 - `packages/pterodactyl`: future Pterodactyl adapter boundary; no endpoint guesses.
-- `packages/agent-loop` 以 Vercel AI SDK 編排客服工具，所有工具操作均透過 Support Core。
+- `packages/agent`：自主客服代理核心（Vercel AI SDK 工具迴圈、客服單協調器、自動學習與檢索）。帳戶工具與操作一律經 Support Core。
+- `packages/store`：SQLite（`node:sqlite`）持久層，存客服單狀態、逐字稿、問真人、操作、學到的知識、回饋與事件（ADR 0009）。
+- `packages/agent-loop`：舊版草稿代理，只剩 `eval:golden` 與舊管理 bot 使用，已由 `packages/agent` 取代。
 - `docs`: architecture, security invariants, integration questions, and decisions.
 
-Business logic must depend on domain ports, never directly on provider HTTP clients. Do not bypass ports. Vercel AI SDK 代理只能透過 Support Core 存取客服工具，無權直接呼叫 WHMCS 或 Pterodactyl 管理 API。 Never trust model-provided customer IDs, service ownership, or server UUID ownership. Do not introduce a database, Redis, or a queue without a documented architecture decision.
+Business logic must depend on domain ports, never directly on provider HTTP clients. Do not bypass ports. Vercel AI SDK 代理只能透過 Support Core 存取客服工具，無權直接呼叫 WHMCS 或 Pterodactyl 管理 API。 Never trust model-provided customer IDs, service ownership, or server UUID ownership. Do not introduce another database, Redis, or a queue without a documented architecture decision (SQLite is covered by ADR 0009).
 
 ## Commands
 
@@ -23,44 +25,41 @@ Business logic must depend on domain ports, never directly on provider HTTP clie
 - `pnpm test`
 - `pnpm lint`
 - `pnpm dev`
+- `pnpm start:agent`（自主客服代理，設定見 `.env.agent.example`）
+- `pnpm ingest:history --history <categorised.jsonl>`（歷史客服單學習，自動排除黃金測試集）
 
 Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and commits. After every change, run tests and typecheck; run lint for source or configuration changes.
 
 所有新增的人類可讀文字一律使用繁體中文（zh-TW），包含提交訊息、程式註解、文件、使用者介面及日誌。程式識別字、API 名稱及技術術語保留英文。
 
-## Handover (2026-11-23)
+## Handover (2026-12-07)
 
-Read this first if you are picking this project up. It records where the work stands, what is blocked, and what not to redo.
+接手前先讀這段。舊的「AI 只寫草稿、客服逐則接受」設計已由擁有者全面推翻，改為自主客服代理。設計：`docs/superpowers/specs/2026-12-07-autonomous-agent-design.md`；決策：ADR 0009–0011。
 
-### Where this stands
+### 目前狀態
 
-- Branch: `feat/vercel-ai-sdk-step1` (pushed; main is still the pre-agent-loop state).
-- 公開儲存庫為 `github.com/apple050620312/SupportAIAgent`，於 2026-11-23 公開。
-- 代理層使用 Vercel AI SDK 的 `ToolLoopAgent`，經 Support Core 使用四項 T0 唯讀工具。temperature 為 0.2，每輪最多 10 步，對話依客服單的可信任脈絡隔離。Support Core 是最終授權邊界。
-- Risk tiers: T0 read auto / T1 restart gated + confirmation + rate limit / T2 reinstall & refund need single-use exact-transaction human approval / T3 cross-customer and credential rotation never exposed.
+- 分支：`feat/autonomous-agent`。
+- 進入點：`scripts/run-agent.ts`（`pnpm start:agent`）。它組合 Discord 介接（`scripts/lib/discord-agent.ts`）、帳戶工具與操作執行器（`scripts/lib/agent-services.ts`）、公開頻道（`scripts/lib/public-agent.ts`）。
+- 投遞模式 `AGENT_DELIVERY_MODE`：預設 `test`，AI 照正式流程處理，但回覆只貼到客服單內的私人預覽討論串，附 👍／👎（👎 可填正確回覆供學習）；`live` 直接回覆客戶。可用 `AGENT_LIVE_CATEGORY_IDS` 逐分類開放。
+- 代理每輪以一個結束動作收尾：回覆客戶、問真人（管理頻道回答後由代理續答）、轉人工、請求伺服器操作。客服在客服單發言即接手，輸入 `!ai` 或按按鈕交還。
+- 操作分級：唯讀工具自動；重啟／開機／關機需客戶本人按確認；重灌、改啟動參數或映像、寫檔需客服在管理頻道核准；測試模式只模擬。實際寫入還需 `AGENT_ALLOW_SERVER_ACTIONS=true` 且為 live。帳務寫入尚未實作（不猜端點，需擁有者確認 WHMCS API 與權限）。
+- 學習：問真人的回答、👎 修正、有真人參與的結案客服單、`!ai 教`、歷史客服單都會擷取成知識，自動生效並在管理頻道通知（可撤銷）。涉及價格、退款、政策的進入 `pending_owner`，只有擁有者可批准、拒絕或恢復。
+- 指標：管理頻道 `!ai 狀態 [天數]` 顯示 AI 獨立結案率（目標 80%）、評分好評率、學習與撤銷數。
 
-### Honest numbers
+### 規則
 
-- Golden set: 175 sampled tickets (154 should-resolve, 21 should-hand-off), de-identified. It lives OUTSIDE this repo (`~/workspace/coffee-host-golden/golden_set.json`) — do not move it in, and never copy past-ticket content into the KB (it would leak eval answers and invalidate scores).
-- Eval: strict lexical score is 0/154 resolved across steps 3–9. Step 10 semantic judge (gpt-6.1-sol judging gpt-6-luna's answers): 1 correct, 5 partial, 32 wrong out of 38 delivered. The bottleneck is answer quality and items needing real account state (logs, invoices, backend dates), not retrieval.
-- KB: 61 articles, 551 sections (`knowledge/`, gitignored). 10 new articles from owner answers landed in step 11. Eval report: `docs/evals/golden-set-step3.md`.
+- 黃金測試集（175 張）在 repo 外（`~/workspace/coffee-host-golden/golden_set.json`），不得移入，也不得被學習。`ingest-history` 以 ID 與內容雙重比對排除，讀不到測試集就中止。
+- 模型供應商由 `MODEL_PROVIDER` 設定（sub2api／openai），不得寫死；嵌入向量只用官方 OpenAI。
+- 擁有者尚未授權正式模式前，保持 `AGENT_DELIVERY_MODE=test`。
 
-### Todo list (in order)
+### 待辦
 
-1. ✅ KB gaps from owner answers (step 11, `e7621d1`).
-2. ✅ Contradiction fix — SYSTEM_PROMPT must check retrieved passages for current restrictions before confirming availability (`0245716`).
-3. ✅ Shadow mode is implemented for opt-in test tickets. The allowlist is empty by default. See [Discord shadow mode](docs/testing-ticket-shadow.md) to add the first 3–5 ticket channels and review drafts.
-4. ⏳ Semantic scoring as primary metric (with a docs-answerable vs needs-account-state split).
-5. ⏳ KB staff review — the 51 published-docs articles are still marked draft v1.
+1. ⏳ 在擁有者伺服器以測試模式試行，看好評率與學習品質。
+2. ⏳ 擁有者執行 `pnpm ingest:history`（需歷史檔與 OpenAI 嵌入金鑰）。
+3. ⏳ 把 `eval:golden` 改用新代理核心，以語意評分為主要指標。
+4. ⏳ 移除舊草稿路徑（`agent-loop`、`ticket-observer`、`discord-shadow`、`draft-verdict`），前提是 3 完成。
+5. ⏳ 帳務寫入（需擁有者確認 WHMCS API 與權限）。
 
-### Blockers — things you need from the owner
+### 驗證
 
-- The semantic index (`.kb-index/passages.json`, gitignored) was NOT rebuilt after step 11, so the 10 new articles are not yet retrievable. Rebuilding needs the official OpenAI embeddings key; it is NOT stored anywhere. Ask the owner to supply it again before the next eval re-run.
-- Model provider: sub2api for now, but production must also support official OpenAI — the provider stays env-configurable (`MODEL_PROVIDER`), never hardcoded. Embeddings via official OpenAI ONLY; chat models stay on sub2api.
-- Do not connect production adapters (real WHMCS/Pterodactyl/Discord ticket handling) until the owner says so — explicitly deferred.
-
-### Verification
-
-- `pnpm test` (302+56), `pnpm run eval:mock` (76), `pnpm typecheck`, `pnpm lint`.
-- Eval harness: retry a failing question several times before counting it failed (transient provider errors).
-- Full context, todo tracking, and the owner's verbatim KB answers: `~/workspace/goals/coffee-host-support-ai-agent/GOAL.md`.
+- `pnpm test`、`pnpm typecheck`、`pnpm lint`。Windows 上舊教學檔案的 7 個測試會因 `EPERM fsync` 失敗，屬環境問題；Linux 上應全數通過。
