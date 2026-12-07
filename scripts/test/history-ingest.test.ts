@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { goldenExclusion, isGolden, parseHistoryLine } from "../lib/history-ingest.js";
+import { goldenExclusion, historyFromTranscript, isGolden, matchGolden, parseHistoryLine } from "../lib/history-ingest.js";
+import { detectStaff, parseTranscriptHtml } from "../lib/transcript-html.js";
 
 const golden = JSON.stringify([{
   id: "GS-001", source_id: "T-100", category: "cannot_connect",
@@ -51,5 +52,40 @@ describe("歷史匯入排除黃金測試集", () => {
   it("略過無法解析或沒有 ID 的行", () => {
     expect(parseHistoryLine("not json")).toBeNull();
     expect(parseHistoryLine(line({ conversation: [{ role: "staff", text: "x" }] }))).toBeNull();
+  });
+});
+
+describe("Discord HTML 客服單匯出", () => {
+  const html = (body: string) => `<html><head><script>window.$discordMessage={profiles:{"100000000000000001":{"author":"客服機器人","bot":true},` +
+    `"200000000000000002":{"author":"小明","bot":false},"300000000000000003":{"author":"店長","bot":false}}};</script></head><body><discord-messages>${body}</discord-messages></body></html>`;
+  const opener = `<discord-message id="m-1" timestamp="2026-01-02T03:04:05.000Z" profile="100000000000000001">@everyone <discord-mention type="user">小明</discord-mention>` +
+    `<discord-embed embed-title="🎫．售後服務 - 伺服器問題" slot="embeds"><discord-embed-description slot="description">請耐心等待</discord-embed-description></discord-embed></discord-message>`;
+  const sample = html(opener +
+    `<discord-message id="m-2" timestamp="2026-01-02T03:05:00.000Z" profile="200000000000000002">伺服器開不起來 &amp; 一直崩潰<br/>附上 log<discord-attachments slot="attachments"><img src="data:image/png;base64,AAAA"/></discord-attachments></discord-message>` +
+    `<discord-message id="m-3" timestamp="2026-01-02T03:06:00.000Z" profile="100000000000000001">read_file(path: /variables.txt)</discord-message>` +
+    `<discord-message id="m-4" timestamp="2026-01-02T03:07:00.000Z" profile="300000000000000003"><discord-reply slot="reply">伺服器開不起來</discord-reply>您的 forge 版本和模組包不符，請改用 1.20.1</discord-message>`);
+
+  it("取出分類、客戶、文字，移除圖片與引用", () => {
+    const parsed = parseTranscriptHtml("transcript-1", sample)!;
+    expect(parsed).toMatchObject({ category: "售後服務 - 伺服器問題", customerId: "200000000000000002" });
+    const texts = parsed.lines.map(line => line.text);
+    expect(texts).toContain("伺服器開不起來 & 一直崩潰\n附上 log [附件]");
+    expect(texts).toContain("您的 forge 版本和模組包不符，請改用 1.20.1");
+    expect(parsed.lines.some(line => line.text.includes("base64"))).toBe(false);
+  });
+
+  it("跨單出現的帳號判為客服，bot（含舊版 AI）訊息不進入學習內容", () => {
+    const parsed = parseTranscriptHtml("transcript-1", sample)!;
+    expect(detectStaff([parsed, parsed], 2)).toEqual(new Set(["300000000000000003"]));
+    const ticket = historyFromTranscript(parsed, new Set(["300000000000000003"]))!;
+    expect(ticket.hasStaff).toBe(true);
+    expect(ticket.text).not.toContain("read_file");
+    expect(ticket.text.split("\n")[1]).toMatch(/^客服："您的 forge/u);
+  });
+
+  it("去識別化後的黃金題目仍能比對到原始客服單", () => {
+    const exclusion = goldenExclusion(JSON.stringify([{ id: "GS-9", customer_problem: "伺服器開不起來 一直崩潰 附上log" }]));
+    const ticket = historyFromTranscript(parseTranscriptHtml("transcript-1", sample)!, new Set())!;
+    expect(matchGolden(ticket, exclusion)).toBe("GS-9");
   });
 });

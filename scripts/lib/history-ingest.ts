@@ -1,26 +1,34 @@
 /**
  * 歷史客服單匯入的純函式：解析歷史紀錄、排除黃金測試集。
- * 黃金測試集是評估答案，絕不能被學習；比對同時用 ID 與內容，任一命中就排除。
+ * 黃金測試集是評估答案，絕不能被學習。比對用 ID 與內容片段重疊（容忍去識別化造成的差異），任一命中就排除。
  */
+import type { ParsedTranscript } from "./transcript-html.js";
 
 export interface HistoryTicket {
   readonly id: string;
   readonly category: string | null;
+  /** 給學習模型的逐字稿：每行「客服：」「客戶：」加上 JSON 字串內容，客戶無法偽造角色。 */
   readonly text: string;
+  /** 未經跳脫的原始文字，只用於比對黃金測試集。 */
+  readonly rawText: string;
+  readonly createdAt: number | null;
   /** 紀錄中是否有真人客服的發言；沒有就沒有可學的解法。 */
   readonly hasStaff: boolean;
 }
 
+export interface GoldenItemPrint { readonly id: string; readonly grams: ReadonlySet<string> }
 export interface GoldenExclusion {
   readonly ids: ReadonlySet<string>;
-  readonly fingerprints: readonly string[];
+  readonly items: readonly GoldenItemPrint[];
 }
 
 const ID_FIELDS = ["id", "ticket_id", "ticketId", "source_id", "sourceId", "source_ticket_id", "channel_id", "channelId"] as const;
 const TEXT_FIELDS = ["customer_problem", "staff_resolution", "text", "content"] as const;
 const STAFF_ROLES = /^(staff|agent|support|admin|客服)$/iu;
-/** 用於內容比對的最短長度；太短的句子（例如「謝謝」）不能當作指紋。 */
-const MIN_FINGERPRINT = 24;
+const GRAM = 3;
+/** 黃金題目的片段有這個比例出現在某張客服單內，就視為同一張。 */
+export const GOLDEN_CONTAINMENT = 0.6;
+const MIN_GRAMS = 6;
 
 type Json = Record<string, unknown>;
 const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -29,13 +37,20 @@ export function fingerprint(text: string): string {
   return text.normalize("NFKC").toLowerCase().replace(/[\p{P}\p{S}\p{Z}\s]/gu, "");
 }
 
-function stringIds(record: Json): string[] {
-  return ID_FIELDS.map(field => record[field]).filter((value): value is string | number => typeof value === "string" || typeof value === "number")
-    .map(String).filter(Boolean);
+export function grams(text: string): Set<string> {
+  const print = fingerprint(text);
+  const result = new Set<string>();
+  for (let index = 0; index + GRAM <= print.length; index++) result.add(print.slice(index, index + GRAM));
+  return result;
 }
 
 function firstString(...values: unknown[]): string | undefined {
   return values.find((value): value is string => typeof value === "string");
+}
+
+function stringIds(record: Json): string[] {
+  return ID_FIELDS.map(field => record[field]).filter((value): value is string | number => typeof value === "string" || typeof value === "number")
+    .map(String).filter(Boolean);
 }
 
 function messagesOf(record: Json): { role: string; text: string }[] {
@@ -51,27 +66,47 @@ function messagesOf(record: Json): { role: string; text: string }[] {
   return [];
 }
 
+function render(messages: readonly { staff: boolean; text: string }[]): { text: string; rawText: string } {
+  return {
+    text: messages.map(message => `${message.staff ? "客服" : "客戶"}：${JSON.stringify(message.text)}`).join("\n").slice(0, 12_000),
+    rawText: messages.map(message => message.text).join("\n")
+  };
+}
+
 /** 從黃金測試集建立排除清單。格式不符時丟出錯誤，匯入因此中止（寧可不匯入也不洩漏測試答案）。 */
 export function goldenExclusion(source: string): GoldenExclusion {
   const parsed: unknown = JSON.parse(source);
-  const items = Array.isArray(parsed) ? parsed : isObject(parsed) && Array.isArray(parsed.items) ? parsed.items : null;
-  if (!items?.length || !items.every(isObject)) throw new Error("黃金測試集格式無法辨識，匯入中止");
+  const records = Array.isArray(parsed) ? parsed : isObject(parsed) && Array.isArray(parsed.items) ? parsed.items : null;
+  if (!records?.length || !records.every(isObject)) throw new Error("黃金測試集格式無法辨識，匯入中止");
   const ids = new Set<string>();
-  const fingerprints: string[] = [];
-  for (const item of items) {
-    for (const id of stringIds(item)) ids.add(id);
-    const texts = [...TEXT_FIELDS.map(field => item[field]).filter((value): value is string => typeof value === "string"),
-      ...messagesOf(item).map(message => message.text)];
-    for (const text of texts) {
-      const print = fingerprint(text);
-      if (print.length >= MIN_FINGERPRINT) fingerprints.push(print.slice(0, 200));
-    }
+  const items: GoldenItemPrint[] = [];
+  for (const [index, record] of records.entries()) {
+    for (const id of stringIds(record)) ids.add(id);
+    // 以客戶的問題描述當指紋：它直接來自原始客服單，去識別化只會替換少數字詞。
+    const problem = firstString(record.customer_problem) ?? messagesOf(record).find(message => !STAFF_ROLES.test(message.role))?.text;
+    const print = problem ? grams(problem) : new Set<string>();
+    if (print.size >= MIN_GRAMS) items.push({ id: stringIds(record)[0] ?? `#${index}`, grams: print });
   }
-  if (!fingerprints.length) throw new Error("黃金測試集沒有可比對的內容，匯入中止");
-  return { ids, fingerprints };
+  if (!items.length) throw new Error("黃金測試集沒有可比對的內容，匯入中止");
+  return { ids, items };
 }
 
-/** 解析一行歷史紀錄。無法辨識的行回傳 null。 */
+/** 回傳命中的黃金題目 ID；沒有命中回傳 null。 */
+export function matchGolden(ticket: Pick<HistoryTicket, "id" | "rawText">, golden: GoldenExclusion, ticketGrams = grams(ticket.rawText)): string | null {
+  if (golden.ids.has(ticket.id)) return ticket.id;
+  for (const item of golden.items) {
+    let hits = 0;
+    for (const gram of item.grams) if (ticketGrams.has(gram)) hits++;
+    if (hits / item.grams.size >= GOLDEN_CONTAINMENT) return item.id;
+  }
+  return null;
+}
+
+export function isGolden(ticket: Pick<HistoryTicket, "id" | "rawText">, golden: GoldenExclusion): boolean {
+  return matchGolden(ticket, golden) !== null;
+}
+
+/** 解析一行 JSONL 歷史紀錄。無法辨識的行回傳 null。 */
 export function parseHistoryLine(line: string): HistoryTicket | null {
   if (!line.trim()) return null;
   let record: unknown;
@@ -80,19 +115,22 @@ export function parseHistoryLine(line: string): HistoryTicket | null {
   const id = stringIds(record)[0];
   if (!id) return null;
   const messages = messagesOf(record);
-  // 每則內容以 JSON 字串呈現：換行與引號被跳脫，客戶無法在訊息內偽造一行「客服：…」。
-  const text = messages.length
-    ? messages.map(message => `${STAFF_ROLES.test(message.role) ? "客服" : "客戶"}：${JSON.stringify(message.text)}`).join("\n")
-    : TEXT_FIELDS.map(field => record[field]).filter((value): value is string => typeof value === "string").join("\n");
-  if (!text.trim()) return null;
-  const category = typeof record.category === "string" ? record.category : typeof record.label === "string" ? record.label : null;
+  const rendered = messages.length
+    ? render(messages.map(message => ({ staff: STAFF_ROLES.test(message.role), text: message.text })))
+    : (() => {
+      const raw = TEXT_FIELDS.map(field => record[field]).filter((value): value is string => typeof value === "string").join("\n");
+      return { text: JSON.stringify(raw), rawText: raw };
+    })();
+  if (!rendered.rawText.trim()) return null;
+  const category = firstString(record.category, record.label) ?? null;
   const hasStaff = messages.some(message => STAFF_ROLES.test(message.role)) || typeof record.staff_resolution === "string";
-  return { id, category, text: text.slice(0, 12_000), hasStaff };
+  return { id, category, ...rendered, createdAt: null, hasStaff };
 }
 
-/** 這張歷史客服單是否屬於黃金測試集（ID 相同或內容重疊）。 */
-export function isGolden(ticket: HistoryTicket, golden: GoldenExclusion): boolean {
-  if (golden.ids.has(ticket.id)) return true;
-  const print = fingerprint(ticket.text);
-  return golden.fingerprints.some(item => print.includes(item));
+/** 把 HTML 匯出的客服單轉成歷史紀錄：bot 訊息（含舊版 AI）一律略過，只保留客戶與真人客服。 */
+export function historyFromTranscript(transcript: ParsedTranscript, staff: ReadonlySet<string>): HistoryTicket | null {
+  const messages = transcript.lines.filter(line => !line.bot).map(line => ({ staff: staff.has(line.authorId) && line.authorId !== transcript.customerId, text: line.text }));
+  if (!messages.length) return null;
+  return { id: transcript.id, category: transcript.category, ...render(messages), createdAt: transcript.createdAt || null,
+    hasStaff: messages.some(message => message.staff) };
 }
