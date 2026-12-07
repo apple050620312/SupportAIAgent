@@ -1,0 +1,331 @@
+import { describe, expect, it, vi } from "vitest";
+import { MockLanguageModelV4 } from "ai/test";
+import { AgentStore, type ActionRecord, type KnowledgeEntry, type TicketRecord } from "@support-ai-agent/store";
+import {
+  KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, ToolFailure, scrubPersonalData,
+  type CustomerTools, type KnowledgeRetriever, type Learner, type StaffChannel, type TicketDelivery
+} from "@support-ai-agent/agent";
+
+let callId = 0;
+const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } };
+function text(value: string) {
+  return { content: [{ type: "text" as const, text: value }], finishReason: { unified: "stop" as const, raw: "stop" }, usage, warnings: [] };
+}
+function call(name: string, input: unknown = {}) {
+  return { content: [{ type: "tool-call" as const, toolCallId: `call-${++callId}`, toolName: name, input: JSON.stringify(input) }],
+    finishReason: { unified: "tool-calls" as const, raw: "tool_calls" }, usage, warnings: [] };
+}
+type Step = ReturnType<typeof text> | ReturnType<typeof call>;
+function model(...steps: Step[]) { return new MockLanguageModelV4({ doGenerate: steps }); }
+function promptOf(mock: MockLanguageModelV4, index: number): string { return JSON.stringify(mock.doGenerateCalls[index]?.prompt); }
+
+const noKnowledge: KnowledgeRetriever = { search: () => Promise.resolve([]) };
+function fakeTools(overrides: Partial<CustomerTools> = {}): CustomerTools & { calls: string[] } {
+  const calls: string[] = [];
+  const track = (name: string, value: unknown) => () => { calls.push(name); return Promise.resolve(value); };
+  return {
+    calls,
+    listServices: track("listServices", [{ serviceRef: "whmcs-service:1", displayName: "Minecraft", status: "active" }]),
+    selectService: track("selectService", { selected: "whmcs-service:1" }),
+    getServerStatus: track("getServerStatus", { status: "offline" }),
+    getServerResources: track("getServerResources", { memoryBytes: 1 }),
+    getServerLogs: track("getServerLogs", { lines: ["Error: Unsupported class file major version 65"] }),
+    listFiles: track("listFiles", []),
+    readFile: track("readFile", ""),
+    getStartupConfig: track("getStartupConfig", {}),
+    getInvoices: track("getInvoices", []),
+    ...overrides
+  };
+}
+
+function ticketRecord(store: AgentStore, mode: "test" | "live" = "test"): TicketRecord {
+  return store.openTicket({ channelId: "c1", guildId: "g1", customerId: "cust", categoryLabel: "售後服務 - 伺服器問題", mode, serviceRef: "whmcs-service:1" });
+}
+
+describe("SupportAgent", () => {
+  it("自己查日誌後以回覆客戶結束，並把工具結果交給模型", async () => {
+    const store = new AgentStore(":memory:");
+    const mock = model(call("get_server_logs"), call("reply_to_customer", { message: "你的伺服器需要 Java 21，我幫你看到錯誤了。" }));
+    const tools = fakeTools();
+    const result = await new SupportAgent({ model: mock }).run({ ticket: ticketRecord(store), transcript: [], tools, knowledge: noKnowledge });
+    expect(result.decision).toEqual({ type: "reply", text: "你的伺服器需要 Java 21，我幫你看到錯誤了。", resolved: false });
+    expect(tools.calls).toEqual(["getServerLogs"]);
+    expect(promptOf(mock, 1)).toContain("major version 65");
+  });
+
+  it("工具失敗時只讓模型看到公開說明", async () => {
+    const store = new AgentStore(":memory:");
+    const mock = model(call("get_invoices"), call("reply_to_customer", { message: "目前查不到帳單。" }));
+    const tools = fakeTools({ getInvoices: () => Promise.reject(new ToolFailure("你的 Discord 尚未綁定客戶帳號")) });
+    const secret = fakeTools({ getInvoices: () => Promise.reject(new Error("secret-token-123")) });
+    await new SupportAgent({ model: mock }).run({ ticket: ticketRecord(store), transcript: [], tools, knowledge: noKnowledge });
+    expect(promptOf(mock, 1)).toContain("尚未綁定");
+    const mock2 = model(call("get_invoices"), call("reply_to_customer", { message: "x" }));
+    await new SupportAgent({ model: mock2 }).run({ ticket: ticketRecord(store), transcript: [], tools: secret, knowledge: noKnowledge });
+    expect(promptOf(mock2, 1)).not.toContain("secret-token");
+  });
+
+  it("沒有呼叫結束工具時把文字當作回覆，並移除提及", async () => {
+    const store = new AgentStore(":memory:");
+    const result = await new SupportAgent({ model: model(text("好的 <@123> 請稍等 @everyone")) })
+      .run({ ticket: ticketRecord(store), transcript: [], tools: null, knowledge: noKnowledge });
+    expect(result.decision).toMatchObject({ type: "reply" });
+    expect(JSON.stringify(result.decision)).not.toMatch(/<@123>|@everyone/u);
+  });
+
+  it("政策說法兩次都沒有依據時改為問真人", async () => {
+    const store = new AgentStore(":memory:");
+    const grounding = vi.fn().mockResolvedValue({ supported: false, issue: "七天內退款沒有依據" });
+    const mock = model(call("reply_to_customer", { message: "購買七天內可以全額退款。" }), call("reply_to_customer", { message: "七天內可以退款。" }));
+    const result = await new SupportAgent({ model: mock, grounding }).run({ ticket: ticketRecord(store), transcript: [], tools: null, knowledge: noKnowledge });
+    expect(result.decision.type).toBe("ask_staff");
+    expect(result.rewrites).toBe(1);
+    expect(promptOf(mock, 1)).toContain("七天內退款沒有依據");
+  });
+
+  it("一般操作建議不觸發依據檢查", async () => {
+    const store = new AgentStore(":memory:");
+    const grounding = vi.fn();
+    await new SupportAgent({ model: model(call("reply_to_customer", { message: "請到設定頁按重新安裝。" })), grounding })
+      .run({ ticket: ticketRecord(store), transcript: [], tools: null, knowledge: noKnowledge });
+    expect(grounding).not.toHaveBeenCalled();
+  });
+});
+
+function harness(options: { mode?: "test" | "live"; steps: Step[] | ((index: number) => Step | Promise<Step>) }) {
+  const store = new AgentStore(":memory:");
+  const steps = options.steps;
+  let index = 0;
+  const mock = new MockLanguageModelV4({ doGenerate: Array.isArray(steps) ? steps : async () => steps(index++) });
+  const sent: string[] = [];
+  const previews: { kind: string; text: string; note?: string }[] = [];
+  const confirmations: ActionRecord[] = [];
+  const asked: string[] = [];
+  const handoffs: string[] = [];
+  const approvals: ActionRecord[] = [];
+  const executed: string[] = [];
+  let messageId = 0;
+  const delivery: TicketDelivery = {
+    sendToCustomer: (_ticket, value) => { sent.push(value); return Promise.resolve(`out-${++messageId}`); },
+    postPreview: (_ticket, preview) => { previews.push(preview); return Promise.resolve(`preview-${++messageId}`); },
+    postActionConfirmation: (_ticket, action) => { confirmations.push(action); return Promise.resolve(); }
+  };
+  const staff: StaffChannel = {
+    askStaff: (_ticket, relay) => { asked.push(relay.question); return Promise.resolve("mgmt-1"); },
+    notifyHandoff: (_ticket, summary) => { handoffs.push(summary); return Promise.resolve(); },
+    requestApproval: (_ticket, action) => { approvals.push(action); return Promise.resolve(); }
+  };
+  const learner: Learner & { calls: string[] } = {
+    calls: [],
+    fromStaffAnswer(_ticket, relay) { this.calls.push(`answer:${relay.answer}`); return Promise.resolve(null); },
+    fromCorrection(_ticket, input) { this.calls.push(`correction:${input.correction}`); return Promise.resolve(null); },
+    fromClosedTicket(_ticket, transcript) { this.calls.push(`closed:${transcript.length}`); return Promise.resolve(null); }
+  };
+  const coordinator = new TicketCoordinator({
+    store, agent: new SupportAgent({ model: mock }), knowledge: noKnowledge, delivery, staff, learner, quietMs: 0,
+    executor: { execute: (_ticket, action) => { executed.push(action.kind); return Promise.resolve("伺服器已重新啟動，狀態 running"); } },
+    tools: () => Promise.resolve({ tools: fakeTools() })
+  });
+  coordinator.openTicket({ channelId: "c1", guildId: "g1", customerId: "cust", categoryLabel: "售後服務", mode: options.mode ?? "test", serviceRef: "whmcs-service:1" });
+  let customerMessage = 0;
+  const say = (content: string, authorId = "cust") =>
+    coordinator.customerMessage({ channelId: "c1", messageId: `m${++customerMessage}`, authorId, content });
+  return { store, mock, coordinator, sent, previews, confirmations, asked, handoffs, approvals, executed, learner, say };
+}
+
+describe("TicketCoordinator", () => {
+  it("測試模式只貼到審閱討論串，不發給客戶", async () => {
+    const h = harness({ steps: [call("reply_to_customer", { message: "請重新啟動伺服器試試。" })] });
+    h.say("伺服器開不起來");
+    await h.coordinator.idle();
+    expect(h.sent).toEqual([]);
+    expect(h.previews).toEqual([{ kind: "reply", text: "請重新啟動伺服器試試。" }]);
+    expect(h.store.transcript("c1").at(-1)).toMatchObject({ role: "agent", delivered: false });
+  });
+
+  it("正式模式直接回覆客戶", async () => {
+    const h = harness({ mode: "live", steps: [call("reply_to_customer", { message: "已幫你查好了。" })] });
+    h.say("幫我看一下");
+    await h.coordinator.idle();
+    expect(h.sent).toEqual(["已幫你查好了。"]);
+    expect(h.store.transcript("c1").at(-1)).toMatchObject({ role: "agent", delivered: true });
+  });
+
+  it("不是開單客戶的訊息不會觸發代理", async () => {
+    const h = harness({ steps: [call("reply_to_customer", { message: "x" })] });
+    expect(h.say("我是別人", "stranger")).toBe(false);
+    await h.coordinator.idle();
+    expect(h.previews).toEqual([]);
+  });
+
+  it("連續訊息合併成一輪處理", async () => {
+    const h = harness({ steps: [call("reply_to_customer", { message: "收到" })] });
+    h.say("第一句");
+    h.say("第二句");
+    await h.coordinator.idle();
+    expect(h.mock.doGenerateCalls).toHaveLength(1);
+    expect(promptOf(h.mock, 0)).toContain("第二句");
+  });
+
+  it("代理思考期間真人接手時丟棄結果", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const h = harness({ mode: "live", steps: async () => { await gate; return call("reply_to_customer", { message: "過時的回覆" }); } });
+    h.say("你好");
+    const pending = h.coordinator.idle();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    h.coordinator.staffMessage({ channelId: "c1", messageId: "s1", authorId: "staff", content: "我來處理" });
+    release();
+    await pending;
+    expect(h.sent).toEqual([]);
+    expect(h.store.getTicket("c1")?.state).toBe("HUMAN");
+  });
+
+  it("真人接手後不再回覆，交還後補回最後一則客戶訊息", async () => {
+    const h = harness({ mode: "live", steps: [call("reply_to_customer", { message: "AI 回來了" })] });
+    h.coordinator.staffMessage({ channelId: "c1", messageId: "s1", authorId: "staff", content: "我看一下" });
+    h.say("還在嗎");
+    await h.coordinator.idle();
+    expect(h.sent).toEqual([]);
+    expect(await h.coordinator.returnToAi("c1", "staff")).toBe(true);
+    expect(h.sent).toEqual(["AI 回來了"]);
+  });
+
+  it("問真人：先告知客戶，真人回答後學習並續答", async () => {
+    const h = harness({ mode: "live", steps: [
+      call("ask_staff", { question: "跨年活動有沒有折扣？", customer_notice: "我幫你確認一下活動內容，請稍等。" }),
+      call("reply_to_customer", { message: "跨年活動全方案九折。" })
+    ] });
+    h.say("跨年有優惠嗎");
+    await h.coordinator.idle();
+    expect(h.sent).toEqual(["我幫你確認一下活動內容，請稍等。"]);
+    expect(h.asked).toEqual(["跨年活動有沒有折扣？"]);
+    expect(h.store.getTicket("c1")?.state).toBe("WAITING_STAFF");
+    const relay = h.store.openRelays("c1")[0]!;
+    expect(relay.managementMessageId).toBe("mgmt-1");
+    await h.coordinator.relayAnswered(relay.id, "全方案九折到 1/3", "staff");
+    expect(promptOf(h.mock, 1)).toContain("全方案九折到 1/3");
+    expect(h.sent.at(-1)).toBe("跨年活動全方案九折。");
+    expect(h.learner.calls).toContain("answer:全方案九折到 1/3");
+    expect(h.store.getTicket("c1")?.state).toBe("AI_ACTIVE");
+    expect(await h.coordinator.relayAnswered(relay.id, "重複回答", "staff")).toBeNull();
+  });
+
+  it("轉人工後狀態為 HUMAN 並通知管理頻道", async () => {
+    const h = harness({ mode: "live", steps: [call("handoff_to_staff", { summary: "客戶要求退款", customer_notice: "已請同事協助。" })] });
+    h.say("我要找真人");
+    await h.coordinator.idle();
+    expect(h.handoffs).toEqual(["客戶要求退款"]);
+    expect(h.store.getTicket("c1")?.state).toBe("HUMAN");
+  });
+
+  it("低風險操作只接受客戶本人確認，執行後代理回報結果", async () => {
+    const h = harness({ mode: "live", steps: [
+      call("request_server_action", { action: "restart", reason: "伺服器卡住", customer_notice: "我可以幫你重啟，請按下方確認。" }),
+      call("reply_to_customer", { message: "已重新啟動，現在是運行中。" })
+    ] });
+    h.say("伺服器卡住了");
+    await h.coordinator.idle();
+    const action = h.confirmations[0]!;
+    expect(action).toMatchObject({ kind: "restart", status: "pending_customer", serviceRef: "whmcs-service:1" });
+    expect((await h.coordinator.actionDecision(action.id, true, { kind: "customer", id: "stranger" })).ok).toBe(false);
+    expect((await h.coordinator.actionDecision(action.id, true, { kind: "staff", id: "staff" })).ok).toBe(false);
+    expect((await h.coordinator.actionDecision(action.id, true, { kind: "customer", id: "cust" })).ok).toBe(true);
+    expect(h.executed).toEqual(["restart"]);
+    expect(promptOf(h.mock, 1)).toContain("伺服器已重新啟動");
+    expect(h.sent.at(-1)).toBe("已重新啟動，現在是運行中。");
+    expect((await h.coordinator.actionDecision(action.id, true, { kind: "customer", id: "cust" })).ok).toBe(false);
+  });
+
+  it("高風險操作需要客服核准，期間客服單等待核准", async () => {
+    const h = harness({ mode: "live", steps: [
+      call("request_server_action", { action: "reinstall", reason: "核心檔損毀", customer_notice: "重灌會清除資料，已送出申請。" }),
+      call("reply_to_customer", { message: "重灌完成。" })
+    ] });
+    h.say("幫我重灌");
+    await h.coordinator.idle();
+    const action = h.approvals[0]!;
+    expect(h.store.getTicket("c1")?.state).toBe("WAITING_APPROVAL");
+    expect((await h.coordinator.actionDecision(action.id, true, { kind: "customer", id: "cust" })).ok).toBe(false);
+    expect((await h.coordinator.actionDecision(action.id, true, { kind: "staff", id: "staff" })).ok).toBe(true);
+    expect(h.executed).toEqual(["reinstall"]);
+    expect(h.store.getTicket("c1")?.state).toBe("AI_ACTIVE");
+  });
+
+  it("測試模式的操作只模擬，不呼叫執行器", async () => {
+    const h = harness({ steps: [
+      call("request_server_action", { action: "restart", reason: "卡住", customer_notice: "請確認重啟。" }),
+      call("reply_to_customer", { message: "已重啟。" })
+    ] });
+    h.say("卡住了");
+    await h.coordinator.idle();
+    expect((await h.coordinator.actionDecision(h.confirmations[0]!.id, true, { kind: "staff", id: "staff" })).ok).toBe(true);
+    expect(h.executed).toEqual([]);
+    expect(h.store.getAction(h.confirmations[0]!.id)?.status).toBe("simulated");
+  });
+
+  it("回饋「不好」附正確回覆時學習，每則訊息只收一次回饋", async () => {
+    const h = harness({ steps: [call("reply_to_customer", { message: "錯誤的回答" })] });
+    h.say("問題");
+    await h.coordinator.idle();
+    const messageId = h.store.transcript("c1").at(-1)!.id;
+    const input = { channelId: "c1", messageId, rating: "bad" as const, reason: "答錯", correction: "正確做法", staffId: "staff" };
+    expect(h.coordinator.feedback(input)).toBe(true);
+    expect(h.coordinator.feedback(input)).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(h.learner.calls).toEqual(["correction:正確做法"]);
+  });
+
+  it("關閉客服單後從整段對話學習，之後的訊息不再處理", async () => {
+    const h = harness({ steps: [call("reply_to_customer", { message: "好了" })] });
+    h.say("問題");
+    await h.coordinator.idle();
+    await h.coordinator.closeTicket("c1");
+    expect(h.store.getTicket("c1")?.state).toBe("CLOSED");
+    expect(h.learner.calls).toEqual(["closed:2"]);
+    expect(h.say("還有問題")).toBe(false);
+  });
+});
+
+describe("學習與檢索", () => {
+  function learnerWith(output: object) {
+    const store = new AgentStore(":memory:");
+    const notified: KnowledgeEntry[] = [];
+    const learner = new KnowledgeLearner({ store, model: model(text(JSON.stringify(output))),
+      notify: entry => { notified.push(entry); return Promise.resolve("notice-1"); } });
+    return { store, learner, notified };
+  }
+  const ticket = { channelId: "c1", categoryLabel: "帳務" } as TicketRecord;
+  const relay = { id: "r1", channelId: "c1", question: "付款後多久開通？", context: "", status: "answered" as const, answer: "約五分鐘",
+    answeredBy: "s", managementMessageId: null, createdAt: 0, answeredAt: 0 };
+
+  it("一般知識立即生效並通知，可被檢索；撤銷後檢索不到", async () => {
+    const { store, learner, notified } = learnerWith({ learn: true, kind: "fact", title: "付款後開通時間",
+      body: "付款完成後約 5 分鐘自動開通，客戶 test@example.com", tags: ["開通"], sensitive: false });
+    const entry = await learner.fromStaffAnswer(ticket, relay);
+    expect(entry).toMatchObject({ status: "active", notifyMessageId: "notice-1" });
+    expect(entry!.body).not.toContain("test@example.com");
+    expect(notified).toHaveLength(1);
+    const retriever = new LearnedKnowledgeRetriever(store);
+    expect((await retriever.search("我付款了怎麼還沒開通", 3))[0]?.title).toBe("付款後開通時間");
+    store.decideKnowledge(entry!.id, ["active"], "revoked", "owner");
+    expect(await retriever.search("我付款了怎麼還沒開通", 3)).toEqual([]);
+    expect(await learner.fromStaffAnswer(ticket, relay)).toBeNull();
+  });
+
+  it("敏感知識待擁有者批准，不會被檢索", async () => {
+    const { store, learner } = learnerWith({ learn: true, kind: "fact", title: "退款規定", body: "七天內可退款", tags: [], sensitive: true });
+    expect((await learner.fromStaffAnswer(ticket, relay))?.status).toBe("pending_owner");
+    expect(await new LearnedKnowledgeRetriever(store).search("退款", 3)).toEqual([]);
+  });
+
+  it("沒有值得學的內容時不儲存", async () => {
+    const { store, learner } = learnerWith({ learn: false, kind: "fact", title: "", body: "", tags: [], sensitive: false });
+    expect(await learner.fromStaffAnswer(ticket, relay)).toBeNull();
+    expect(store.listKnowledge()).toEqual([]);
+  });
+
+  it("規則式去除個資", () => {
+    expect(scrubPersonalData("IP 1.2.3.4:25565 使用者 <@123456789012345678> 金鑰 ptlc_abcdefghijklmnopqrstuv")).toBe("IP [IP] 使用者 [使用者] 金鑰 [金鑰]");
+  });
+});

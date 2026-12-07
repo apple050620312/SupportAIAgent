@@ -313,8 +313,8 @@ export class AgentStore {
 
   /** 最近的 limit 則訊息，依時間由舊到新。 */
   transcript(channelId: string, limit = 60): TranscriptMessage[] {
-    const rows = this.#db.prepare(`SELECT * FROM (SELECT * FROM messages WHERE channel_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?)
-      ORDER BY created_at ASC`).all(channelId, limit) as Row[];
+    const rows = this.#db.prepare(`SELECT * FROM (SELECT *, rowid AS seq FROM messages WHERE channel_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?)
+      ORDER BY created_at ASC, seq ASC`).all(channelId, limit) as Row[];
     return rows.map(messageFrom);
   }
 
