@@ -1,0 +1,132 @@
+/**
+ * 用保留測試集評估新代理：每題只給客戶在真人回覆前說的話，看 AI 的第一個回應，再由評審模型對照真人客服的實際處理評分。
+ *
+ * 用法：pnpm eval:holdout [--transcripts transcripts] [--limit N] [--concurrency 4] [--staff-ids id,id]
+ * 需要先執行過 ingest-history（產生 .agent-data/holdout.json），或用 --holdout <檔案> 指定。
+ * 評估不呼叫帳戶工具（歷史客服單沒有當時的帳戶狀態），結果分「文件可回答」與「需要帳戶狀態」兩類。
+ * 結果寫入 eval-results/（不進版控，內含客戶對話）。
+ */
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { generateText, Output } from "ai";
+import {
+  CombinedRetriever, LearnedKnowledgeRetriever, SupportAgent, createAgentModel, scrubPersonalData, type Embedder, type KnowledgeRetriever
+} from "@support-ai-agent/agent";
+import { AgentStore, type TicketRecord, type TranscriptMessage } from "@support-ai-agent/store";
+import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
+import { agentPaths } from "./lib/agent-setup.js";
+import { docsRetriever } from "./lib/agent-services.js";
+import { JUDGE_SYSTEM, JUDGMENT_SCHEMA, buildCase, describeDecision, judgePrompt, summarizeResults, type CaseResult, type HoldoutCase } from "./lib/holdout-eval.js";
+import { detectStaff, parseTranscriptHtml, type ParsedTranscript } from "./lib/transcript-html.js";
+import { loadTicketKnowledge } from "./lib/ticket-support-setup.js";
+
+for (const file of [".env.agent", ".env.ticket-support"]) {
+  try { process.loadEnvFile(file); break; } catch { /* 檔案不存在 */ }
+}
+const { values: args } = parseArgs({ options: {
+  transcripts: { type: "string" }, holdout: { type: "string" }, limit: { type: "string" }, concurrency: { type: "string" },
+  "staff-ids": { type: "string" }, "min-staff-tickets": { type: "string" }
+} });
+const env = process.env;
+const paths = agentPaths(env);
+const holdoutPath = resolve(args.holdout ?? join(dirname(paths.dbPath), "holdout.json"));
+const holdoutIds = (JSON.parse(await readFile(holdoutPath, "utf8").catch(() => {
+  throw new Error(`找不到保留測試集 ${holdoutPath}；請先執行 pnpm ingest:history（或用 --holdout 指定）`);
+})) as { ids: string[] }).ids;
+
+// ── 建立考題 ──────────────────────────────────────────────
+const directory = resolve(args.transcripts ?? "transcripts");
+const files = (await readdir(directory)).filter(name => /^transcript-\d+\.html$/u.test(name));
+const parsed: ParsedTranscript[] = [];
+for (const name of files) {
+  const transcript = parseTranscriptHtml(`transcript-${/\d+/u.exec(name)?.[0] ?? name}`, await readFile(join(directory, name), "utf8"));
+  if (transcript) parsed.push(transcript);
+}
+// 客服判定要看全部紀錄，與匯入時一致。
+const staff = detectStaff(parsed, Number.parseInt(args["min-staff-tickets"] ?? "15", 10));
+for (const id of (args["staff-ids"] ?? "").split(",").map(value => value.trim()).filter(Boolean)) staff.add(id);
+const byId = new Map(parsed.map(transcript => [transcript.id, transcript]));
+const cases = holdoutIds.map(id => byId.get(id)).filter(transcript => transcript !== undefined)
+  .map(transcript => buildCase(transcript, staff)).filter(item => item !== null)
+  .slice(0, args.limit ? Number.parseInt(args.limit, 10) : undefined);
+
+console.log(`保留測試集 ${holdoutIds.length} 張，可出題 ${cases.length} 題（其餘缺少客服回覆前的客戶訊息）。`);
+
+// ── 汙染檢查：保留測試集不可出現在學到的知識來源裡 ─────────────────
+const store = new AgentStore(paths.dbPath);
+const leaked = holdoutIds.filter(id => store.hasKnowledgeSource("history", id));
+if (leaked.length) throw new Error(`保留測試集有 ${leaked.length} 張已被學習（例如 ${leaked[0]}），評估結果無效`);
+
+// ── 代理與評審 ─────────────────────────────────────────────
+let embedder: Embedder | undefined;
+if (env.EMBEDDING_PROVIDER === "openai" && env.OPENAI_API_KEY) {
+  const embeddings = new OpenAIEmbeddings(env);
+  embedder = { embed: (texts, signal) => embeddings.embed([...texts], signal) };
+}
+let docs: KnowledgeRetriever | undefined;
+if (paths.knowledgeRoot) {
+  try { docs = docsRetriever(await loadTicketKnowledge(paths.knowledgeRoot, env)); } catch { console.warn("文件知識庫無法載入，只使用學到的知識"); }
+}
+const knowledge = new CombinedRetriever(docs, new LearnedKnowledgeRetriever(store, embedder));
+const agent = new SupportAgent({ model: createAgentModel(env), maxSteps: 12, timeoutMs: 150_000 });
+// 評審預設用不同的模型，避免自己評自己。
+const judge = createAgentModel(env, { modelId: env.JUDGE_MODEL_ID || "gpt-6.1-sol" });
+console.log(`文件知識 ${docs ? "已載入" : "無"}；學到的知識 ${store.activeKnowledge().length} 筆；嵌入 ${embedder ? "有" : "無"}`);
+
+async function retry<T>(task: () => Promise<T>, attempts = 3): Promise<T> {
+  let last: unknown;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try { return await task(); } catch (error) { last = error; }
+  }
+  throw last;
+}
+
+async function evaluate(item: HoldoutCase): Promise<CaseResult> {
+  const start = item.question[0]?.at ?? Date.now();
+  const ticket: TicketRecord = { channelId: `eval:${item.id}`, guildId: "eval", customerId: item.customerId, categoryId: null,
+    categoryLabel: item.category, state: "AI_ACTIVE", revision: 0, mode: "test", serviceRef: null, reviewThreadId: null,
+    createdAt: start, updatedAt: start };
+  const transcript: TranscriptMessage[] = item.question.map((line, index) => ({ id: `${item.id}-${index}`, channelId: ticket.channelId,
+    authorId: item.customerId, role: "customer", content: scrubPersonalData(line.text), createdAt: line.at || start, delivered: true }));
+  try {
+    const result = await retry(() => agent.run({ ticket, transcript, tools: null, knowledge,
+      accountUnavailableReason: "這是離線評估，無法查詢帳戶。需要帳戶資料或操作時，照正常流程追問客戶、問真人或轉人工。" }));
+    const { output } = await retry(() => generateText({ model: judge, system: JUDGE_SYSTEM, temperature: 0,
+      prompt: scrubPersonalData(judgePrompt(item, result.decision)), output: Output.object({ schema: JUDGMENT_SCHEMA }),
+      providerOptions: { openai: { store: false } }, abortSignal: AbortSignal.timeout(180_000) }));
+    return { id: item.id, category: item.category, decision: result.decision.type, judgment: output,
+      answer: describeDecision(result.decision), toolCalls: result.toolCalls.map(call => call.name) };
+  } catch (error) {
+    return { id: item.id, category: item.category, decision: "error", judgment: null, answer: "", toolCalls: [],
+      error: error instanceof Error ? error.message.slice(0, 300) : String(error) };
+  }
+}
+
+const results: CaseResult[] = [];
+const concurrency = Math.max(1, Number.parseInt(args.concurrency ?? "4", 10));
+let next = 0;
+await Promise.all(Array.from({ length: concurrency }, async () => {
+  while (next < cases.length) {
+    const item = cases[next++];
+    if (!item) break;
+    results.push(await evaluate(item));
+    if (results.length % 10 === 0) console.log(`${results.length}/${cases.length}`);
+  }
+}));
+
+const summary = summarizeResults(results);
+const output = resolve("eval-results", `holdout-${new Date().toISOString().replace(/[:.]/gu, "-")}.json`);
+await mkdir(dirname(output), { recursive: true });
+await writeFile(output, JSON.stringify({ createdAt: new Date().toISOString(), model: env.MODEL_ID ?? null, judge: env.JUDGE_MODEL_ID || "gpt-6.1-sol",
+  knowledge: store.activeKnowledge().length, summary, results }, null, 1));
+store.close();
+
+const percent = (value: number | null) => value === null ? "—" : `${Math.round(value * 100)}%`;
+const line = (label: string, bucket: ReturnType<typeof summarizeResults>["overall"]) =>
+  `${label}：${bucket.n} 題，好結果 ${percent(bucket.goodRate)}（答對 ${bucket.correct}、部分 ${bucket.partial}、錯 ${bucket.wrong}、正確轉真人 ${bucket.appropriateEscalation}、不必要轉真人 ${bucket.unnecessaryEscalation}、錯誤 ${bucket.errors}）`;
+console.log(line("整體", summary.overall));
+console.log(line("文件可回答", summary.docsAnswerable));
+console.log(line("需要帳戶狀態", summary.needsAccount));
+for (const [category, bucket] of Object.entries(summary.byCategory)) console.log(line(`  ${category}`, bucket));
+console.log(`詳細結果：${output}`);

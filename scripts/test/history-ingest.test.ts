@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { goldenExclusion, historyFromTranscript, isGolden, matchGolden, parseHistoryLine, selectHoldout } from "../lib/history-ingest.js";
 import { detectStaff, parseTranscriptHtml } from "../lib/transcript-html.js";
+import { buildCase, summarizeResults, type CaseResult, type Verdict } from "../lib/holdout-eval.js";
 
 const golden = JSON.stringify([{
   id: "GS-001", source_id: "T-100", category: "cannot_connect",
@@ -105,5 +106,35 @@ describe("保留測試集", () => {
     const more = [...tickets, ...Array.from({ length: 50 }, (_, index) => ({ id: `transcript-${100 + index}`, hasStaff: true }))];
     expect(selectHoldout(more, 10, first)).toEqual(first);
     expect(selectHoldout(more, 12, first).slice(0, 10)).toEqual(first);
+  });
+});
+
+describe("保留測試集評估", () => {
+  const parsed = {
+    id: "transcript-7", category: "售後服務 - 伺服器問題", customerId: "2", createdAt: 1, names: {},
+    lines: [
+      { authorId: "9", bot: true, at: 1, text: "請耐心等待" },
+      { authorId: "2", bot: false, at: 2, text: "伺服器開不起來" },
+      { authorId: "2", bot: false, at: 3, text: "裝了新的模組包" },
+      { authorId: "3", bot: false, at: 4, text: "forge 版本和模組包不符" },
+      { authorId: "2", bot: false, at: 5, text: "好的謝謝" }
+    ]
+  };
+
+  it("考題只含第一位客服回覆前的客戶訊息，參考答案是之後的處理", () => {
+    const item = buildCase(parsed, new Set(["3"]))!;
+    expect(item.question.map(line => line.text)).toEqual(["伺服器開不起來", "裝了新的模組包"]);
+    expect(item.reference).toBe('客服："forge 版本和模組包不符"\n客戶："好的謝謝"');
+    expect(buildCase(parsed, new Set())).toBeNull();
+  });
+
+  it("好結果 = 答對 + 正確轉真人，並分開統計需要帳戶狀態的題目", () => {
+    const result = (verdict: Verdict | null, needsAccount = false): CaseResult => ({ id: "x", category: "售後服務 - 伺服器問題",
+      decision: verdict ? "reply" : "error", answer: "", toolCalls: [], judgment: verdict ? { verdict, needsAccount, reason: "" } : null });
+    const summary = summarizeResults([result("correct"), result("wrong"), result("appropriate_escalation", true), result(null)]);
+    expect(summary.overall).toMatchObject({ n: 4, good: 2, errors: 1 });
+    expect(summary.overall.goodRate).toBeCloseTo(2 / 3);
+    expect(summary.needsAccount.n).toBe(1);
+    expect(summary.byCategory["售後服務"]?.n).toBe(4);
   });
 });

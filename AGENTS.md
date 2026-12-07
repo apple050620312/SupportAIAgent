@@ -57,7 +57,7 @@ Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and comm
 
 1. ⏳ 在擁有者伺服器以測試模式試行，看好評率與學習品質。
 2. ⏳ 擁有者確認客服帳號判定後執行 `pnpm ingest:history --transcripts transcripts`（先 `--limit 50` 試品質；需 OpenAI 嵌入金鑰）。
-3. ⏳ 新評估腳本：以保留測試集（`.agent-data/holdout.json` + `transcripts/`）評估新代理，語意評分為主要指標。
+3. ✅ `pnpm eval:holdout`：以保留測試集評估新代理（評審模型 `JUDGE_MODEL_ID`，預設 gpt-6.1-sol），分「文件可回答／需要帳戶狀態」。`pnpm ingest:history --transcripts transcripts --holdout-only` 可只建立名單，先取得匯入前的基準分數。
 4. ⏳ 移除舊草稿路徑（`agent-loop`、`ticket-observer`、`discord-shadow`、`draft-verdict`），前提是 3 完成。
 5. ⏳ 帳務寫入（需擁有者確認 WHMCS API 與權限）。
 

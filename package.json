@@ -16,6 +16,7 @@
     "probe:read-only": "corepack pnpm build && node --env-file-if-exists=.env.support-probe --import tsx scripts/probe-read-only-support.ts",
     "start:ticket-support": "corepack pnpm build && node --env-file-if-exists=.env.ticket-support --import tsx scripts/run-ticket-support.ts",
     "start:agent": "corepack pnpm build && node --import tsx scripts/run-agent.ts",
+    "eval:holdout": "corepack pnpm build && node --import tsx scripts/eval-holdout.ts",
     "ingest:history": "corepack pnpm build && node --import tsx scripts/ingest-history.ts",
     "start:discord-management": "corepack pnpm build && node --import tsx scripts/run-discord-management.ts",
     "eval:mock": "corepack pnpm build && vitest run scripts/test/support-flow.test.ts scripts/test/support-security.test.ts scripts/test/read-only-providers.test.ts scripts/test/support-knowledge-flow.test.ts scripts/test/ticket-observer.test.ts",

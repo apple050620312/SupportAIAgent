@@ -4,7 +4,7 @@
  * 用法：
  *   pnpm ingest:history --transcripts transcripts [--dry-run]       # Discord HTML 匯出資料夾
  *   pnpm ingest:history --history categorised.jsonl [--dry-run]     # JSONL 紀錄
- * 選項：--holdout N（預設 200）、--golden <golden_set.json>、--limit N、--staff-ids id,id、
+ * 選項：--holdout-only（只建立保留測試集，不學習）、--holdout N（預設 200）、--golden <golden_set.json>、--limit N、--staff-ids id,id、
  *       --min-staff-tickets N、--exclude-window 2026-08-01:2026-11-30
  *
  * 保留測試集：固定挑出 N 張有客服回覆的客服單（名單存於 .agent-data/holdout.json），永遠不學，供評估使用。
@@ -27,7 +27,7 @@ for (const file of [".env.agent", ".env.ticket-support"]) {
 const { values: args } = parseArgs({ options: {
   history: { type: "string" }, transcripts: { type: "string" }, golden: { type: "string" }, limit: { type: "string" },
   "staff-ids": { type: "string" }, "min-staff-tickets": { type: "string" }, "exclude-window": { type: "string" },
-  holdout: { type: "string" }, "dry-run": { type: "boolean" }
+  holdout: { type: "string" }, "holdout-only": { type: "boolean" }, "dry-run": { type: "boolean" }
 } });
 if (!args.history === !args.transcripts) {
   throw new Error("用法：pnpm ingest:history (--transcripts <資料夾> | --history <categorised.jsonl>) [--dry-run] [--limit N]");
@@ -103,6 +103,10 @@ if (args["dry-run"]) process.exit(0);
 // 正式執行前先存下名單，之後一律沿用，學過的客服單不會被換進測試集。
 await mkdir(dirname(holdoutPath), { recursive: true });
 await writeFile(holdoutPath, JSON.stringify({ createdAt: new Date().toISOString(), source: args.transcripts ? "transcripts" : "history", ids: holdout }, null, 1));
+if (args["holdout-only"]) {
+  console.log("已建立保留測試集，未學習任何客服單。可先執行 pnpm eval:holdout 取得匯入前的基準分數。");
+  process.exit(0);
+}
 
 // ── 擷取經驗 ──────────────────────────────────────────────
 const store = new AgentStore(resolve(process.env.AGENT_DB_PATH || ".agent-data/agent.db"));
