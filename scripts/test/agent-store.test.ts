@@ -67,6 +67,12 @@ describe("AgentStore 知識", () => {
     expect(db.decideKnowledge(general!.id, ["active"], "revoked", "owner")?.status).toBe("revoked");
     expect(db.activeKnowledge()).toHaveLength(0);
   });
+
+  it("歷史知識保留原客服單的日期，讓較新的規定優先", () => {
+    const { db } = store();
+    const old = db.addKnowledge({ kind: "fact", title: "舊規定", body: "x", source: "history", sourceRef: "t1", sensitive: false, createdAt: Date.UTC(2025, 0, 1) });
+    expect(old?.createdAt).toBe(Date.UTC(2025, 0, 1));
+  });
 });
 
 describe("AgentStore 指標", () => {

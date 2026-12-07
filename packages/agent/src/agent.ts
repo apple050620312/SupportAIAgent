@@ -58,7 +58,7 @@ export class SupportAgent {
       if (check && !check.supported) {
         rewrites = 1;
         const retry = await this.#attempt(input, signal, passages,
-          `你上一版回覆有沒有依據的內容：${check.issue}\n請重新查詢知識庫；若仍找不到依據，不要自行斷言，改用 ask_staff 向真人確認。`);
+          `你上一版回覆有沒有依據的內容：${check.issue}\n可以再查一次知識庫。仍找不到依據的說法就刪掉或改成不斷言的說法，其餘有用的內容保留，照樣回覆客戶。只有客戶的核心問題本身就取決於這項公司規定時，才改用 ask_staff。`);
         const again = retry.decision.type === "reply" && POLICY_CLAIM.test(retry.decision.text)
           ? await this.options.grounding({ reply: retry.decision.text, passages: [...passages.values()], transcript: transcriptText, signal }).catch(() => ({ supported: false, issue: "無法驗證這段說法的依據" }))
           : null;

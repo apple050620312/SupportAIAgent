@@ -228,6 +228,8 @@ export interface NewTicket {
 export interface NewKnowledge {
   kind: KnowledgeKind; title: string; body: string; tags?: readonly string[]; source: KnowledgeSource;
   sourceRef?: string | null; sensitive: boolean; embedding?: readonly number[] | null;
+  /** 知識實際發生的時間（例如歷史客服單的日期）；預設為寫入時間。 */
+  createdAt?: number;
 }
 
 /** 代理的持久狀態（ADR 0009）。所有方法同步執行，單一程序內天然序列化。 */
@@ -397,7 +399,7 @@ export class AgentStore {
     const result = this.#db.prepare(`INSERT OR IGNORE INTO knowledge (id, kind, title, body, tags, source, source_ref, sensitive, status, embedding, notify_message_id, created_at, decided_at, decided_by)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL)`).run(id, entry.kind, entry.title, entry.body,
       JSON.stringify(entry.tags ?? []), entry.source, entry.sourceRef ?? null, entry.sensitive ? 1 : 0, status,
-      entry.embedding ? JSON.stringify(entry.embedding) : null, this.#now());
+      entry.embedding ? JSON.stringify(entry.embedding) : null, entry.createdAt ?? this.#now());
     return result.changes ? this.getKnowledge(id) : null;
   }
 

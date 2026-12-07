@@ -133,7 +133,7 @@ await Promise.all(Array.from({ length: concurrency }, async () => {
     // 失敗時重試幾次：供應商偶爾會有暫時性錯誤。
     let entry = undefined;
     for (let attempt = 0; attempt < 3 && entry === undefined; attempt++) {
-      entry = await learner.fromHistoricalTicket(ticket.id, ticket.category, scrubPersonalData(ticket.text), AbortSignal.timeout(120_000))
+      entry = await learner.fromHistoricalTicket(ticket.id, ticket.category, scrubPersonalData(ticket.text), AbortSignal.timeout(120_000), ticket.createdAt)
         .catch(() => undefined);
     }
     if (entry === undefined) counts.failed++;
