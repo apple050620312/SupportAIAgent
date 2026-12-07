@@ -85,7 +85,10 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
 }
 
 if (import.meta.main) {
-  try { process.loadEnvFile(".env.ticket-support"); } catch { /* 允許只用環境變數 */ }
+  // 優先讀 .env.agent；沒有時沿用舊部署的 .env.ticket-support；都沒有就只用環境變數。
+  for (const file of [".env.agent", ".env.ticket-support"]) {
+    try { process.loadEnvFile(file); break; } catch { /* 檔案不存在 */ }
+  }
   try {
     const close = await startAgent(process.env);
     const shutdown = () => { void close().catch(() => { process.exitCode = 1; }); };

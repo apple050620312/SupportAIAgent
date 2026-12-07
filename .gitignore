@@ -18,3 +18,5 @@ eval-results/
 .teachable/
 
 /.ticket-shadow/
+.env.agent
+.agent-data/

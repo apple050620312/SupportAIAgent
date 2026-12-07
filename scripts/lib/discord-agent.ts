@@ -573,9 +573,10 @@ export class DiscordAgentAdapter {
   }
 
   async #knowledgeButton(interaction: ButtonInteraction, verb: string, id: string): Promise<void> {
-    const ownerOnly = verb === "approve" || verb === "reject";
+    // 敏感知識（價格、退款、政策）的恢復等同重新批准，同樣只限擁有者。
+    const ownerOnly = verb === "approve" || verb === "reject" || (verb === "restore" && this.store.getKnowledge(id)?.sensitive === true);
     if (ownerOnly ? interaction.user.id !== this.config.ownerUserId : !await this.isStaff(interaction.user.id)) {
-      return this.#ephemeral(interaction, ownerOnly ? "只有擁有者可以批准或拒絕。" : "這個動作只限客服人員。");
+      return this.#ephemeral(interaction, ownerOnly ? "只有擁有者可以批准、拒絕或恢復涉及價格、退款、政策的知識。" : "這個動作只限客服人員。");
     }
     const transitions: Readonly<Record<string, [KnowledgeEntry["status"][], KnowledgeEntry["status"], string]>> = {
       revoke: [["active"], "revoked", "已撤銷"], restore: [["revoked"], "active", "已恢復"],
