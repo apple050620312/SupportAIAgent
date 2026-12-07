@@ -142,21 +142,26 @@ export function coreActionExecutor(support: HostingSupportService): ActionExecut
   };
 }
 
-/** 已發佈的文件知識庫（Markdown／語意索引）。 */
+/** 移除文件中的圖片與 HTML 標籤：AI 看不到圖，只會佔掉篇幅。 */
+export function stripDocImages(text: string): string {
+  return text.replace(/!\[[^\]]*\]\([^)]*\)/gu, "").replace(/<img\b[^>]*>/giu, "").replace(/\n{3,}/gu, "\n\n").trim();
+}
+
+/** 已發佈的文件知識庫（Markdown／語意索引），只當輔助參考。 */
 export function docsRetriever(knowledge: SupportKnowledgeService): KnowledgeRetriever {
   return {
     async search(query, limit, signal) {
       const result = await knowledge.search({ query: query.slice(0, 300), limit: Math.min(8, Math.max(1, limit)) }, signal);
       return result.matches.map((match, index): KnowledgePassage => ({
         id: "", origin: "docs", title: match.heading && match.heading !== match.title ? `${match.title} › ${match.heading}` : match.title,
-        text: match.excerpt, ref: match.articleRef, score: 1 - index * 0.05, ...(match.teachingDate ? { date: match.teachingDate } : {})
+        text: stripDocImages(match.excerpt), ref: match.articleRef, score: 1 - index * 0.05, ...(match.teachingDate ? { date: match.teachingDate } : {})
       }));
     },
     async read(ref, signal) {
       if (!/^kb:[0-9a-f]{64}$/u.test(ref)) return null;
       try {
         const article = await knowledge.read({ articleRef: ref, maxLines: 120 }, signal);
-        return `${article.title}\n\n${article.content}`;
+        return `${article.title}\n\n${stripDocImages(article.content)}`;
       } catch { return null; }
     }
   };

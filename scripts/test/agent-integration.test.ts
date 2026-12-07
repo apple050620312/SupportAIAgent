@@ -3,7 +3,7 @@ import { ToolFailure } from "@support-ai-agent/agent";
 import type { GameServer, HostingService, MutationOperation } from "@support-ai-agent/contracts";
 import { AgentStore } from "@support-ai-agent/store";
 import { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
-import { coreActionExecutor, customerToolsFor, mutationFor, publicFailure } from "../lib/agent-services.js";
+import { coreActionExecutor, customerToolsFor, mutationFor, publicFailure, stripDocImages } from "../lib/agent-services.js";
 import { chunkText, isClosedNotice, parseOpening } from "../lib/discord-agent.js";
 import { PUBLIC_CASUAL_PROBABILITY, isHostingQuestion } from "../lib/public-agent.js";
 
@@ -135,5 +135,11 @@ describe("公開頻道", () => {
     expect(isHostingQuestion("伺服器連不上怎麼辦")).toBe(true);
     expect(isHostingQuestion("今天天氣真好")).toBe(false);
     expect(PUBLIC_CASUAL_PROBABILITY).toBeLessThan(0.2);
+  });
+});
+
+describe("文件知識", () => {
+  it("移除圖片語法，只留文字", () => {
+    expect(stripDocImages("步驟一\n![面板截圖](https://x/a.png)\n\n\n步驟二<img src=\"b.png\"/>")).toBe("步驟一\n\n步驟二");
   });
 });
