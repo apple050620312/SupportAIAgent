@@ -34,6 +34,8 @@ export interface TranscriptMessage {
   readonly createdAt: number;
   /** 代理訊息在測試模式下未真正發給客戶。 */
   readonly delivered: boolean;
+  /** 訊息附的圖片網址（只接受 Discord CDN，由代理在處理時下載）。 */
+  readonly images?: readonly string[];
 }
 
 export type RelayStatus = "open" | "answered" | "cancelled";
@@ -129,7 +131,7 @@ CREATE TABLE IF NOT EXISTS tickets (
 );
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, role TEXT NOT NULL, author_id TEXT,
-  content TEXT NOT NULL, created_at INTEGER NOT NULL, delivered INTEGER NOT NULL
+  content TEXT NOT NULL, created_at INTEGER NOT NULL, delivered INTEGER NOT NULL, images TEXT
 );
 CREATE INDEX IF NOT EXISTS messages_channel ON messages(channel_id, created_at);
 CREATE TABLE IF NOT EXISTS relays (
@@ -185,7 +187,8 @@ function messageFrom(row: Row): TranscriptMessage {
   return {
     id: str(row, "id"), channelId: str(row, "channel_id"), role: str(row, "role") as TranscriptRole,
     authorId: optStr(row, "author_id"), content: str(row, "content"), createdAt: num(row, "created_at"),
-    delivered: num(row, "delivered") === 1
+    delivered: num(row, "delivered") === 1,
+    ...(typeof row.images === "string" ? { images: JSON.parse(row.images) as string[] } : {})
   };
 }
 function relayFrom(row: Row): RelayRecord {
@@ -242,6 +245,9 @@ export class AgentStore {
     this.#db = new DatabaseSync(path);
     this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
     this.#db.exec(SCHEMA);
+    // 既有資料庫補上後來新增的欄位。
+    const messageColumns = (this.#db.prepare("PRAGMA table_info(messages)").all() as { name: string }[]).map(column => column.name);
+    if (!messageColumns.includes("images")) this.#db.exec("ALTER TABLE messages ADD COLUMN images TEXT");
     this.#now = options.now ?? Date.now;
   }
 
@@ -303,9 +309,9 @@ export class AgentStore {
 
   /** 依 Discord 訊息 ID 去重；重複加入回傳 false。 */
   appendMessage(message: Omit<TranscriptMessage, "createdAt"> & { createdAt?: number }): boolean {
-    const result = this.#db.prepare(`INSERT OR IGNORE INTO messages (id, channel_id, role, author_id, content, created_at, delivered)
-      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(message.id, message.channelId, message.role, message.authorId, message.content,
-      message.createdAt ?? this.#now(), message.delivered ? 1 : 0);
+    const result = this.#db.prepare(`INSERT OR IGNORE INTO messages (id, channel_id, role, author_id, content, created_at, delivered, images)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(message.id, message.channelId, message.role, message.authorId, message.content,
+      message.createdAt ?? this.#now(), message.delivered ? 1 : 0, message.images?.length ? JSON.stringify(message.images) : null);
     return result.changes > 0;
   }
 

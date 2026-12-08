@@ -3,7 +3,7 @@ import {
   type ButtonInteraction, type ChatInputCommandInteraction, type Client, type Guild, type GuildMember, type Interaction, type Message, type ModalSubmitInteraction,
   type PartialMessage, type TextChannel, type ThreadChannel
 } from "discord.js";
-import type { StaffChannel, TicketCoordinator, TicketDelivery } from "@support-ai-agent/agent";
+import { isAllowedImageUrl, type StaffChannel, type TicketCoordinator, type TicketDelivery } from "@support-ai-agent/agent";
 import type { ActionRecord, AgentStore, DeliveryMode, KnowledgeEntry, RelayRecord, TicketRecord } from "@support-ai-agent/store";
 import {
   ACCENT, AI_COMMAND, EPHEMERAL_V2, KNOWLEDGE_SOURCES, V2, button, cards, messageText, plainTexts, quote, row, settle, type ComponentJson
@@ -74,6 +74,13 @@ const ACTION_LABELS: Readonly<Record<string, string>> = {
 export function actionLabel(kind: string): string { return ACTION_LABELS[kind] ?? kind; }
 
 const noMentions = { parse: [] as [] };
+
+/** 訊息附的圖片網址（只取 Discord CDN 上的圖片附件）。 */
+export function imageUrls(message: Pick<Message, "attachments">): string[] {
+  return [...message.attachments.values()]
+    .filter(attachment => attachment.contentType?.startsWith("image/") && isAllowedImageUrl(attachment.url))
+    .map(attachment => attachment.url);
+}
 const SOURCE_LABELS: Readonly<Record<string, string>> = KNOWLEDGE_SOURCES;
 
 /** Discord 與客服單協調器之間的介接層。 */
@@ -324,7 +331,8 @@ export class DiscordAgentAdapter {
       if (isClosedNotice(message, this.config.ticketBotId)) await this.#agent.closeTicket(channel.id);
       return;
     }
-    if (edited || message.webhookId || !message.content.trim()) return;
+    const images = imageUrls(message);
+    if (edited || message.webhookId || (!message.content.trim() && !images.length)) return;
     let ticket = this.store.getTicket(channel.id);
     if (!ticket) {
       await this.admitFromHistory(channel);
@@ -333,7 +341,7 @@ export class DiscordAgentAdapter {
     }
     const content = message.content;
     if (message.author.id === ticket.customerId) {
-      this.#agent.customerMessage({ channelId: channel.id, messageId: message.id, authorId: message.author.id, content, createdAt: message.createdTimestamp });
+      this.#agent.customerMessage({ channelId: channel.id, messageId: message.id, authorId: message.author.id, content, createdAt: message.createdTimestamp, images });
       return;
     }
     if (!await this.isStaff(message.author.id)) return;
@@ -441,7 +449,8 @@ export class DiscordAgentAdapter {
       const staffCache = new Map<string, boolean>();
       for (const message of messages) {
         const text = messageText(message);
-        if (message.webhookId || !text.trim()) continue;
+        const attached = imageUrls(message);
+        if (message.webhookId || (!text.trim() && !attached.length)) continue;
         let role: "customer" | "staff" | "agent" | null = null;
         if (message.author.id === this.client.user?.id) role = "agent";
         else if (message.author.bot) continue;
@@ -451,7 +460,8 @@ export class DiscordAgentAdapter {
           if (staffCache.get(message.author.id)) role = "staff";
         }
         if (role) this.store.appendMessage({ id: message.id, channelId: channel.id, role, authorId: role === "agent" ? null : message.author.id,
-          content: text.slice(0, 4_000), createdAt: message.createdTimestamp, delivered: true });
+          content: text.slice(0, 4_000) || "（傳了圖片）", createdAt: message.createdTimestamp, delivered: true,
+          ...(role === "customer" && attached.length ? { images: attached } : {}) });
       }
       // 歷史中真人客服已經回覆過：維持真人接手，避免 AI 插話。
       if (messages.some(message => staffCache.get(message.author.id))) this.store.updateTicket(channel.id, { state: "HUMAN" });

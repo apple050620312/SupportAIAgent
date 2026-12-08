@@ -125,13 +125,15 @@ export class TicketCoordinator {
   }
 
   /** 客戶訊息：記入逐字稿，靜默一段時間後合併處理。 */
-  customerMessage(message: { channelId: string; messageId: string; authorId: string; content: string; createdAt?: number }): boolean {
+  customerMessage(message: { channelId: string; messageId: string; authorId: string; content: string; createdAt?: number; images?: readonly string[] }): boolean {
     const ticket = this.deps.store.getTicket(message.channelId);
     if (!ticket || ticket.customerId !== message.authorId || ticket.state === "CLOSED") return false;
-    const content = message.content.trim().slice(0, 4_000);
+    const images = (message.images ?? []).slice(0, 8);
+    const content = message.content.trim().slice(0, 4_000) || (images.length ? "（客戶傳了圖片）" : "");
     if (!content) return false;
     const added = this.deps.store.appendMessage({ id: message.messageId, channelId: message.channelId, role: "customer",
-      authorId: message.authorId, content, delivered: true, ...(message.createdAt ? { createdAt: message.createdAt } : {}) });
+      authorId: message.authorId, content, delivered: true, ...(message.createdAt ? { createdAt: message.createdAt } : {}),
+      ...(images.length ? { images } : {}) });
     if (!added || !ACTIVE_STATES.has(ticket.state)) return added;
     this.#schedule(message.channelId);
     return true;

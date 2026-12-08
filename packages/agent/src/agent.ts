@@ -1,4 +1,5 @@
-import { hasToolCall, jsonSchema, stepCountIs, tool, ToolLoopAgent, type LanguageModel, type ToolSet } from "ai";
+import { hasToolCall, jsonSchema, stepCountIs, tool, ToolLoopAgent, type FilePart, type LanguageModel, type TextPart, type ToolSet } from "ai";
+import { MAX_TURN_IMAGES, type ImageLoader } from "./images.js";
 import { buildTurnPrompt, SYSTEM_PROMPT } from "./prompt.js";
 import type {
   AgentDecision, AgentToolCall, AgentTurnInput, AgentTurnResult, KnowledgePassage, ServerActionKind
@@ -19,7 +20,12 @@ export interface AgentOptions {
   readonly maxSteps?: number;
   readonly timeoutMs?: number;
   readonly now?: () => Date;
+  /** 讀取客戶附的圖片；未提供時代理看不到圖片（只知道有附圖）。 */
+  readonly images?: ImageLoader;
 }
+
+/** 交給模型的圖片與對應的逐字稿（附圖位置標上編號）。 */
+interface TurnImages { readonly transcript: AgentTurnInput["transcript"]; readonly parts: readonly (TextPart | FilePart)[] }
 
 const TERMINAL_TOOLS = ["reply_to_customer", "ask_staff", "handoff_to_staff", "request_server_action"] as const;
 const ACTION_KINDS: readonly ServerActionKind[] = ["restart", "start", "stop", "kill", "reinstall", "update_startup_variable",
@@ -49,7 +55,8 @@ export class SupportAgent {
     const timeout = AbortSignal.timeout(this.options.timeoutMs ?? 150_000);
     const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
     const passages = new Map<string, KnowledgePassage>();
-    let first = await this.#attempt(input, signal, passages, undefined);
+    const images = await this.#loadImages(input, signal);
+    let first = await this.#attempt(input, signal, passages, undefined, images);
     let rewrites = 0;
     const transcriptText = input.transcript.map(message => `${message.role}: ${message.content}`).join("\n");
     if (first.decision.type === "reply" && this.options.grounding && POLICY_CLAIM.test(first.decision.text)) {
@@ -58,7 +65,7 @@ export class SupportAgent {
       if (check && !check.supported) {
         rewrites = 1;
         const retry = await this.#attempt(input, signal, passages,
-          `你上一版回覆有沒有依據的內容：${check.issue}\n可以再查一次知識庫。仍找不到依據的說法就刪掉或改成不斷言的說法，其餘有用的內容保留，照樣回覆客戶。只有客戶的核心問題本身就取決於這項公司規定時，才改用 ask_staff。`);
+          `你上一版回覆有沒有依據的內容：${check.issue}\n可以再查一次知識庫。仍找不到依據的說法就刪掉或改成不斷言的說法，其餘有用的內容保留，照樣回覆客戶。只有客戶的核心問題本身就取決於這項公司規定時，才改用 ask_staff。`, images);
         const again = retry.decision.type === "reply" && POLICY_CLAIM.test(retry.decision.text)
           ? await this.options.grounding({ reply: retry.decision.text, passages: [...passages.values()], transcript: transcriptText, signal }).catch(() => ({ supported: false, issue: "無法驗證這段說法的依據" }))
           : null;
@@ -71,7 +78,29 @@ export class SupportAgent {
     return { decision: first.decision, toolCalls: first.toolCalls, passages: [...passages.values()], rewrites };
   }
 
-  async #attempt(input: AgentTurnInput, signal: AbortSignal, passages: Map<string, KnowledgePassage>, correction: string | undefined):
+  /** 下載最近幾則客戶訊息附的圖片，並在逐字稿標上「[附圖 N]」讓模型對得上。 */
+  async #loadImages(input: AgentTurnInput, signal: AbortSignal): Promise<TurnImages> {
+    const wanted = input.transcript.flatMap(message => message.role === "customer" ? (message.images ?? []).map(url => ({ id: message.id, url })) : [])
+      .slice(-MAX_TURN_IMAGES);
+    const loader = this.options.images;
+    const loaded = loader ? await Promise.all(wanted.map(item => loader.load(item.url, signal))) : wanted.map(() => null);
+    const numbers = new Map<string, number>();
+    const parts: (TextPart | FilePart)[] = [];
+    wanted.forEach((item, index) => {
+      const image = loaded[index];
+      if (!image) return;
+      numbers.set(item.url, numbers.size + 1);
+      parts.push({ type: "text", text: `[附圖 ${numbers.size}]` }, { type: "file", mediaType: image.mediaType, data: image.data });
+    });
+    const transcript = input.transcript.map(message => message.images?.length
+      // 超過張數上限或下載失敗的圖片只標示存在。
+      ? { ...message, content: `${message.content}\n${message.images.map(url => numbers.has(url) ? `[附圖 ${numbers.get(url)}]` : "[附圖（未載入）]").join(" ")}` }
+      : message);
+    return { transcript, parts };
+  }
+
+  async #attempt(input: AgentTurnInput, signal: AbortSignal, passages: Map<string, KnowledgePassage>, correction: string | undefined,
+    images: TurnImages = { transcript: input.transcript, parts: [] }):
   Promise<{ decision: AgentDecision; toolCalls: AgentToolCall[] }> {
     const calls: AgentToolCall[] = [];
     let decision: AgentDecision | undefined;
@@ -173,8 +202,11 @@ export class SupportAgent {
       providerOptions: { openai: { store: false } },
       stopWhen: [hasToolCall(...TERMINAL_TOOLS), stepCountIs(this.options.maxSteps ?? 16)]
     });
-    const prompt = buildTurnPrompt(input, this.options.now?.() ?? new Date()) + (correction ? `\n\n<修正要求>\n${correction}\n</修正要求>` : "");
-    const result = await agent.generate({ prompt, abortSignal: signal });
+    const prompt = buildTurnPrompt({ ...input, transcript: images.transcript }, this.options.now?.() ?? new Date())
+      + (correction ? `\n\n<修正要求>\n${correction}\n</修正要求>` : "");
+    const result = images.parts.length
+      ? await agent.generate({ messages: [{ role: "user", content: [{ type: "text", text: prompt }, ...images.parts] }], abortSignal: signal })
+      : await agent.generate({ prompt, abortSignal: signal });
     if (!decision) {
       const text = cleanCustomerText(result.text);
       decision = text

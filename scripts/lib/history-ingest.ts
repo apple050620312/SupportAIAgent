@@ -15,7 +15,12 @@ export interface HistoryTicket {
   readonly createdAt: number | null;
   /** 紀錄中是否有真人客服的發言；沒有就沒有可學的解法。 */
   readonly hasStaff: boolean;
+  /** 依序附在對話中的圖片（data URL），文字中以「[圖片 N]」對應；只有解析時保留圖片才會有。 */
+  readonly images?: readonly string[];
 }
+
+/** 每張客服單最多交給模型看的圖片數。 */
+export const MAX_TICKET_IMAGES = 6;
 
 export interface GoldenItemPrint { readonly id: string; readonly grams: ReadonlySet<string> }
 export interface GoldenExclusion {
@@ -130,10 +135,20 @@ export function parseHistoryLine(line: string): HistoryTicket | null {
 
 /** 把 HTML 匯出的客服單轉成歷史紀錄：bot 訊息（含舊版 AI）一律略過，只保留客戶與真人客服。 */
 export function historyFromTranscript(transcript: ParsedTranscript, staff: ReadonlySet<string>): HistoryTicket | null {
-  const messages = transcript.lines.filter(line => !line.bot).map(line => ({ staff: staff.has(line.authorId) && line.authorId !== transcript.customerId, text: line.text }));
+  const images: string[] = [];
+  const messages = transcript.lines.filter(line => !line.bot).map(line => {
+    // 每則訊息內的圖片編號改成整張客服單的編號；超過上限的圖片不提供給模型。
+    const text = line.images?.length ? line.text.replace(/\[圖片 (\d+)\]/gu, (_match, local: string) => {
+      const image = line.images?.[Number(local) - 1];
+      if (!image || images.length >= MAX_TICKET_IMAGES) return "[圖片（未提供）]";
+      images.push(image);
+      return `[圖片 ${images.length}]`;
+    }) : line.text;
+    return { staff: staff.has(line.authorId) && line.authorId !== transcript.customerId, text };
+  });
   if (!messages.length) return null;
   return { id: transcript.id, category: transcript.category, ...render(messages), createdAt: transcript.createdAt || null,
-    hasStaff: messages.some(message => message.staff) };
+    hasStaff: messages.some(message => message.staff), ...(images.length ? { images } : {}) };
 }
 
 /**

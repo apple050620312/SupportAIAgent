@@ -1,7 +1,7 @@
 import { once } from "node:events";
 import { Client, Events, GatewayIntentBits, Partials } from "discord.js";
 import {
-  CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createAgentModel, createGroundingChecker,
+  CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createAgentModel, createGroundingChecker, discordImageLoader,
   type Embedder, type KnowledgeRetriever
 } from "@support-ai-agent/agent";
 import { AgentStore, type TicketRecord } from "@support-ai-agent/store";
@@ -56,7 +56,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   });
   const coordinator = new TicketCoordinator({
     store, knowledge, learner, log,
-    agent: new SupportAgent({ model, grounding: createGroundingChecker(learningModel) }),
+    agent: new SupportAgent({ model, grounding: createGroundingChecker(learningModel), images: discordImageLoader() }),
     delivery: adapter.delivery(),
     staff: adapter.staffChannel(),
     ...(allowWrites ? { executor: coreActionExecutor(support) } : {}),

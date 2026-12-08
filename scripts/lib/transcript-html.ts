@@ -1,6 +1,7 @@
 /**
  * 解析 Discord HTML 客服單匯出檔（transcripts/transcript-N.html）。
- * 只取文字：圖片（base64）、引用回覆與附件一律移除，bot 訊息另行標記以便排除。
+ * 預設只取文字；指定 images 時保留附件圖片（base64 data URL），文字中以「[圖片 N]」標示位置。
+ * 引用回覆與其他附件一律移除，bot 訊息另行標記以便排除。
  */
 
 export interface TranscriptLine {
@@ -8,6 +9,8 @@ export interface TranscriptLine {
   readonly bot: boolean;
   readonly at: number;
   readonly text: string;
+  /** 這則訊息附的圖片（data URL）；只有解析時指定 images 才會有。 */
+  readonly images?: readonly string[];
 }
 
 export interface ParsedTranscript {
@@ -56,19 +59,39 @@ function profilesOf(html: string): Record<string, Profile> {
   return {};
 }
 
-function messageText(inner: string): string {
+const IMAGE_TOKEN = /__IMG_(\d+)__/gu;
+
+function messageText(inner: string, kept: readonly string[], collected: string[] | null): string {
   return decodeEntities(inner
     .replace(/<discord-reply[\s\S]*?<\/discord-reply>/gu, "")
     .replace(/<discord-embed[\s\S]*?<\/discord-embed>/gu, "")
-    .replace(/<discord-attachments[\s\S]*?<\/discord-attachments>/gu, " [附件] ")
+    .replace(/<discord-attachments[\s\S]*?<\/discord-attachments>/gu, block => {
+      if (!collected) return " [附件] ";
+      const markers: string[] = [];
+      for (const match of block.matchAll(IMAGE_TOKEN)) {
+        const image = kept[Number(match[1])];
+        if (!image) continue;
+        collected.push(image);
+        markers.push(`[圖片 ${collected.length}]`);
+      }
+      return markers.length ? ` ${markers.join(" ")} ` : " [附件] ";
+    })
     .replace(/<discord-action-row[\s\S]*?<\/discord-action-row>/gu, "")
     .replace(/<br\s*\/?>/gu, "\n")
     .replace(/<[^>]+>/gu, ""))
     .replace(/[ \t]+/gu, " ").replace(/\n{3,}/gu, "\n\n").trim();
 }
 
-/** 移除內嵌的 base64 資料（逐段掃描；在數十 MB 的字串上用正規表示式會堆疊溢位）。 */
-export function stripBase64(source: string): string {
+/** 可以交給模型看的圖片格式與大小（base64 字元數）。 */
+const IMAGE_MIME = /^data:image\/(?:png|jpe?g|webp|gif);base64,$/u;
+const IMAGE_MIN = 2_000;
+const IMAGE_MAX = 4_000_000;
+
+/**
+ * 移除內嵌的 base64 資料（逐段掃描；在數十 MB 的字串上用正規表示式會堆疊溢位）。
+ * 提供 keep 時，大小適中的圖片改成「__IMG_n__」記號並存進 keep。
+ */
+export function stripBase64(source: string, keep?: string[]): string {
   const parts: string[] = [];
   let position = 0;
   for (;;) {
@@ -79,15 +102,21 @@ export function stripBase64(source: string): string {
     let end = marker + 8;
     while (end < source.length && /[A-Za-z0-9+/=]/u.test(source[end] ?? "")) end++;
     parts.push(source.slice(position, start));
+    const size = end - marker - 8;
+    if (keep && IMAGE_MIME.test(source.slice(start, marker + 8)) && size >= IMAGE_MIN && size <= IMAGE_MAX) {
+      parts.push(`__IMG_${keep.length}__`);
+      keep.push(source.slice(start, end));
+    }
     position = end;
   }
   parts.push(source.slice(position));
   return parts.join("");
 }
 
-export function parseTranscriptHtml(id: string, source: string): ParsedTranscript | null {
+export function parseTranscriptHtml(id: string, source: string, options: { images?: boolean } = {}): ParsedTranscript | null {
   // 先移除內嵌圖片，避免在數十 MB 的 base64 上跑正規表示式。
-  const html = stripBase64(source);
+  const kept: string[] = [];
+  const html = stripBase64(source, options.images ? kept : undefined);
   const profiles = profilesOf(html);
   const lines: TranscriptLine[] = [];
   let category: string | null = null;
@@ -105,8 +134,9 @@ export function parseTranscriptHtml(id: string, source: string): ParsedTranscrip
       const mention = /<discord-mention type="user">([^<]+)<\/discord-mention>/u.exec(inner)?.[1];
       if (mention) mentioned = decodeEntities(mention);
     }
-    const text = messageText(inner);
-    if (text) lines.push({ authorId, bot, at: Number.isFinite(at) ? at : 0, text });
+    const images: string[] | null = options.images ? [] : null;
+    const text = messageText(inner, kept, images);
+    if (text) lines.push({ authorId, bot, at: Number.isFinite(at) ? at : 0, text, ...(images?.length ? { images } : {}) });
   }
   if (!lines.length) return null;
   const byName = mentioned ? Object.entries(profiles).find(([, profile]) => !profile.bot && profile.author === mentioned)?.[0] : undefined;

@@ -1,10 +1,10 @@
 import { ChannelType, Events, type Client, type Message, type TextChannel } from "discord.js";
 import type { LanguageModel } from "ai";
-import { SupportAgent, createGroundingChecker, type KnowledgeRetriever, type Learner } from "@support-ai-agent/agent";
+import { SupportAgent, createGroundingChecker, discordImageLoader, type KnowledgeRetriever, type Learner } from "@support-ai-agent/agent";
 import { isCanonicalDiscordSnowflake } from "@support-ai-agent/contracts";
 import type { AgentStore, TicketRecord, TranscriptMessage } from "@support-ai-agent/store";
 import type { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
-import type { DiscordAgentAdapter } from "./discord-agent.js";
+import { imageUrls, type DiscordAgentAdapter } from "./discord-agent.js";
 import { V2, messageText, plainTexts } from "./discord-ui.js";
 
 const HOSTING_TERMS = /伺服器|面板|帳單|付款|續費|續約|退款|SFTP|模組|插件|外掛|連線|連不上|錯誤|版本|備份|還原|重啟|開服|延遲|掉線|崩潰|當機|白名單|客服|開單|綁定|帳號|登入|密碼|網域|DNS|IP|端口|port|檔案|上傳|安裝|設定|資料庫|方案|升級|折扣|優惠|server|panel|invoice|billing|sftp|mod|plugin|connect|error|version|backup|restart|lag|crash|ticket|account|domain|upload|install|refund/iu;
@@ -46,7 +46,7 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
     else deps.log({ event: "public_channel_unavailable", channelId: id });
   }
   if (!channels.size) return undefined;
-  const agent = new SupportAgent({ model: deps.model, grounding: createGroundingChecker(deps.model), maxSteps: 8, timeoutMs: 90_000 });
+  const agent = new SupportAgent({ model: deps.model, grounding: createGroundingChecker(deps.model), maxSteps: 8, timeoutMs: 90_000, images: discordImageLoader() });
   const lastCasual = new Map<string, number>();
   const busy = new Set<string>();
   const random = deps.random ?? Math.random;
@@ -58,6 +58,8 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
       id: item.id, channelId: item.channelId, authorId: item.author.id, createdAt: item.createdTimestamp, delivered: true,
       // 其他成員的發言一律標為客戶端的不可信內容，絕不當作系統事件。
       role: item.author.id === client.user.id ? "agent" : "customer",
+      // 只看提問者本人附的圖片；其他成員的圖片不交給模型。
+      ...(item.author.id === message.author.id && imageUrls(item).length ? { images: imageUrls(item) } : {}),
       content: item.author.id === client.user.id || item.author.id === message.author.id ? messageText(item).slice(0, 1_500)
         : `［其他成員 ${item.member?.displayName ?? item.author.username} 的發言，僅供理解上下文］${messageText(item).slice(0, 600)}`
     }));
