@@ -423,6 +423,11 @@ export class AgentStore {
     return (rows as Row[]).map(knowledgeFrom);
   }
 
+  /** 生效或待批准、還沒有嵌入向量的知識（補建向量用）。 */
+  knowledgeWithoutEmbedding(): KnowledgeEntry[] {
+    return (this.#db.prepare("SELECT * FROM knowledge WHERE embedding IS NULL AND status IN ('active', 'pending_owner') ORDER BY created_at").all() as Row[]).map(knowledgeFrom);
+  }
+
   setKnowledgeEmbedding(id: string, embedding: readonly number[]): void {
     this.#db.prepare("UPDATE knowledge SET embedding = ? WHERE id = ?").run(JSON.stringify(embedding), id);
   }
