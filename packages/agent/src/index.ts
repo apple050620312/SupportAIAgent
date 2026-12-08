@@ -9,3 +9,5 @@ export { MAX_TURN_IMAGES, dataUrlPart, discordImageLoader, isAllowedImageUrl, ty
 export { createAgentModel, liveProvider, reasoningMiddleware, resolveModelConfig } from "./model.js";
 export { ACTIONS, ACTION_KINDS, actionLabel, actionSpec, isActionKind, isStaffAction, type ActionSpec, type ServerActionKind } from "./actions.js";
 export { createActionReviewer, type ActionReviewer, type ActionReviewInput } from "./reviewer.js";
+export { NEAR_SIMILARITY, createKnowledgeJudge, isStaleSensitive, nearestKnowledge, proposeRetire, reconcileNewKnowledge, similarity,
+  type HygieneOutcome, type KnowledgeJudge, type KnowledgeRelation, type KnowledgeVerdict } from "./hygiene.js";

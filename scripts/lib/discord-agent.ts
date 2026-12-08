@@ -424,7 +424,8 @@ export class DiscordAgentAdapter {
         const metrics = this.store.metrics(Date.now() - days * 86_400_000);
         const rate = (part: number, whole: number) => whole ? `${Math.round(part / whole * 100)}%` : "—";
         return reply({ accent: ACCENT.info, header: `📊 **最近 ${days} 天**`, body: [
-          `客服單：開 ${metrics.ticketsOpened}、結 ${metrics.ticketsClosed}，其中 AI 獨立完成 ${metrics.closedWithoutHuman}（${rate(metrics.closedWithoutHuman, metrics.ticketsClosed)}，目標 80%）`,
+          `客服單：開 ${metrics.ticketsOpened}、結 ${metrics.ticketsClosed}，其中沒有真人接手 ${metrics.closedWithoutHuman}（${rate(metrics.closedWithoutHuman, metrics.ticketsClosed)}，目標 80%）`,
+          `└ AI 完全自己處理 ${metrics.closedAiOnly}（${rate(metrics.closedAiOnly, metrics.ticketsClosed)}）、AI 問過真人後處理 ${metrics.closedStaffAssisted}（${rate(metrics.closedStaffAssisted, metrics.ticketsClosed)}）、真人接手 ${metrics.closedHumanTakeover}（${rate(metrics.closedHumanTakeover, metrics.ticketsClosed)}）`,
           `AI 回覆 ${metrics.replies}、問真人 ${metrics.askStaff}、轉人工 ${metrics.handoffs}`,
           `測試模式評分：👍 ${metrics.feedbackGood}、👎 ${metrics.feedbackBad}（好評率 ${rate(metrics.feedbackGood, metrics.feedbackGood + metrics.feedbackBad)}）`,
           `學到 ${metrics.learned} 筆知識，撤銷 ${metrics.revoked} 筆；目前生效 ${this.store.activeKnowledge().length} 筆`

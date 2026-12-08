@@ -4,6 +4,7 @@ import type { AgentStore, KnowledgeEntry, KnowledgeKind, KnowledgeSource, RelayR
 import type { Learner } from "./coordinator.js";
 import { renderTranscript } from "./prompt.js";
 import { knowledgeText, type Embedder } from "./retrieval.js";
+import { reconcileNewKnowledge, type KnowledgeJudge } from "./hygiene.js";
 
 interface Extraction {
   learn: boolean;
@@ -65,6 +66,8 @@ export interface KnowledgeLearnerOptions {
   readonly embedder?: Embedder;
   /** 新知識生效（或待批准）時通知管理頻道；回傳通知訊息 ID。 */
   readonly notify?: (entry: KnowledgeEntry) => Promise<string | undefined>;
+  /** 比較新舊知識是否重複或矛盾（知識整理）；未提供時不檢查。 */
+  readonly judge?: KnowledgeJudge;
 }
 
 /** 自動學習（ADR 0011）：一般知識立即生效、敏感知識待擁有者批准，每筆都通知管理頻道並可撤銷。 */
@@ -104,6 +107,11 @@ export class KnowledgeLearner implements Learner {
       if (vector) this.options.store.setKnowledgeEmbedding(entry.id, vector);
     }
     this.options.store.logEvent("learned", null, { knowledgeId: entry.id, source, status: entry.status });
+    if (this.options.judge) {
+      const outcome = await reconcileNewKnowledge(this.options.store, this.options.judge, this.options.store.getKnowledge(entry.id) ?? entry).catch(() => null);
+      // 重複或已有較新說法時這筆不生效，也不打擾管理頻道。
+      if (outcome?.type === "dropped_duplicate" || (outcome?.type === "superseded" && outcome.old === entry.id)) return this.options.store.getKnowledge(entry.id);
+    }
     if (this.options.notify) {
       const messageId = await this.options.notify(entry).catch(() => undefined);
       if (messageId) this.options.store.setKnowledgeNotifyMessage(entry.id, messageId);

@@ -24,7 +24,8 @@
     "characterize:get-client-id": "node --env-file-if-exists=.env.characterization --import tsx scripts/characterize-get-client-id.ts",
     "knowledge:check": "corepack pnpm build && node --env-file-if-exists=.env.ticket-support --import tsx scripts/check-support-knowledge.ts",
     "dev": "corepack pnpm --filter @support-ai-agent/support-core dev",
-    "start": "corepack pnpm --filter @support-ai-agent/support-core start"
+    "start": "corepack pnpm --filter @support-ai-agent/support-core start",
+    "hygiene:knowledge": "corepack pnpm build && node --import tsx scripts/hygiene-knowledge.ts"
   },
   "devDependencies": {
     "@eslint/js": "^9.36.0",

@@ -132,7 +132,14 @@ export type AgentEventType =
 export interface AgentMetrics {
   readonly ticketsOpened: number;
   readonly ticketsClosed: number;
+  /** 沒有真人接手的結案數（= closedAiOnly + closedStaffAssisted）。 */
   readonly closedWithoutHuman: number;
+  /** AI 完全自己處理：沒問真人、沒人接手。 */
+  readonly closedAiOnly: number;
+  /** AI 問過真人、由 AI 轉述處理（橋樑模式），沒人接手。 */
+  readonly closedStaffAssisted: number;
+  /** 真人接手過的結案數。 */
+  readonly closedHumanTakeover: number;
   readonly replies: number;
   readonly handoffs: number;
   readonly askStaff: number;
@@ -571,11 +578,17 @@ export class AgentStore {
   /** since 之後的彙總指標。closedWithoutHuman 是 80% 目標的主要量測。 */
   metrics(since: number): AgentMetrics {
     const count = (type: AgentEventType) => num(this.#db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = ? AND at >= ?").get(type, since) as Row, "n");
-    const closedWithoutHuman = num(this.#db.prepare(`SELECT COUNT(*) AS n FROM events e WHERE e.type = 'ticket_closed' AND e.at >= ?
-      AND NOT EXISTS (SELECT 1 FROM events h WHERE h.channel_id = e.channel_id AND h.type IN ('handoff', 'human_takeover'))`).get(since) as Row, "n");
+    const closed = (condition: string) => num(this.#db.prepare(`SELECT COUNT(*) AS n FROM events e WHERE e.type = 'ticket_closed' AND e.at >= ? AND ${condition}`).get(since) as Row, "n");
+    const had = (types: string) => `EXISTS (SELECT 1 FROM events h WHERE h.channel_id = e.channel_id AND h.type IN (${types}))`;
+    const takeover = had("'handoff', 'human_takeover'");
+    const askedStaff = had("'ask_staff'");
+    const closedHumanTakeover = closed(takeover);
+    const closedStaffAssisted = closed(`NOT ${takeover} AND ${askedStaff}`);
+    const closedAiOnly = closed(`NOT ${takeover} AND NOT ${askedStaff}`);
+    const closedWithoutHuman = closedAiOnly + closedStaffAssisted;
     const rating = (value: FeedbackRating) => num(this.#db.prepare("SELECT COUNT(*) AS n FROM feedback WHERE rating = ? AND created_at >= ?").get(value, since) as Row, "n");
     return {
-      ticketsOpened: count("ticket_opened"), ticketsClosed: count("ticket_closed"), closedWithoutHuman,
+      ticketsOpened: count("ticket_opened"), ticketsClosed: count("ticket_closed"), closedWithoutHuman, closedAiOnly, closedStaffAssisted, closedHumanTakeover,
       replies: count("reply"), handoffs: count("handoff"), askStaff: count("ask_staff"),
       feedbackGood: rating("good"), feedbackBad: rating("bad"), learned: count("learned"), revoked: count("knowledge_revoked")
     };

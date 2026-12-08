@@ -45,9 +45,17 @@ export function knowledgeText(entry: Pick<KnowledgeEntry, "title" | "body" | "ta
   return `${entry.title}\n${entry.tags.join(" ")}\n${entry.body}`;
 }
 
-function passageFrom(entry: KnowledgeEntry, score: number): KnowledgePassage {
+/** 價格、退款、政策等敏感知識超過一年會提醒可能過時。 */
+const STALE_SENSITIVE_MS = 365 * 86_400_000;
+/** 檢索結果之間相似度達到這個值視為同一件事，只留較新的。 */
+const SAME_SIMILARITY = 0.93;
+
+function passageFrom(entry: KnowledgeEntry, score: number, now = Date.now()): KnowledgePassage {
+  const stale = entry.sensitive && now - entry.createdAt > STALE_SENSITIVE_MS;
   return {
-    id: "", origin: entry.kind === "case" ? "case" : "learned", title: entry.title, text: entry.body, ref: `learned:${entry.id}`,
+    id: "", origin: entry.kind === "case" ? "case" : "learned", title: entry.title, ref: `learned:${entry.id}`,
+    text: stale ? `（注意：這是超過一年前的價格或政策，可能已變動；回答前先查官網或問真人確認，不要直接報價）
+${entry.body}` : entry.body,
     // 以知識成立的時間為準（歷史客服單為原日期）；批准時間不代表規定是新的。
     date: new Date(entry.createdAt).toISOString().slice(0, 10), score
   };
@@ -73,7 +81,16 @@ export class LearnedKnowledgeRetriever implements KnowledgeRetriever {
       const score = (semantic ?? lexical) + entry.createdAt / 1e15;
       return { entry, score, passes };
     }).filter(item => item.passes).sort((left, right) => right.score - left.score);
-    return scored.slice(0, limit).map(({ entry, score }) => passageFrom(entry, score));
+    // 同一件事的多筆知識只留最新的一筆，避免舊說法和新說法同時出現。
+    const kept: KnowledgeEntry[] = [];
+    for (const { entry } of scored) {
+      if (kept.length >= limit) break;
+      const twin = kept.findIndex(other => entry.embedding && other.embedding && cosine(entry.embedding, other.embedding) >= SAME_SIMILARITY);
+      if (twin < 0) kept.push(entry);
+      else if (entry.createdAt > kept[twin]!.createdAt) kept[twin] = entry;
+    }
+    const scores = new Map(scored.map(item => [item.entry.id, item.score]));
+    return kept.map(entry => passageFrom(entry, scores.get(entry.id) ?? 0));
   }
 }
 

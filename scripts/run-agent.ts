@@ -1,7 +1,7 @@
 import { once } from "node:events";
 import { Client, Events, GatewayIntentBits, Partials } from "discord.js";
 import {
-  CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createActionReviewer, createAgentModel, createGroundingChecker, discordImageLoader,
+  CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createActionReviewer, createAgentModel, createKnowledgeJudge, createGroundingChecker, discordImageLoader,
   type Embedder, type KnowledgeRetriever
 } from "@support-ai-agent/agent";
 import { AgentStore, type TicketRecord } from "@support-ai-agent/store";
@@ -46,7 +46,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   client.on(Events.Error, error => log({ event: "gateway_error", error: error.message }));
 
 
-  const learner: KnowledgeLearner = new KnowledgeLearner({ store, model: learningModel, ...(embedder ? { embedder } : {}),
+  const learner: KnowledgeLearner = new KnowledgeLearner({ store, model: learningModel, ...(embedder ? { embedder } : {}), judge: createKnowledgeJudge(learningModel),
     notify: (entry): Promise<string | undefined> => adapter.notifyLearned(entry) });
   const adapter: DiscordAgentAdapter = new DiscordAgentAdapter(client, config, store, log, async (text, userId) => {
     const extraction = await learner.extract(text, "客服人員直接教 AI 的規定或做法。整理成一筆知識（通常是 fact）。");

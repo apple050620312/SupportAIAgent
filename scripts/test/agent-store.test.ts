@@ -89,8 +89,10 @@ describe("AgentStore 指標", () => {
     db.logEvent("ticket_closed", "auto");
     db.logEvent("handoff", "manual");
     db.logEvent("ticket_closed", "manual");
+    db.logEvent("ask_staff", "bridged");
+    db.logEvent("ticket_closed", "bridged");
     db.addFeedback({ channelId: "auto", messageId: "a1", rating: "good", reason: null, correction: null, staffId: "s" });
     expect(db.addFeedback({ channelId: "auto", messageId: "a1", rating: "bad", reason: null, correction: null, staffId: "s" })).toBeNull();
-    expect(db.metrics(0)).toMatchObject({ ticketsClosed: 2, closedWithoutHuman: 1, handoffs: 1, feedbackGood: 1 });
+    expect(db.metrics(0)).toMatchObject({ ticketsClosed: 3, closedWithoutHuman: 2, closedAiOnly: 1, closedStaffAssisted: 1, closedHumanTakeover: 1, handoffs: 1, feedbackGood: 1 });
   });
 });

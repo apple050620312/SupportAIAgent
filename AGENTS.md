@@ -28,6 +28,7 @@ Business logic must depend on domain ports, never directly on provider HTTP clie
 - `pnpm ingest:history --history <categorised.jsonl>`（歷史客服單學習，自動排除黃金測試集）
 - `pnpm embed:knowledge`（替沒有嵌入向量的知識補建向量）；文件索引用 `node --env-file=.env.agent --import tsx scripts/build-kb-index.ts` 重建
 - `pnpm review:knowledge`（擁有者在本機網頁批次審核待批准知識；只聽 127.0.0.1，遠端請用 SSH 通道）
+- `pnpm hygiene:knowledge [--dry-run] [--limit N]`（整理生效知識：相似知識交給模型判斷重複或矛盾，以較新的為準；一般知識直接下架並把名單寫到 `.agent-data/hygiene-revoked-*.json`，敏感或擁有者教的改成建議下架待審核。新學到的知識也會即時做同樣檢查；檢索時同一件事只回傳最新一筆，超過一年的價格／政策附上「可能已變動」提醒）
 - `pnpm reextract:images --transcripts transcripts`（看圖重新擷取含圖片的歷史客服單，結果全部待擁有者審核；批准新版才取代舊版）
 
 Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and commits. After every change, run tests and typecheck; run lint for source or configuration changes.
@@ -47,7 +48,7 @@ Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and comm
 - 操作授權：每張單第一次要查看或操作伺服器前，貼出免責聲明（沿用 PteroAI 文字）讓客戶選 Read Only／Ask for approval／Approve for me／不同意（`ag:perm` 按鈕，存於 `tickets.permission_mode`）。唯讀只查；每次詢問由 AI 用白話問客戶（可按鈕或文字同意，文字需引用客戶原話）；交給 AI 審核由審核模型（`REVIEW_MODEL_ID`→`JUDGE_MODEL_ID`→學習模型）決定。客戶可在對話中明確改授權（`set_permission_mode` 需引用原話）。重灌、審核訂單（WHMCS AcceptOrder）一律需客服在管理頻道核准。工具涵蓋 Pterodactyl client API 幾乎所有操作（指令、檔案、備份、資料庫、排程、網路、子使用者、修復卡住安裝）與 WHMCS 一般讀取（`queryAccount`），每筆都在 Support Core 核對歸屬。測試模式只模擬；實際寫入還需 `AGENT_ALLOW_SERVER_ACTIONS=true` 且為 live。啟動時記錄 `whmcs_permissions` 列出 API 角色缺哪些動作。帳務寫入尚未實作。
 - 學習：問真人的回答、👎 修正、有真人參與的結案客服單、`/ai 教ai新規則`、歷史客服單都會擷取成知識，自動生效並在管理頻道通知（可撤銷）。涉及價格、退款、政策的進入 `pending_owner`，只有擁有者可批准、拒絕或恢復。
 - 介面：一律用斜線指令（`/ai 客服指標｜待批准知識｜查看知識｜撤銷知識｜教ai新規則｜交還給ai`；基本名稱為英文 stats／pending／knowledge／revoke／teach／return，繁中用戶端顯示中文名稱，名稱不可只有一個字）與 Discord Components V2，不使用文字指令、content 或 embeds（`scripts/lib/discord-ui.ts`）。bot 邀請需含 `applications.commands` 範圍。
-- 指標：`/ai 客服指標 [統計天數]` 顯示 AI 獨立結案率（目標 80%）、評分好評率、學習與撤銷數。
+- 指標：`/ai 客服指標 [統計天數]` 顯示沒有真人接手的結案率（目標 80%），並拆成「AI 完全自己處理」「AI 問過真人後處理」「真人接手」三類、評分好評率、學習與撤銷數。
 
 ### 規則
 
