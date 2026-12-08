@@ -12,7 +12,7 @@
  * 有指定黃金測試集時一併排除；指定了卻讀不到、或比對到的題目明顯不足時拒絕執行。
  * 原始資料不進 repo；送給模型前先移除個資。
  */
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -32,7 +32,7 @@ const { values: args } = parseArgs({ options: {
   history: { type: "string" }, transcripts: { type: "string" }, golden: { type: "string" }, limit: { type: "string" },
   "staff-ids": { type: "string" }, "min-staff-tickets": { type: "string" }, "exclude-window": { type: "string" },
   holdout: { type: "string" }, concurrency: { type: "string" }, "holdout-only": { type: "boolean" }, "dry-run": { type: "boolean" },
-  "no-images": { type: "boolean" }
+  "no-images": { type: "boolean" }, "resume-from": { type: "string" }
 } });
 if (!args.history === !args.transcripts) {
   throw new Error("用法：pnpm ingest:history (--transcripts <資料夾> | --history <categorised.jsonl>) [--dry-run] [--limit N]");
@@ -130,6 +130,16 @@ const counts = { learned: 0, pending: 0, skipped: 0, failed: 0, images: 0 };
 const imageModelId = process.env.IMAGE_MODEL_ID || process.env.LEARNING_MODEL_ID;
 const imageDescriber = createImageDescriber(imageModelId ? createAgentModel(process.env, { modelId: imageModelId }) : createAgentModel(process.env), store, "learning");
 const imageLoader = withDataUrls();
+// 已處理過的客服單（含模型判斷不學的）記在 ingest-processed.txt，中斷後重跑不會再送一次模型。
+// --resume-from N：舊版沒有這份紀錄時，把前 N 張視為已處理（例如中斷前的進度）。
+const processedPath = resolve(dirname(resolve(process.env.AGENT_DB_PATH || ".agent-data/agent.db")), "ingest-processed.txt");
+const processed = new Set((await readFile(processedPath, "utf8").catch(() => "")).split(/\r?\n/u).filter(Boolean));
+const resumeFrom = Math.min(candidates.length, Math.max(0, Number.parseInt(args["resume-from"] ?? "0", 10) || 0));
+const assumed = candidates.slice(0, resumeFrom).map(ticket => ticket.id).filter(id => !processed.has(id));
+if (assumed.length) {
+  await appendFile(processedPath, assumed.map(id => `${id}\n`).join(""));
+  for (const id of assumed) processed.add(id);
+}
 let done = 0;
 let next = 0;
 // 同時送出的模型請求數（--concurrency 或 AGENT_CONCURRENCY，預設 5）：看圖與擷取知識合計不超過這個數；每張客服單的來源不同，並行寫入不會衝突。
@@ -155,7 +165,7 @@ await Promise.all(Array.from({ length: concurrency }, async () => {
     const ticket = candidates[next++];
     if (!ticket) break;
     // 失敗時重試幾次：供應商偶爾會有暫時性錯誤。
-    if (store.hasKnowledgeSource("history", ticket.id)) { counts.skipped++; done++; continue; }
+    if (processed.has(ticket.id) || store.hasKnowledgeSource("history", ticket.id)) { counts.skipped++; done++; continue; }
     // 處理到這張時才帶圖重新解析（全部一起帶圖解析太耗記憶體），每張圖先由看圖模型寫成文字說明（不限張數，依內容快取）。
     let full: HistoryTicket = ticket;
     if (args.transcripts && !args["no-images"] && staffIds) {
@@ -174,6 +184,7 @@ await Promise.all(Array.from({ length: concurrency }, async () => {
       entry = await throttle(() => learner.fromHistoricalTicket(full.id, full.category, scrubPersonalData(full.text), AbortSignal.timeout(180_000), full.createdAt,
         full.service ?? null)).catch(() => undefined);
     }
+    if (entry !== undefined) await appendFile(processedPath, `${ticket.id}\n`);
     if (entry === undefined) counts.failed++;
     else if (entry === null) counts.skipped++;
     else if (entry.status === "active") counts.learned++;
