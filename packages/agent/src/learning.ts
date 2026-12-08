@@ -116,7 +116,8 @@ export class KnowledgeLearner implements Learner {
     const extraction = await this.extract(
       `客服單分類：${ticket.categoryLabel ?? "未知"}\nAI 客服的問題：${relay.question}\n當時的對話摘錄：\n${relay.context}\n\n真人客服的回答：\n${relay.answer}`,
       "AI 客服不知道答案而詢問真人客服。從真人客服的回答整理出一般化的知識（通常是 fact）。");
-    return extraction ? this.save(extraction, "staff_answer", relay.id) : null;
+    // 提問後有補充資料（多半來自客戶）時，真人回答的對象可能不是最終版本的問題；學到的內容交給擁有者審核，不直接生效。
+    return extraction ? this.save(extraction, "staff_answer", relay.id, undefined, relay.supplements.length ? {} : null) : null;
   }
 
   async fromCorrection(ticket: TicketRecord, input: { messageId: string; agentMessage: string; correction: string; reason: string | null; transcript: readonly TranscriptMessage[] }):

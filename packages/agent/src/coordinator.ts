@@ -30,6 +30,10 @@ const REMIND_AFTER_MINUTES = { normal: [15, 60, 180], urgent: [5, 15, 30] } as c
 const MAX_REMINDERS = 6;
 /** 第幾次提醒時順便告訴客戶還在確認中。 */
 const CUSTOMER_UPDATE_AT_REMINDER = 2;
+/** 問題連同後來的補充資料（給代理看的完整脈絡）。 */
+function withSupplements(relay: RelayRecord): string {
+  return relay.supplements.length ? `${relay.question}\n${relay.supplements.map(text => `補充：${text}`).join("\n")}` : relay.question;
+}
 const WAITING_NOTICE = "還在跟同事確認中，有結果會第一時間在這裡回覆你，謝謝你耐心等候。";
 
 export interface ActionExecutor {
@@ -204,7 +208,7 @@ export class TicketCoordinator {
       if (ticket.state === "WAITING_STAFF" && !this.deps.store.openRelays(relay.channelId).length) {
         this.deps.store.updateTicket(relay.channelId, { state: "AI_ACTIVE" }, ticket.revision);
       }
-      const reply = await this.#runTurn(relay.channelId, { staffAnswer: { question: answered.question, answer: answered.answer!, scope } });
+      const reply = await this.#runTurn(relay.channelId, { staffAnswer: { question: withSupplements(answered), answer: answered.answer!, scope } });
       const current = this.deps.store.getTicket(relay.channelId);
       if (reply && current) await this.deps.staff.relayReplied?.(current, answered, reply).catch(() => undefined);
     }).then(() => answered);
@@ -385,7 +389,7 @@ export class TicketCoordinator {
     if (!ticket || !ACTIVE_STATES.has(ticket.state)) return null;
     const transcript = this.deps.store.transcript(channelId);
     if (!extra.staffAnswer && !extra.systemNote && transcript.at(-1)?.role !== "customer") return null;
-    const pendingQuestions = this.deps.store.openRelays(channelId).map(relay => relay.question);
+    const pendingQuestions = this.deps.store.openRelays(channelId).map(withSupplements);
     if (ticket.mode === "live") void this.deps.delivery.showTyping?.(ticket).catch(() => undefined);
     let account: Awaited<ReturnType<CoordinatorDependencies["tools"]>>;
     try { account = await this.deps.tools(ticket); }

@@ -238,7 +238,8 @@ describe("TicketCoordinator", () => {
     expect(promptOf(h.mock, 1)).toContain("還在等真人回答的問題");
     const open = h.store.openRelays("c1");
     expect(open).toHaveLength(1);
-    expect(open[0]!.question).toContain("補充：客戶補充：是生存服那台");
+    expect(open[0]!.question).toBe("客戶要延長到期日三天");
+    expect(open[0]!.supplements).toEqual(["客戶補充：是生存服那台"]);
   });
 
   it("只適用這次的回答不學習；回覆後讓回答的人看到實際內容，可修正並向客戶更正", async () => {
@@ -371,7 +372,7 @@ describe("學習與檢索", () => {
   }
   const ticket = { channelId: "c1", categoryLabel: "帳務" } as TicketRecord;
   const relay = { id: "r1", channelId: "c1", question: "付款後多久開通？", context: "", status: "answered" as const, answer: "約五分鐘",
-    answeredBy: "s", managementMessageId: null, createdAt: 0, answeredAt: 0, urgent: false, reminders: 0, remindedAt: null, scope: "general" as const };
+    answeredBy: "s", managementMessageId: null, createdAt: 0, answeredAt: 0, urgent: false, reminders: 0, remindedAt: null, scope: "general" as const, supplements: [] as string[] };
 
   it("一般知識立即生效並通知，可被檢索；撤銷後檢索不到", async () => {
     const { store, learner, notified } = learnerWith({ learn: true, kind: "fact", title: "付款後開通時間",
@@ -385,6 +386,11 @@ describe("學習與檢索", () => {
     store.decideKnowledge(entry!.id, ["active"], "revoked", "owner");
     expect(await retriever.search("我付款了怎麼還沒開通", 3)).toEqual([]);
     expect(await learner.fromStaffAnswer(ticket, relay)).toBeNull();
+  });
+
+  it("提問後有補充資料時，學到的知識交給擁有者審核", async () => {
+    const { learner } = learnerWith({ learn: true, kind: "fact", title: "開通時間", body: "約 5 分鐘", tags: [], sensitive: false });
+    expect((await learner.fromStaffAnswer(ticket, { ...relay, supplements: ["客戶補充：其實是年繳方案"] }))?.status).toBe("pending_owner");
   });
 
   it("敏感知識待擁有者批准，不會被檢索", async () => {

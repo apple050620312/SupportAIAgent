@@ -57,6 +57,8 @@ export interface RelayRecord {
   readonly remindedAt: number | null;
   /** 真人標示回答的適用範圍：general 可學習；once 只適用這次，不學習。 */
   readonly scope: "general" | "once" | null;
+  /** 提問後的補充資料（多半來自客戶）；不改動 question，避免真人看到的問題與記錄不一致。 */
+  readonly supplements: readonly string[];
 }
 
 export type ActionRisk = "low" | "high";
@@ -149,7 +151,7 @@ CREATE TABLE IF NOT EXISTS relays (
   id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, question TEXT NOT NULL, context TEXT NOT NULL,
   status TEXT NOT NULL, answer TEXT, answered_by TEXT, management_message_id TEXT,
   created_at INTEGER NOT NULL, answered_at INTEGER,
-  urgent INTEGER NOT NULL DEFAULT 0, reminders INTEGER NOT NULL DEFAULT 0, reminded_at INTEGER, scope TEXT
+  urgent INTEGER NOT NULL DEFAULT 0, reminders INTEGER NOT NULL DEFAULT 0, reminded_at INTEGER, scope TEXT, supplements TEXT
 );
 CREATE INDEX IF NOT EXISTS relays_channel ON relays(channel_id, status);
 CREATE TABLE IF NOT EXISTS actions (
@@ -210,7 +212,8 @@ function relayFrom(row: Row): RelayRecord {
     status: str(row, "status") as RelayStatus, answer: optStr(row, "answer"), answeredBy: optStr(row, "answered_by"),
     managementMessageId: optStr(row, "management_message_id"), createdAt: num(row, "created_at"), answeredAt: optNum(row, "answered_at"),
     urgent: num(row, "urgent") === 1, reminders: num(row, "reminders"), remindedAt: optNum(row, "reminded_at"),
-    scope: (optStr(row, "scope") as RelayRecord["scope"]) ?? null
+    scope: (optStr(row, "scope") as RelayRecord["scope"]) ?? null,
+    supplements: typeof row.supplements === "string" ? JSON.parse(row.supplements) as string[] : []
   };
 }
 function actionFrom(row: Row): ActionRecord {
@@ -274,6 +277,7 @@ export class AgentStore {
       this.#db.exec(`ALTER TABLE relays ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0; ALTER TABLE relays ADD COLUMN reminders INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE relays ADD COLUMN reminded_at INTEGER; ALTER TABLE relays ADD COLUMN scope TEXT`);
     }
+    if (!relayColumns.includes("supplements")) this.#db.exec("ALTER TABLE relays ADD COLUMN supplements TEXT");
     if (!knowledgeColumns.includes("replaces")) this.#db.exec("ALTER TABLE knowledge ADD COLUMN replaces TEXT; ALTER TABLE knowledge ADD COLUMN retire INTEGER NOT NULL DEFAULT 0");
     this.#now = options.now ?? Date.now;
   }
@@ -364,9 +368,14 @@ export class AgentStore {
 
   /** 尚未回答的問題補充資料（客戶後來提供的內容）；變成緊急時一併標記。 */
   supplementRelay(id: string, supplement: string, options: { urgent?: boolean } = {}): RelayRecord | null {
-    const result = this.#db.prepare(`UPDATE relays SET question = substr(question || char(10) || char(10) || '補充：' || ?, 1, 6000),
-      urgent = max(urgent, ?) WHERE id = ? AND status = 'open'`).run(supplement, options.urgent ? 1 : 0, id);
-    return result.changes ? this.getRelay(id) : null;
+    return this.transaction(() => {
+      const relay = this.getRelay(id);
+      if (relay?.status !== "open") return null;
+      const supplements = [...relay.supplements, supplement.slice(0, 1_500)].slice(-10);
+      this.#db.prepare("UPDATE relays SET supplements = ?, urgent = max(urgent, ?) WHERE id = ? AND status = 'open'")
+        .run(JSON.stringify(supplements), options.urgent ? 1 : 0, id);
+      return this.getRelay(id);
+    });
   }
 
   /** 所有頻道中尚未回答的問題（提醒用）。 */
