@@ -4,8 +4,6 @@ import type { TicketContextTokens } from "@support-ai-agent/trusted-context";
 
 export { LegacyTicketAdapter, legacyMongooseReader, installLegacyMutationGuard } from "./legacy-ticket.js";
 export type { LegacyTicketReader, LegacyDiscordTransport } from "./legacy-ticket.js";
-export { DEFAULT_HUMAN_IDLE_MS, DiscordTicketSupport, attachTicketSupportEvents } from "./discord-ticket.js";
-export type { DiscordTicketSupportOptions, ReportShadowDraftFailure, TicketAgentRunner, TicketCustomerMessage, ShadowMode, ShadowThread, ShadowVerdict, ShadowVerdictEntry } from "./discord-ticket.js";
 
 export interface TicketStore {
   read(scope: TicketScope): Promise<TicketSnapshot | null>;

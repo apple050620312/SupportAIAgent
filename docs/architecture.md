@@ -13,7 +13,7 @@ flowchart LR
   Observer --> Review["私人草稿審閱討論串"]
 ```
 
-`pnpm start:discord-management` 在同一個 Discord client 上提供知識庫管理與客服單觀察。觀察器依 CoffeeBot 的開單嵌入訊息及 Discord 頻道權限建立可信任的客服單脈絡。每次生成及發佈都會重新核對脈絡，草稿只送到經驗證的私人審閱討論串。客服人員審閱後自行回覆。 [Discord 草稿試行](testing-ticket-shadow.md)
+`pnpm start:agent` 啟動自主客服代理（`packages/agent`）：依 CoffeeBot 的開單嵌入訊息辨識客戶，以工具迴圈回覆、問真人、轉人工或請求操作。測試模式只貼到私人預覽討論串。 [自主代理設計](superpowers/specs/2026-12-07-autonomous-agent-design.md)
 
 ## 相依方向與授權
 
@@ -28,14 +28,14 @@ flowchart LR
 
 ## Vercel AI SDK 代理
 
-`packages/agent-loop` 使用 `ToolLoopAgent` 和 Responses API。模型只取得四項 T0 工具。服務、日誌與帳單查詢的選擇範圍由呼叫端和 Core 決定。每輪以客服單脈絡隔離本機對話紀錄。
+`packages/agent` 使用 `ToolLoopAgent` 和 Responses API。帳戶工具一律綁定已驗證的開單客戶，經 Core 核對服務歸屬。
 
 - `search_support_knowledge` 搜尋共用知識。
 - `get_my_server_status` 讀取客服單對應的自有伺服器狀態。
 - `get_server_logs` 支援讀取有大小限制且已遮蔽的伺服器日誌。
 - `get_invoice` 支援讀取客服單對應的自有帳單。
 
-試行的觀察器目前接入知識庫和狀態查詢。日誌及帳單的介面和授權已有離線測試。 [代理套件說明](../packages/agent-loop/README.md)
+試行的觀察器目前接入知識庫和狀態查詢。日誌及帳單的介面和授權已有離線測試。
 
 ## Markdown 知識庫
 

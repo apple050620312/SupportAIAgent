@@ -14,15 +14,9 @@ importers:
       '@support-ai-agent/agent':
         specifier: workspace:*
         version: link:packages/agent
-      '@support-ai-agent/agent-loop':
-        specifier: workspace:*
-        version: link:packages/agent-loop
       '@support-ai-agent/contracts':
         specifier: workspace:*
         version: link:packages/contracts
-      '@support-ai-agent/learning-loop':
-        specifier: workspace:*
-        version: link:packages/learning
       '@support-ai-agent/pterodactyl':
         specifier: workspace:*
         version: link:packages/pterodactyl
@@ -110,38 +104,11 @@ importers:
         specifier: ^24.5.2
         version: 24.13.6
 
-  packages/agent-loop:
-    dependencies:
-      '@ai-sdk/openai':
-        specifier: 4.0.110
-        version: 4.0.110(zod@4.1.12)
-      '@sinclair/typebox':
-        specifier: ^0.34.41
-        version: 0.34.52
-      '@support-ai-agent/contracts':
-        specifier: workspace:*
-        version: link:../contracts
-      '@support-ai-agent/ticket-bridge':
-        specifier: workspace:*
-        version: link:../ticket-bridge
-      ai:
-        specifier: 7.0.172
-        version: 7.0.172(zod@4.1.12)
-
   packages/contracts:
     dependencies:
       '@sinclair/typebox':
         specifier: ^0.34.41
         version: 0.34.52
-
-  packages/learning:
-    dependencies:
-      '@sinclair/typebox':
-        specifier: ^0.34.41
-        version: 0.34.52
-      '@support-ai-agent/contracts':
-        specifier: workspace:*
-        version: link:../contracts
 
   packages/provider-http: {}
 

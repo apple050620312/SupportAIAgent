@@ -18,7 +18,6 @@ Support Core 透過可信任的 Discord 身分查找綁定的 WHMCS 客戶，核
 | `apps/support-core` | 健康檢查、業務邏輯、授權和客服 API。 |
 | `packages/agent` | 自主客服代理：工具迴圈、客服單協調器、自動學習與檢索。 |
 | `packages/store` | SQLite 持久層：客服單、逐字稿、操作、知識、回饋、指標。 |
-| `packages/agent-loop` | 舊版草稿代理（僅供舊評估腳本使用，將移除）。 |
 | `packages/contracts` | 共用 TypeBox schema 與 TypeScript 型別。 |
 | `packages/whmcs` | Discord 綁定、客戶狀態與客戶服務查詢。 |
 | `packages/pterodactyl` | Pterodactyl 服務對應、伺服器狀態及資源介面。 |
@@ -26,7 +25,6 @@ Support Core 透過可信任的 Discord 身分查找綁定的 WHMCS 客戶，核
 | `packages/trusted-context` | 可信任 bot 簽發的短效客服單憑證。 |
 | `packages/ticket-bridge` | 客服單生命週期、人工接手及訊息發送介面。 |
 | `packages/support-tools` | 離線展示與回歸測試的 Core 工具封裝。 |
-| `packages/learning` | 離線人工審閱回饋原型。 |
 | `docs` | 架構、測試與操作指南、整合調查和決策紀錄。 |
 
 ## 開發與離線測試
@@ -51,7 +49,7 @@ pnpm demo:vercel
 pnpm eval:mock
 ```
 
-上述離線展示使用合成資料、模擬模型及 Fastify injection。測試涵蓋客戶身分、服務歸屬、唯讀診斷、受限重啟、核准變更、知識庫與人工接手。需要客服 API 時，由呼叫端透過 `buildApp({ readOnly: ... })` 提供可信任的客服單狀態、資源選擇與工具稽核。 [唯讀測試指南](docs/testing-read-only-support.md) · [Vercel AI SDK 代理](packages/agent-loop/README.md)
+上述離線展示使用合成資料、模擬模型及 Fastify injection。測試涵蓋客戶身分、服務歸屬、唯讀診斷、受限重啟、核准變更、知識庫與人工接手。需要客服 API 時，由呼叫端透過 `buildApp({ readOnly: ... })` 提供可信任的客服單狀態、資源選擇與工具稽核。 [唯讀測試指南](docs/testing-read-only-support.md)
 
 ## 客服知識庫
 

@@ -12,7 +12,6 @@ This repository is the foundation for an AI-assisted hosting support platform. I
 - `packages/pterodactyl`: future Pterodactyl adapter boundary; no endpoint guesses.
 - `packages/agent`：自主客服代理核心（Vercel AI SDK 工具迴圈、客服單協調器、自動學習與檢索）。帳戶工具與操作一律經 Support Core。
 - `packages/store`：SQLite（`node:sqlite`）持久層，存客服單狀態、逐字稿、問真人、操作、學到的知識、回饋與事件（ADR 0009）。
-- `packages/agent-loop`：舊版草稿代理，只剩 `eval:golden` 與舊管理 bot 使用，已由 `packages/agent` 取代。
 - `docs`: architecture, security invariants, integration questions, and decisions.
 
 Business logic must depend on domain ports, never directly on provider HTTP clients. Do not bypass ports. Vercel AI SDK 代理只能透過 Support Core 存取客服工具，無權直接呼叫 WHMCS 或 Pterodactyl 管理 API。 Never trust model-provided customer IDs, service ownership, or server UUID ownership. Do not introduce another database, Redis, or a queue without a documented architecture decision (SQLite is covered by ADR 0009).
@@ -60,7 +59,7 @@ Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and comm
 1. ⏳ 在擁有者伺服器以測試模式試行，看好評率與學習品質。
 2. ✅ 2026-12-08 已在本機匯入 4937 張歷史客服單（生效 2744、待擁有者批准 563、略過 1630），知識日期為原客服單日期。保留測試集好結果：基準 35% → 學習後 38–42%（三輪之間的差異主要是轉真人的多寡與評審誤差；答對題數穩定約 40/173）。客服帳號名單仍待擁有者確認；嵌入金鑰未提供，目前用詞彙檢索。
 3. ✅ `pnpm eval:holdout`：以保留測試集評估新代理（評審模型 `JUDGE_MODEL_ID`，預設 gpt-6.1-sol），分「文件可回答／需要帳戶狀態」。`pnpm ingest:history --transcripts transcripts --holdout-only` 可只建立名單，先取得匯入前的基準分數。
-4. ⏳ 移除舊草稿路徑（`agent-loop`、`ticket-observer`、`discord-shadow`、`draft-verdict`），前提是 3 完成。
+4. ✅ 2026-12-08 已移除舊草稿路徑（`agent-loop`、`learning`、`ticket-observer`、`discord-shadow`、`draft-verdict`、`discord-management`、舊公開頻道代理、`eval:golden` 與黃金測試集腳本）。
 5. ⏳ 帳務寫入（需擁有者確認 WHMCS API 與權限）。
 
 ### 驗證
