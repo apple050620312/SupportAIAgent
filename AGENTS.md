@@ -27,6 +27,8 @@ Business logic must depend on domain ports, never directly on provider HTTP clie
 - `pnpm dev`
 - `pnpm start:agent`（自主客服代理，設定見 `.env.agent.example`）
 - `pnpm ingest:history --history <categorised.jsonl>`（歷史客服單學習，自動排除黃金測試集）
+- `pnpm embed:knowledge`（替沒有嵌入向量的知識補建向量）；文件索引用 `node --env-file=.env.agent --import tsx scripts/build-kb-index.ts` 重建
+- `pnpm review:knowledge`（擁有者在本機網頁批次審核待批准知識；只聽 127.0.0.1，遠端請用 SSH 通道）
 
 Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and commits. After every change, run tests and typecheck; run lint for source or configuration changes.
 

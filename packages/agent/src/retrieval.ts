@@ -48,7 +48,8 @@ export function knowledgeText(entry: Pick<KnowledgeEntry, "title" | "body" | "ta
 function passageFrom(entry: KnowledgeEntry, score: number): KnowledgePassage {
   return {
     id: "", origin: entry.kind === "case" ? "case" : "learned", title: entry.title, text: entry.body, ref: `learned:${entry.id}`,
-    date: new Date(entry.decidedAt ?? entry.createdAt).toISOString().slice(0, 10), score
+    // 以知識成立的時間為準（歷史客服單為原日期）；批准時間不代表規定是新的。
+    date: new Date(entry.createdAt).toISOString().slice(0, 10), score
   };
 }
 

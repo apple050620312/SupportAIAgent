@@ -103,7 +103,7 @@ export interface FeedbackRecord {
 
 export type AgentEventType =
   | "ticket_opened" | "turn" | "reply" | "ask_staff" | "staff_answered" | "handoff" | "human_takeover" | "returned_to_ai"
-  | "action_requested" | "action_executed" | "action_rejected" | "ticket_closed" | "learned" | "knowledge_revoked" | "error";
+  | "action_requested" | "action_executed" | "action_rejected" | "ticket_closed" | "learned" | "knowledge_revoked" | "knowledge_approved" | "knowledge_rejected" | "error";
 
 export interface AgentMetrics {
   readonly ticketsOpened: number;
@@ -434,6 +434,12 @@ export class AgentStore {
 
   setKnowledgeNotifyMessage(id: string, messageId: string): void {
     this.#db.prepare("UPDATE knowledge SET notify_message_id = ? WHERE id = ?").run(messageId, id);
+  }
+
+  /** 擁有者審核時修改內容；舊的嵌入向量失效，需重新建立。 */
+  editKnowledge(id: string, patch: { title: string; body: string }): KnowledgeEntry | null {
+    const result = this.#db.prepare("UPDATE knowledge SET title = ?, body = ?, embedding = NULL WHERE id = ?").run(patch.title, patch.body, id);
+    return result.changes ? this.getKnowledge(id) : null;
   }
 
   /** 撤銷（active→revoked）、批准（pending_owner→active）、拒絕（pending_owner→rejected）、恢復（revoked→active）。 */

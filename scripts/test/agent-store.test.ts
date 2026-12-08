@@ -73,6 +73,14 @@ describe("AgentStore 知識", () => {
     const old = db.addKnowledge({ kind: "fact", title: "舊規定", body: "x", source: "history", sourceRef: "t1", sensitive: false, createdAt: Date.UTC(2025, 0, 1) });
     expect(old?.createdAt).toBe(Date.UTC(2025, 0, 1));
   });
+
+  it("擁有者修改內容後嵌入向量失效，待補建", () => {
+    const { db } = store();
+    const entry = db.addKnowledge({ kind: "fact", title: "退款", body: "七天", source: "history", sourceRef: "t2", sensitive: true, embedding: [1, 0] });
+    expect(db.knowledgeWithoutEmbedding()).toHaveLength(0);
+    expect(db.editKnowledge(entry!.id, { title: "退款規定", body: "十四天" })).toMatchObject({ title: "退款規定", body: "十四天", status: "pending_owner" });
+    expect(db.knowledgeWithoutEmbedding().map(item => item.id)).toEqual([entry!.id]);
+  });
 });
 
 describe("AgentStore 指標", () => {
