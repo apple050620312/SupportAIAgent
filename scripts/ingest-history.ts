@@ -16,7 +16,7 @@ import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { KnowledgeLearner, createAgentModel, createImageDescriber, describeImages, scrubPersonalData, withDataUrls, type Embedder } from "@support-ai-agent/agent";
+import { KnowledgeLearner, createAgentModel, createImageDescriber, describeImages, scrubPersonalData, withDataUrls, type Embedder, type ImageDescriber } from "@support-ai-agent/agent";
 import { AgentStore } from "@support-ai-agent/store";
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
 import { goldenExclusion, grams, historyFromTranscript, matchGolden, parseHistoryLine, selectHoldout, type GoldenExclusion, type HistoryTicket } from "./lib/history-ingest.js";
@@ -128,12 +128,28 @@ const learner = new KnowledgeLearner({ store, model, ...(embedder ? { embedder }
 const counts = { learned: 0, pending: 0, skipped: 0, failed: 0, images: 0 };
 // 看圖說明：IMAGE_MODEL_ID → LEARNING_MODEL_ID → 預設模型；同一張圖依內容雜湊只看一次。
 const imageModelId = process.env.IMAGE_MODEL_ID || process.env.LEARNING_MODEL_ID;
-const describer = createImageDescriber(imageModelId ? createAgentModel(process.env, { modelId: imageModelId }) : createAgentModel(process.env), store, "learning");
+const imageDescriber = createImageDescriber(imageModelId ? createAgentModel(process.env, { modelId: imageModelId }) : createAgentModel(process.env), store, "learning");
 const imageLoader = withDataUrls();
 let done = 0;
 let next = 0;
-// 同時送出的請求數（--concurrency 或 AGENT_CONCURRENCY，預設 5）；每張客服單的來源不同，並行寫入不會衝突。
+// 同時送出的模型請求數（--concurrency 或 AGENT_CONCURRENCY，預設 5）：看圖與擷取知識合計不超過這個數；每張客服單的來源不同，並行寫入不會衝突。
 const concurrency = Math.max(1, Number.parseInt(args.concurrency ?? process.env.AGENT_CONCURRENCY ?? "5", 10));
+const throttle = requestLimiter(concurrency);
+const describer: ImageDescriber = { describe: (image, context, signal) => throttle(() => imageDescriber.describe(image, context, signal)) };
+
+/** 限制同時進行的請求數。 */
+function requestLimiter(max: number): <T>(task: () => Promise<T>) => Promise<T> {
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  return async task => {
+    while (active >= max) await new Promise<void>(wake => waiting.push(wake));
+    active++;
+    try { return await task(); } finally {
+      active--;
+      waiting.shift()?.();
+    }
+  };
+}
 await Promise.all(Array.from({ length: concurrency }, async () => {
   while (next < candidates.length) {
     const ticket = candidates[next++];
@@ -155,8 +171,8 @@ await Promise.all(Array.from({ length: concurrency }, async () => {
     }
     let entry = undefined;
     for (let attempt = 0; attempt < 3 && entry === undefined; attempt++) {
-      entry = await learner.fromHistoricalTicket(full.id, full.category, scrubPersonalData(full.text), AbortSignal.timeout(180_000), full.createdAt,
-        full.service ?? null).catch(() => undefined);
+      entry = await throttle(() => learner.fromHistoricalTicket(full.id, full.category, scrubPersonalData(full.text), AbortSignal.timeout(180_000), full.createdAt,
+        full.service ?? null)).catch(() => undefined);
     }
     if (entry === undefined) counts.failed++;
     else if (entry === null) counts.skipped++;
