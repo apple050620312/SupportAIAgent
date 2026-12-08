@@ -1,14 +1,18 @@
 import {
-  ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, ComponentType, Events, LabelBuilder, ModalBuilder, PermissionFlagsBits, TextInputBuilder, TextInputStyle,
-  type ButtonInteraction, type Client, type Guild, type GuildMember, type Interaction, type Message, type ModalSubmitInteraction,
+  ButtonStyle, ChannelType, Events, LabelBuilder, ModalBuilder, PermissionFlagsBits, SectionBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle,
+  type ButtonInteraction, type ChatInputCommandInteraction, type Client, type Guild, type GuildMember, type Interaction, type Message, type ModalSubmitInteraction,
   type PartialMessage, type TextChannel, type ThreadChannel
 } from "discord.js";
 import type { StaffChannel, TicketCoordinator, TicketDelivery } from "@support-ai-agent/agent";
 import type { ActionRecord, AgentStore, DeliveryMode, KnowledgeEntry, RelayRecord, TicketRecord } from "@support-ai-agent/store";
+import {
+  ACCENT, AI_COMMAND, EPHEMERAL_V2, KNOWLEDGE_SOURCES, V2, button, cards, messageText, plainTexts, quote, row, settle, type ComponentJson
+} from "./discord-ui.js";
+
+export { chunkText } from "./discord-ui.js";
 
 export const OPENER_TITLE = /^(?:🎫．一般客服|💰．帳務支援|🔔．售後服務) - \S/u;
 export const CLOSED_TITLE = "🔒．客服單已關閉";
-const DISCORD_LIMIT = 1_900;
 const PREVIEW_THREAD_NAME = "AI 測試模式預覽";
 
 export interface DiscordAgentConfig {
@@ -63,33 +67,14 @@ export function isClosedNotice(message: OpenerMessage, ticketBotId: string): boo
   return message.author.id === ticketBotId && message.embeds[0]?.title === CLOSED_TITLE;
 }
 
-/** 依 Discord 長度上限切段，不切斷代理對（surrogate pair）。 */
-export function chunkText(text: string, limit = DISCORD_LIMIT): string[] {
-  const chunks: string[] = [];
-  let remaining = text;
-  while (remaining.length > limit) {
-    let end = remaining.lastIndexOf("\n", limit);
-    if (end < limit / 2) end = limit;
-    if (/[\uD800-\uDBFF]/u.test(remaining[end - 1] ?? "")) end--;
-    chunks.push(remaining.slice(0, end));
-    remaining = remaining.slice(end).replace(/^\n/u, "");
-  }
-  if (remaining) chunks.push(remaining);
-  return chunks;
-}
-
 const ACTION_LABELS: Readonly<Record<string, string>> = {
   restart: "重新啟動伺服器", start: "啟動伺服器", stop: "關閉伺服器", kill: "強制關閉伺服器", reinstall: "重新安裝伺服器（會清除資料）",
   update_startup_variable: "修改啟動參數", update_docker_image: "更換 Docker 映像", write_file: "寫入檔案", move_file: "搬移／重新命名檔案"
 };
 export function actionLabel(kind: string): string { return ACTION_LABELS[kind] ?? kind; }
 
-function quote(text: string): string { return text.split("\n").map(line => `> ${line}`).join("\n"); }
-function row(...buttons: ButtonBuilder[]) { return new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons); }
-function button(id: string, label: string, style: ButtonStyle, disabled = false) {
-  return new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style).setDisabled(disabled);
-}
 const noMentions = { parse: [] as [] };
+const SOURCE_LABELS: Readonly<Record<string, string>> = KNOWLEDGE_SOURCES;
 
 /** Discord 與客服單協調器之間的介接層。 */
 export class DiscordAgentAdapter {
@@ -163,22 +148,20 @@ export class DiscordAgentAdapter {
       sendToCustomer: async (ticket, text) => {
         const channel = await this.#textChannel(ticket.channelId);
         let first: string | undefined;
-        for (const chunk of chunkText(text)) {
-          const sent = await channel.send({ content: chunk, allowedMentions: noMentions });
+        for (const components of plainTexts(text)) {
+          const sent = await channel.send({ components, flags: V2, allowedMentions: noMentions });
           first ??= sent.id;
         }
         return first!;
       },
       postPreview: async (ticket, preview) => {
         const thread = await this.#previewThread(ticket);
-        const header = { reply: "🧪 **AI 將發送給客戶：**", notice: "🧪 **AI 將發送給客戶（並向內部提問）：**",
-          handoff: "🧪 **AI 將轉人工，並發送給客戶：**", action: "🧪 **AI 將請求操作，並發送給客戶：**" }[preview.kind];
-        const body = `${header}\n${quote(preview.text)}${preview.note ? `\n-# ${preview.note.replace(/\n/gu, " ").slice(0, 900)}` : ""}`;
-        const chunks = chunkText(body);
+        const header = { reply: "🧪 **AI 將發送給客戶**", notice: "🧪 **AI 將發送給客戶（並向內部提問）**",
+          handoff: "🧪 **AI 將轉人工，並發送給客戶**", action: "🧪 **AI 將請求操作，並發送給客戶**" }[preview.kind];
         let last: Message | undefined;
-        for (const [index, chunk] of chunks.entries()) {
-          last = await thread.send({ content: chunk, allowedMentions: noMentions,
-            ...(index === chunks.length - 1 ? { components: [row(button("ag:fb:good", "👍 好", ButtonStyle.Success), button("ag:fb:bad", "👎 不好", ButtonStyle.Danger))] } : {}) });
+        for (const container of cards({ accent: ACCENT.preview, header, body: quote(preview.text), ...(preview.note ? { note: preview.note } : {}),
+          rows: [row(button("ag:fb:good", "👍 好", ButtonStyle.Success), button("ag:fb:bad", "👎 不好", ButtonStyle.Danger))] })) {
+          last = await thread.send({ components: [container], flags: V2, allowedMentions: noMentions });
         }
         return last!.id;
       },
@@ -186,11 +169,12 @@ export class DiscordAgentAdapter {
         const buttons = row(button(`ag:act:yes:${action.id}`, "確認執行", ButtonStyle.Primary), button(`ag:act:no:${action.id}`, "取消", ButtonStyle.Secondary));
         if (ticket.mode === "live") {
           const channel = await this.#textChannel(ticket.channelId);
-          await channel.send({ content: `<@${ticket.customerId}> 請確認是否要**${actionLabel(action.kind)}**？`, components: [buttons],
-            allowedMentions: { users: [ticket.customerId] } });
+          await channel.send({ components: cards({ accent: ACCENT.approval, header: `<@${ticket.customerId}> 請確認是否要**${actionLabel(action.kind)}**？`, rows: [buttons] }),
+            flags: V2, allowedMentions: { users: [ticket.customerId] } });
         } else {
           const thread = await this.#previewThread(ticket);
-          await thread.send({ content: `🧪 客戶會看到確認按鈕：**${actionLabel(action.kind)}**（測試模式由客服代按，只模擬不執行）`, components: [buttons], allowedMentions: noMentions });
+          await thread.send({ components: cards({ accent: ACCENT.preview, header: `🧪 客戶會看到確認按鈕：**${actionLabel(action.kind)}**`,
+            note: "測試模式由客服代按，只模擬不執行", rows: [buttons] }), flags: V2, allowedMentions: noMentions });
         }
       },
       showTyping: async ticket => { await (await this.#textChannel(ticket.channelId)).sendTyping(); }
@@ -231,32 +215,33 @@ export class DiscordAgentAdapter {
 
   async #management(): Promise<TextChannel> { return this.#textChannel(this.config.managementChannelId); }
 
-  async #post(content: string, components: ActionRowBuilder<ButtonBuilder>[] = [], mentionAdmin = true): Promise<string> {
+  async #post(spec: Parameters<typeof cards>[0], mentionAdmin = true): Promise<string> {
     const channel = await this.#management();
-    const chunks = chunkText(content);
+    const mention = mentionAdmin ? `<@&${this.config.adminRoleId}> ` : "";
+    const containers = cards({ ...spec, header: mention + (spec.header ?? "") });
     let last: Message | undefined;
-    for (const [index, chunk] of chunks.entries()) {
-      const final = index === chunks.length - 1;
-      last = await channel.send({ content: (index === 0 && mentionAdmin ? `<@&${this.config.adminRoleId}> ` : "") + chunk,
-        ...(final && components.length ? { components } : {}),
+    for (const [index, container] of containers.entries()) {
+      last = await channel.send({ components: [container], flags: V2,
         allowedMentions: index === 0 && mentionAdmin ? { roles: [this.config.adminRoleId] } : noMentions });
     }
     return last!.id;
   }
 
   staffChannel(): StaffChannel {
+    const where = (ticket: TicketRecord, test = "（測試模式）") => ` · <#${ticket.channelId}>${ticket.mode === "test" ? test : ""}`;
     return {
-      askStaff: async (ticket, relay) => this.#post(
-        `❓ **AI 需要協助** · <#${ticket.channelId}>${ticket.mode === "test" ? "（測試模式）" : ""}\n**問題：**${relay.question}\n**對話摘錄：**\n${quote(relay.context)}`,
-        [row(button(`ag:ans:${relay.id}`, "回答", ButtonStyle.Primary))]),
+      askStaff: async (ticket, relay) => this.#post({ accent: ACCENT.ask, header: `❓ **AI 需要協助**${where(ticket)}`,
+        body: `**問題：**${relay.question}\n**對話摘錄：**\n${quote(relay.context)}`,
+        rows: [row(button(`ag:ans:${relay.id}`, "回答", ButtonStyle.Primary))] }),
       notifyHandoff: async (ticket, summary) => {
-        await this.#post(`🙋 **需要真人接手** · <#${ticket.channelId}>${ticket.mode === "test" ? "（測試模式）" : ""}\n${quote(summary)}\n-# 處理完後可按「交還 AI」，或在客服單輸入 \`!ai\`。`,
-          [row(button(`ag:ret:${ticket.channelId}`, "交還 AI", ButtonStyle.Secondary))]);
+        await this.#post({ accent: ACCENT.handoff, header: `🙋 **需要真人接手**${where(ticket)}`, body: quote(summary),
+          note: "處理完後可按「交還 AI」，或在客服單使用 /ai 交還。", rows: [row(button(`ag:ret:${ticket.channelId}`, "交還 AI", ButtonStyle.Secondary))] });
       },
       requestApproval: async (ticket, action) => {
         const params = Object.entries(action.params).map(([key, value]) => `${key}: ${String(value).slice(0, 300)}`).join("\n");
-        await this.#post(`⚠️ **操作需要核准** · <#${ticket.channelId}>${ticket.mode === "test" ? "（測試模式，只模擬）" : ""}\n**操作：**${actionLabel(action.kind)}（${action.serviceRef}）\n${params ? `**參數：**\n\`\`\`\n${params}\n\`\`\`\n` : ""}**原因：**${action.reason}`,
-          [row(button(`ag:act:yes:${action.id}`, "核准並執行", ButtonStyle.Danger), button(`ag:act:no:${action.id}`, "拒絕", ButtonStyle.Secondary))]);
+        await this.#post({ accent: ACCENT.approval, header: `⚠️ **操作需要核准**${where(ticket, "（測試模式，只模擬）")}`,
+          body: `**操作：**${actionLabel(action.kind)}（${action.serviceRef}）\n${params ? `**參數：**\n\`\`\`\n${params}\n\`\`\`\n` : ""}**原因：**${action.reason}`,
+          rows: [row(button(`ag:act:yes:${action.id}`, "核准並執行", ButtonStyle.Danger), button(`ag:act:no:${action.id}`, "拒絕", ButtonStyle.Secondary))] });
       }
     };
   }
@@ -264,17 +249,33 @@ export class DiscordAgentAdapter {
   /** 新知識通知：一般知識可撤銷，敏感知識由擁有者批准。 */
   async notifyLearned(entry: KnowledgeEntry): Promise<string | undefined> {
     const pending = entry.status === "pending_owner";
-    const header = pending ? `📚 **學到新知識，待 <@${this.config.ownerUserId}> 批准**（涉及價格或政策）` : "📚 **學到新知識（已生效）**";
-    const source = { staff_answer: "真人回答", staff_correction: "客服修正", resolved_ticket: "結案客服單", history: "歷史客服單", owner: "擁有者" }[entry.source];
-    const components = pending
-      ? [row(button(`ag:kn:approve:${entry.id}`, "批准", ButtonStyle.Success), button(`ag:kn:reject:${entry.id}`, "拒絕", ButtonStyle.Secondary))]
-      : [row(button(`ag:kn:revoke:${entry.id}`, "撤銷", ButtonStyle.Danger))];
     const channel = await this.#management();
     const sent = await channel.send({
-      content: `${header}\n**${entry.kind === "case" ? "經驗" : "規定"}：${entry.title}**\n${quote(entry.body.slice(0, 1_500))}\n-# 來源：${source}`,
-      components, allowedMentions: pending ? { users: [this.config.ownerUserId] } : noMentions
+      components: cards({
+        accent: pending ? ACCENT.pending : ACCENT.learned,
+        header: pending ? `📚 **學到新知識，待 <@${this.config.ownerUserId}> 批准**（涉及價格或政策）` : "📚 **學到新知識（已生效）**",
+        body: `**${entry.kind === "case" ? "經驗" : "規定"}：${entry.title}**\n${quote(entry.body.slice(0, 1_500))}`,
+        note: `來源：${SOURCE_LABELS[entry.source] ?? entry.source} · ID ${entry.id}`,
+        rows: [this.#knowledgeRow(entry)]
+      }),
+      flags: V2, allowedMentions: pending ? { users: [this.config.ownerUserId] } : noMentions
     });
     return sent.id;
+  }
+
+  /** 依知識目前狀態給對應的按鈕。 */
+  #knowledgeRow(entry: KnowledgeEntry) {
+    switch (entry.status) {
+      case "pending_owner": return row(button(`ag:kn:approve:${entry.id}`, "批准", ButtonStyle.Success), button(`ag:kn:reject:${entry.id}`, "拒絕", ButtonStyle.Secondary));
+      case "active": return row(button(`ag:kn:revoke:${entry.id}`, "撤銷", ButtonStyle.Danger));
+      case "revoked": return row(button(`ag:kn:restore:${entry.id}`, "恢復", ButtonStyle.Secondary));
+      case "rejected": return row(button(`ag:kn:done:${entry.id}`, "已拒絕", ButtonStyle.Secondary, true));
+    }
+  }
+
+  /** 在客服 Discord 伺服器註冊 /ai 指令（伺服器指令立即生效）。 */
+  async registerCommands(): Promise<void> {
+    await this.#guild().commands.set([AI_COMMAND.toJSON()]);
   }
 
   // ── 事件 ──────────────────────────────────────────────────
@@ -308,10 +309,6 @@ export class DiscordAgentAdapter {
   }
 
   async onMessage(message: Message, edited = false): Promise<void> {
-    if (!edited && message.inGuild() && message.channelId === this.config.managementChannelId && !message.author.bot) {
-      await this.#managementCommand(message);
-      return;
-    }
     if (!message.inGuild() || message.guildId !== this.config.guildId || !this.#isTicketChannel(message.channel)) return;
     const channel = message.channel;
     if (message.author.id === this.client.user?.id) return;
@@ -340,60 +337,73 @@ export class DiscordAgentAdapter {
       return;
     }
     if (!await this.isStaff(message.author.id)) return;
-    if (/^!ai\s*$/iu.test(content.trim())) {
-      const returned = await this.#agent.returnToAi(channel.id, message.author.id);
-      await message.react(returned ? "🤖" : "❔").catch(() => undefined);
-      return;
-    }
     this.#agent.staffMessage({ channelId: channel.id, messageId: message.id, authorId: message.author.id, content, createdAt: message.createdTimestamp });
   }
 
-  /** 管理頻道指令：!ai 狀態、!ai 待批准、!ai 教 <內容>。 */
-  async #managementCommand(message: Message<true>): Promise<void> {
-    const match = /^!ai\s+(\S+)\s*([\s\S]*)$/u.exec(message.content.trim());
-    if (!match || !await this.isStaff(message.author.id)) return;
-    const [, command, rest] = match;
-    const reply = (content: string) => message.reply({ content: content.slice(0, 2_000), allowedMentions: noMentions });
-    if (command === "狀態" || command === "stats") {
-      const days = Math.min(90, Math.max(1, Number.parseInt(rest ?? "", 10) || 7));
-      const metrics = this.store.metrics(Date.now() - days * 86_400_000);
-      const rate = (part: number, whole: number) => whole ? `${Math.round(part / whole * 100)}%` : "—";
-      await reply([
-        `📊 **最近 ${days} 天**`,
-        `客服單：開 ${metrics.ticketsOpened}、結 ${metrics.ticketsClosed}，其中 AI 獨立完成 ${metrics.closedWithoutHuman}（${rate(metrics.closedWithoutHuman, metrics.ticketsClosed)}，目標 80%）`,
-        `AI 回覆 ${metrics.replies}、問真人 ${metrics.askStaff}、轉人工 ${metrics.handoffs}`,
-        `測試模式評分：👍 ${metrics.feedbackGood}、👎 ${metrics.feedbackBad}（好評率 ${rate(metrics.feedbackGood, metrics.feedbackGood + metrics.feedbackBad)}）`,
-        `學到 ${metrics.learned} 筆知識，撤銷 ${metrics.revoked} 筆；目前生效 ${this.store.activeKnowledge().length} 筆`
-      ].join("\n"));
-      return;
+  // ── /ai 斜線指令 ──────────────────────────────────────────
+
+  async #slashCommand(interaction: ChatInputCommandInteraction): Promise<void> {
+    if (interaction.guildId !== this.config.guildId) return;
+    const reply = (spec: Parameters<typeof cards>[0]) =>
+      interaction.reply({ components: cards(spec), flags: EPHEMERAL_V2, allowedMentions: noMentions }).then(() => undefined);
+    if (!await this.isStaff(interaction.user.id)) return reply({ body: "這個指令只限客服人員。" });
+    const sub = interaction.options.getSubcommand();
+    switch (sub) {
+      case "stats": {
+        const days = interaction.options.getInteger("days") ?? 7;
+        const metrics = this.store.metrics(Date.now() - days * 86_400_000);
+        const rate = (part: number, whole: number) => whole ? `${Math.round(part / whole * 100)}%` : "—";
+        return reply({ accent: ACCENT.info, header: `📊 **最近 ${days} 天**`, body: [
+          `客服單：開 ${metrics.ticketsOpened}、結 ${metrics.ticketsClosed}，其中 AI 獨立完成 ${metrics.closedWithoutHuman}（${rate(metrics.closedWithoutHuman, metrics.ticketsClosed)}，目標 80%）`,
+          `AI 回覆 ${metrics.replies}、問真人 ${metrics.askStaff}、轉人工 ${metrics.handoffs}`,
+          `測試模式評分：👍 ${metrics.feedbackGood}、👎 ${metrics.feedbackBad}（好評率 ${rate(metrics.feedbackGood, metrics.feedbackGood + metrics.feedbackBad)}）`,
+          `學到 ${metrics.learned} 筆知識，撤銷 ${metrics.revoked} 筆；目前生效 ${this.store.activeKnowledge().length} 筆`
+        ].join("\n") });
+      }
+      case "pending": return this.#knowledgeList(interaction, "pending_owner", null);
+      case "knowledge": return this.#knowledgeList(interaction, "active", interaction.options.getString("source"));
+      case "revoke": {
+        const id = interaction.options.getString("id", true).trim().replace(/`/gu, "");
+        const entry = this.store.decideKnowledge(id, ["active"], "revoked", interaction.user.id);
+        if (entry) this.store.logEvent("knowledge_revoked", null, { knowledgeId: id });
+        return reply({ body: entry ? `已撤銷：**${entry.title}**` : "找不到這筆生效中的知識。" });
+      }
+      case "teach": {
+        if (!this.teach) return reply({ body: "目前沒有啟用學習。" });
+        await interaction.deferReply({ flags: EPHEMERAL_V2 });
+        const entry = await this.teach(interaction.options.getString("content", true).trim(), interaction.user.id).catch(() => null);
+        await interaction.editReply({ components: cards({ accent: ACCENT.learned,
+          body: entry ? `已記住：**${entry.title}**（${entry.status === "active" ? "已生效" : "待擁有者批准"}）` : "沒有整理出可以記住的內容。" }) });
+        return;
+      }
+      case "return": {
+        const ticket = this.store.getTicket(interaction.channelId);
+        if (!ticket) return reply({ body: "請在客服單頻道使用這個指令。" });
+        const returned = await this.#agent.returnToAi(ticket.channelId, interaction.user.id);
+        return reply({ body: returned ? "🤖 已交還 AI，AI 會接手回覆。" : "這張客服單目前不是真人接手狀態。" });
+      }
     }
-    if (command === "待批准" || command === "pending") {
-      const pending = this.store.listKnowledge("pending_owner", 10);
-      await reply(pending.length ? pending.map(entry => `• ${entry.title}${entry.notifyMessageId ? ` — https://discord.com/channels/${message.guildId}/${message.channelId}/${entry.notifyMessageId}` : ""}`).join("\n") : "沒有待批准的知識。");
-      return;
+  }
+
+  /** 知識清單：每筆一個區塊，旁邊是對應狀態的按鈕。 */
+  async #knowledgeList(interaction: ChatInputCommandInteraction, status: "active" | "pending_owner", source: string | null): Promise<void> {
+    const all = this.store.listKnowledge(status, 500).filter(entry => !source || entry.source === source);
+    const shown = all.slice(0, 8);
+    const container = cards({ accent: status === "pending_owner" ? ACCENT.pending : ACCENT.info,
+      header: status === "pending_owner" ? `📋 **待批准知識**（共 ${all.length} 筆，顯示最新 ${shown.length} 筆）`
+        : `📚 **最近生效的知識**${source ? `（${SOURCE_LABELS[source] ?? source}）` : ""}（顯示 ${shown.length} 筆）`,
+      ...(shown.length ? {} : { body: status === "pending_owner" ? "沒有待批准的知識。" : "沒有符合的生效知識。" }),
+      ...(status === "pending_owner" && all.length > shown.length ? { note: "數量多時，可在主機上執行 pnpm review:knowledge 開啟批次審核網頁。" } : {}) })[0]!;
+    for (const entry of shown) {
+      const text = `**${entry.title}**\n${entry.body.replace(/\s+/gu, " ").slice(0, 280)}\n-# ${SOURCE_LABELS[entry.source] ?? entry.source} · ${new Date(entry.createdAt).toISOString().slice(0, 10)} · ${entry.id}`;
+      if (status === "active") {
+        container.addSectionComponents(new SectionBuilder().addTextDisplayComponents(new TextDisplayBuilder().setContent(text))
+          .setButtonAccessory(button(`ag:kn:revoke:${entry.id}`, "撤銷", ButtonStyle.Danger)));
+      } else {
+        container.addTextDisplayComponents(new TextDisplayBuilder().setContent(text)).addActionRowComponents(this.#knowledgeRow(entry));
+      }
     }
-    if (command === "知識" || command === "knowledge") {
-      // 列出最近生效的知識（可依來源篩選，例如 history），包含沒有發過通知的匯入條目。
-      const source = rest?.trim() || null;
-      const entries = this.store.listKnowledge("active", 200).filter(entry => !source || entry.source === source).slice(0, 15);
-      await reply(entries.length
-        ? `${entries.map(entry => `• \`${entry.id}\` [${entry.source}] ${entry.title}`).join("\n")}\n撤銷：\`!ai 撤銷 <ID>\``
-        : "沒有符合的生效知識。");
-      return;
-    }
-    if ((command === "撤銷" || command === "revoke") && rest?.trim()) {
-      const id = rest.trim().replace(/`/gu, "");
-      const entry = this.store.decideKnowledge(id, ["active"], "revoked", message.author.id);
-      if (entry) this.store.logEvent("knowledge_revoked", null, { knowledgeId: id });
-      await reply(entry ? `已撤銷：**${entry.title}**` : "找不到這筆生效中的知識。");
-      return;
-    }
-    if ((command === "教" || command === "teach") && rest?.trim() && this.teach) {
-      const entry = await this.teach(rest.trim(), message.author.id).catch(() => null);
-      await reply(entry ? `已記住：**${entry.title}**（${entry.status === "active" ? "已生效" : "待擁有者批准"}）` : "沒有整理出可以記住的內容。");
-      return;
-    }
-    await reply("指令：`!ai 狀態 [天數]`、`!ai 待批准`、`!ai 知識 [來源]`、`!ai 撤銷 <ID>`、`!ai 教 <要 AI 記住的規定>`");
+    await interaction.reply({ components: [container], flags: EPHEMERAL_V2, allowedMentions: noMentions });
   }
 
   #admit(channel: TextChannel, opening: OpeningInfo, options: { greet?: { displayName?: string } } = {}): TicketRecord {
@@ -430,7 +440,8 @@ export class DiscordAgentAdapter {
       const ticket = this.#admit(channel, opening);
       const staffCache = new Map<string, boolean>();
       for (const message of messages) {
-        if (message.webhookId || !message.content.trim()) continue;
+        const text = messageText(message);
+        if (message.webhookId || !text.trim()) continue;
         let role: "customer" | "staff" | "agent" | null = null;
         if (message.author.id === this.client.user?.id) role = "agent";
         else if (message.author.bot) continue;
@@ -440,7 +451,7 @@ export class DiscordAgentAdapter {
           if (staffCache.get(message.author.id)) role = "staff";
         }
         if (role) this.store.appendMessage({ id: message.id, channelId: channel.id, role, authorId: role === "agent" ? null : message.author.id,
-          content: message.content.slice(0, 4_000), createdAt: message.createdTimestamp, delivered: true });
+          content: text.slice(0, 4_000), createdAt: message.createdTimestamp, delivered: true });
       }
       // 歷史中真人客服已經回覆過：維持真人接手，避免 AI 插話。
       if (messages.some(message => staffCache.get(message.author.id))) this.store.updateTicket(channel.id, { state: "HUMAN" });
@@ -468,6 +479,10 @@ export class DiscordAgentAdapter {
   // ── 按鈕與彈窗 ────────────────────────────────────────────
 
   async onInteraction(interaction: Interaction): Promise<void> {
+    if (interaction.isChatInputCommand()) {
+      if (interaction.commandName === AI_COMMAND.name) await this.#slashCommand(interaction);
+      return;
+    }
     if (!interaction.isButton() && !interaction.isModalSubmit()) return;
     if (!interaction.customId.startsWith("ag:") || !interaction.inGuild() || interaction.user.bot) return;
     const [, kind, arg1, arg2] = interaction.customId.split(":");
@@ -486,7 +501,7 @@ export class DiscordAgentAdapter {
   }
 
   async #ephemeral(interaction: ButtonInteraction | ModalSubmitInteraction, content: string): Promise<void> {
-    const payload = { content, flags: 64 as const };
+    const payload = { components: cards({ body: content }), flags: EPHEMERAL_V2, allowedMentions: noMentions };
     await (interaction.replied || interaction.deferred ? interaction.followUp(payload) : interaction.reply(payload)).catch(() => undefined);
   }
 
@@ -496,19 +511,10 @@ export class DiscordAgentAdapter {
     return false;
   }
 
+  /** 停用訊息上的所有按鈕並加上處理結果。 */
   async #disable(interaction: ButtonInteraction, note: string): Promise<void> {
-    const rows = interaction.message.components.map(component => {
-      const next = new ActionRowBuilder<ButtonBuilder>();
-      if ("components" in component) {
-        for (const child of component.components) {
-          if (child.type === ComponentType.Button && "customId" in child && child.customId) {
-            next.addComponents(button(child.customId, ("label" in child ? child.label : null) ?? "—", ButtonStyle.Secondary, true));
-          }
-        }
-      }
-      return next;
-    }).filter(item => item.components.length);
-    await interaction.update({ content: `${interaction.message.content}\n-# ${note}`.slice(0, 2_000), components: rows }).catch(() => undefined);
+    const components = settle(interaction.message.components, { note });
+    await (interaction.deferred || interaction.replied ? interaction.editReply({ components }) : interaction.update({ components })).catch(() => undefined);
   }
 
   async #feedbackButton(interaction: ButtonInteraction, good: boolean): Promise<void> {
@@ -539,7 +545,7 @@ export class DiscordAgentAdapter {
     await this.#ephemeral(interaction, correction ? "已記錄，AI 會從你的正確回覆學習。" : "已記錄。");
     if (interaction.channel?.isThread()) {
       const message = await interaction.channel.messages.fetch(messageId).catch(() => null);
-      await message?.edit({ content: `${message.content}\n-# 👎 ${interaction.user.username}${reason ? `：${reason}` : ""}`.slice(0, 2_000), components: [] }).catch(() => undefined);
+      if (message) await message.edit({ components: settle(message.components, { note: `👎 ${interaction.user.username}${reason ? `：${reason}` : ""}` }) }).catch(() => undefined);
     }
   }
 
@@ -553,8 +559,7 @@ export class DiscordAgentAdapter {
     await interaction.deferUpdate().catch(() => undefined);
     const result = await this.#agent.actionDecision(actionId, approve, actor);
     if (!result.ok) return this.#ephemeral(interaction, result.message);
-    await interaction.editReply({ content: `${interaction.message.content}\n-# ${approve ? "✅ 已確認" : "❌ 已取消"}（${interaction.user.username}）`.slice(0, 2_000), components: [] })
-      .catch(() => undefined);
+    await this.#disable(interaction, `${approve ? "✅ 已確認" : "❌ 已取消"}（${interaction.user.username}）`);
   }
 
   async #answerButton(interaction: ButtonInteraction, relayId: string): Promise<void> {
@@ -570,7 +575,7 @@ export class DiscordAgentAdapter {
   async #answerModal(interaction: ModalSubmitInteraction, relayId: string): Promise<void> {
     if (!await this.#requireStaff(interaction)) return;
     const answer = interaction.fields.getTextInputValue("answer").trim();
-    await interaction.deferReply({ flags: 64 }).catch(() => undefined);
+    await interaction.deferReply({ flags: EPHEMERAL_V2 }).catch(() => undefined);
     let relay: RelayRecord | null;
     if (this.store.getRelay(relayId)?.channelId.startsWith("public:")) {
       relay = this.store.answerRelay(relayId, answer, interaction.user.id);
@@ -578,9 +583,9 @@ export class DiscordAgentAdapter {
     } else {
       relay = await this.#agent.relayAnswered(relayId, answer, interaction.user.id);
     }
-    await interaction.editReply({ content: relay ? "已交給 AI 回覆客戶。" : "這個問題已經回答過或已取消。" }).catch(() => undefined);
+    await interaction.editReply({ components: cards({ body: relay ? "已交給 AI 回覆客戶。" : "這個問題已經回答過或已取消。" }) }).catch(() => undefined);
     if (relay && interaction.message) {
-      await interaction.message.edit({ content: `${interaction.message.content}\n-# ✅ ${interaction.user.username} 已回答：${answer.replace(/\n/gu, " ").slice(0, 300)}`.slice(0, 2_000), components: [] })
+      await interaction.message.edit({ components: settle(interaction.message.components, { note: `✅ ${interaction.user.username} 已回答：${answer.replace(/\n/gu, " ").slice(0, 250)}` }) })
         .catch(() => undefined);
     }
   }
@@ -590,7 +595,7 @@ export class DiscordAgentAdapter {
     await interaction.deferUpdate().catch(() => undefined);
     const returned = await this.#agent.returnToAi(channelId, interaction.user.id);
     if (!returned) return this.#ephemeral(interaction, "這張客服單目前不是真人接手狀態。");
-    await interaction.editReply({ content: `${interaction.message.content}\n-# 🤖 ${interaction.user.username} 已交還 AI`.slice(0, 2_000), components: [] }).catch(() => undefined);
+    await this.#disable(interaction, `🤖 ${interaction.user.username} 已交還 AI`);
   }
 
   async #knowledgeButton(interaction: ButtonInteraction, verb: string, id: string): Promise<void> {
@@ -608,10 +613,18 @@ export class DiscordAgentAdapter {
     const entry = this.store.decideKnowledge(id, transition[0], transition[1], interaction.user.id);
     if (!entry) return this.#ephemeral(interaction, "這筆知識的狀態已經改變。");
     if (transition[1] === "revoked") this.store.logEvent("knowledge_revoked", null, { knowledgeId: id });
-    const next = entry.status === "active" ? [row(button(`ag:kn:revoke:${id}`, "撤銷", ButtonStyle.Danger))]
-      : entry.status === "revoked" ? [row(button(`ag:kn:restore:${id}`, "恢復", ButtonStyle.Secondary))] : [];
-    await interaction.update({ content: `${interaction.message.content}\n-# ${transition[2]}（${interaction.user.username}）`.slice(0, 2_000), components: next })
-      .catch(() => undefined);
+    // 只改這筆知識的按鈕（清單訊息裡其他條目不動），換成新狀態對應的按鈕。
+    const replacement = this.#knowledgeRow(entry).components.map(item => item.toJSON() as unknown as ComponentJson);
+    const mine = (custom: string | undefined) => !!custom && custom.startsWith("ag:kn:") && custom.endsWith(`:${id}`);
+    let placed = false;
+    const components = settle(interaction.message.components, { replace: item => {
+      if (!mine(item.custom_id)) return item;
+      if (placed) return null;
+      placed = true;
+      return replacement[0] ?? null;
+    } });
+    await interaction.update({ components }).catch(() => undefined);
+    await this.#ephemeral(interaction, `${transition[2]}：**${entry.title}**`);
   }
 }
 

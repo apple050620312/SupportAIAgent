@@ -42,10 +42,11 @@ Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and comm
 - 分支：直接在 `main` 開發（2026-12-08 擁有者要求不保留多餘分支；舊功能分支已合併或封存為 tag）。
 - 進入點：`scripts/run-agent.ts`（`pnpm start:agent`）。它組合 Discord 介接（`scripts/lib/discord-agent.ts`）、帳戶工具與操作執行器（`scripts/lib/agent-services.ts`）、公開頻道（`scripts/lib/public-agent.ts`）。
 - 投遞模式 `AGENT_DELIVERY_MODE`：預設 `test`，AI 照正式流程處理，但回覆只貼到客服單內的私人預覽討論串，附 👍／👎（👎 可填正確回覆供學習）；`live` 直接回覆客戶。可用 `AGENT_LIVE_CATEGORY_IDS` 逐分類開放。
-- 代理每輪以一個結束動作收尾：回覆客戶、問真人（管理頻道回答後由代理續答）、轉人工、請求伺服器操作。客服在客服單發言即接手，輸入 `!ai` 或按按鈕交還。
+- 代理每輪以一個結束動作收尾：回覆客戶、問真人（管理頻道回答後由代理續答）、轉人工、請求伺服器操作。客服在客服單發言即接手，用 `/ai 交還` 或按按鈕交還。
 - 操作分級：唯讀工具自動；重啟／開機／關機需客戶本人按確認；重灌、改啟動參數或映像、寫檔需客服在管理頻道核准；測試模式只模擬。實際寫入還需 `AGENT_ALLOW_SERVER_ACTIONS=true` 且為 live。帳務寫入尚未實作（不猜端點，需擁有者確認 WHMCS API 與權限）。
-- 學習：問真人的回答、👎 修正、有真人參與的結案客服單、`!ai 教`、歷史客服單都會擷取成知識，自動生效並在管理頻道通知（可撤銷）。涉及價格、退款、政策的進入 `pending_owner`，只有擁有者可批准、拒絕或恢復。
-- 指標：管理頻道 `!ai 狀態 [天數]` 顯示 AI 獨立結案率（目標 80%）、評分好評率、學習與撤銷數。
+- 學習：問真人的回答、👎 修正、有真人參與的結案客服單、`/ai 教`、歷史客服單都會擷取成知識，自動生效並在管理頻道通知（可撤銷）。涉及價格、退款、政策的進入 `pending_owner`，只有擁有者可批准、拒絕或恢復。
+- 介面：一律用斜線指令（`/ai 狀態｜待批准｜知識｜撤銷｜教｜交還`）與 Discord Components V2，不使用文字指令、content 或 embeds（`scripts/lib/discord-ui.ts`）。bot 邀請需含 `applications.commands` 範圍。
+- 指標：`/ai 狀態 [天數]` 顯示 AI 獨立結案率（目標 80%）、評分好評率、學習與撤銷數。
 
 ### 規則
 

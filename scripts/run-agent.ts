@@ -75,6 +75,9 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   if (!client.isReady()) throw new AgentSetupError("Discord 連線未就緒");
   log({ event: "agent_ready", mode: config.mode, liveCategories: [...config.liveCategoryIds], serverActions: allowWrites,
     docs: !!docs, embeddings: !!embedder, knowledge: store.activeKnowledge().length });
+  // 斜線指令需要 bot 邀請時含 applications.commands 範圍；失敗不影響客服單處理。
+  await adapter.registerCommands().catch(error => log({ event: "commands_register_failed", error: error instanceof Error ? error.message : String(error),
+    hint: "請用含 applications.commands 範圍的邀請連結重新授權 bot" }));
   await adapter.scan().catch(error => log({ event: "scan_failed", error: error instanceof Error ? error.message : String(error) }));
   const publicAgent = await attachPublicAgent(client, env, { store, model, knowledge, support, adapter, log, learner })
     .catch(error => { log({ event: "public_agent_failed", error: error instanceof Error ? error.message : String(error) }); return undefined; });
