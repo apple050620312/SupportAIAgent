@@ -21,3 +21,6 @@ eval-results/
 .env.agent
 .agent-data/
 /transcripts/
+
+# 擁有者提供的備份封存（含金鑰），絕不提交
+*.tar.gz
