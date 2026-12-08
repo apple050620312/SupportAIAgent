@@ -40,7 +40,7 @@ Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and comm
 
 ### 目前狀態
 
-- 分支：`feat/autonomous-agent`。
+- 分支：直接在 `main` 開發（2026-12-08 擁有者要求不保留多餘分支；舊功能分支已合併或封存為 tag）。
 - 進入點：`scripts/run-agent.ts`（`pnpm start:agent`）。它組合 Discord 介接（`scripts/lib/discord-agent.ts`）、帳戶工具與操作執行器（`scripts/lib/agent-services.ts`）、公開頻道（`scripts/lib/public-agent.ts`）。
 - 投遞模式 `AGENT_DELIVERY_MODE`：預設 `test`，AI 照正式流程處理，但回覆只貼到客服單內的私人預覽討論串，附 👍／👎（👎 可填正確回覆供學習）；`live` 直接回覆客戶。可用 `AGENT_LIVE_CATEGORY_IDS` 逐分類開放。
 - 代理每輪以一個結束動作收尾：回覆客戶、問真人（管理頻道回答後由代理續答）、轉人工、請求伺服器操作。客服在客服單發言即接手，輸入 `!ai` 或按按鈕交還。
