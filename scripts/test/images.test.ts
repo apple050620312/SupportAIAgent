@@ -146,3 +146,11 @@ describe("看圖重新擷取與重新審核", () => {
     expect(store.activeKnowledge()).toHaveLength(0);
   });
 });
+
+describe("去除截圖中常見的編號", () => {
+  it("帳單、訂單編號換成代號，價格與連接埠保留", async () => {
+    const { scrubPersonalData } = await import("@support-ai-agent/agent");
+    expect(scrubPersonalData("帳單 #7855 已付款，訂單編號 12345，Invoice #7855，費用 NT$360，port 25565"))
+      .toBe("帳單 [編號] 已付款，訂單編號 [編號]，Invoice [編號]，費用 NT$360，port 25565");
+  });
+});
