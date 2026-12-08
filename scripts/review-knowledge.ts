@@ -29,6 +29,7 @@ function view(entry: KnowledgeEntry) {
   const old = entry.replaces ? store.getKnowledge(entry.replaces) : null;
   return { id: entry.id, kind: entry.kind, title: entry.title, body: entry.body, tags: entry.tags, source: entry.source,
     date: new Date(entry.createdAt).toISOString().slice(0, 10), retire: entry.retire, sensitive: entry.sensitive,
+    scope: entry.scopeLine ?? entry.scopeKind ?? "全部服務",
     replaces: old ? { id: old.id, title: old.title, body: old.body, status: STATUS_TEXT[old.status] } : null };
 }
 

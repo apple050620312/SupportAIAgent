@@ -32,7 +32,7 @@ export const REVIEW_PAGE = String.raw`<!DOCTYPE html>
 <body>
 <header>
   <select id="mode"><option value="pending">待批准</option><option value="active">生效中</option></select>
-  <input type="search" id="q" placeholder="搜尋標題或內容">
+  <input type="search" id="q" placeholder="搜尋標題、內容或適用服務">
   <select id="kind"><option value="">全部類型</option><option value="fact">規定</option><option value="case">案例</option></select>
   <select id="group"><option value="">全部項目</option><option value="sensitive">價格／退款／政策</option><option value="general">一般</option></select>
   <label><input type="checkbox" id="all"> 全選目前顯示的</label>
@@ -62,7 +62,7 @@ function toast(text) { const t = $("toast"); t.textContent = text; t.style.displ
 function visible() {
   const q = $("q").value.trim().toLowerCase(); const kind = $("kind").value; const group = $("group").value;
   return items.filter(item => (!kind || item.kind === kind) && (!group || (group === "sensitive") === item.sensitive)
-    && (!q || (item.title + "\n" + item.body + "\n" + item.tags.join(" ")).toLowerCase().includes(q)));
+    && (!q || (item.title + "\n" + item.body + "\n" + item.tags.join(" ") + "\n" + item.scope).toLowerCase().includes(q)));
 }
 
 function render() {
@@ -84,7 +84,7 @@ function card(item) {
     item.retire && item.replaces && !current ? item.replaces.title : item.title);
   const old = item.replaces && !current ? el("div", { className: "old" }, el("div", { className: "meta", textContent: "舊版（" + item.replaces.status + "）" + (item.retire ? "" : "：批准新版後舊版下架，拒絕則保留舊版") }),
     el("strong", { textContent: item.replaces.title }), el("div", { className: "body", textContent: item.replaces.body })) : null;
-  const meta = el("div", { className: "meta", textContent: (item.sensitive ? "價格／政策 · " : "") + (item.kind === "fact" ? "規定" : "案例") + " · " + item.date + " · 來源 " + item.source + (item.tags.length ? " · " + item.tags.join("、") : "") + (state ? " · " + state : "") });
+  const meta = el("div", { className: "meta", textContent: "適用：" + item.scope + " · " + (item.sensitive ? "價格／政策 · " : "") + (item.kind === "fact" ? "規定" : "案例") + " · " + item.date + " · 來源 " + item.source + (item.tags.length ? " · " + item.tags.join("、") : "") + (state ? " · " + state : "") });
   const actions = el("div", { className: "actions" });
   const content = el("div", {}, title, meta, body, ...(old ? [old] : []), actions);
   if (!state && mode === "active") {
