@@ -151,9 +151,9 @@ export class SupportAgent {
         execute: ({ message, resolved }) => { decision ??= { type: "reply", text: cleanCustomerText(message), resolved: resolved === true }; return "已送出"; }
       }),
       ask_staff: tool({
-        description: "向內部真人客服提問。客戶會先收到 customer_notice，真人回答後你會繼續回覆客戶。",
+        description: "向內部真人客服提問。客戶會先收到 customer_notice，真人回答後你會繼續回覆客戶。需要客戶提供的資料先用 reply_to_customer 問齊再用這個。",
         inputSchema: jsonSchema<{ question: string; customer_notice: string }>({ type: "object", properties: {
-          question: { type: "string", minLength: 1, maxLength: 1_500, description: "給真人客服的具體問題，附上你已查到的事實" },
+          question: { type: "string", minLength: 1, maxLength: 1_500, description: "給真人客服的具體問題，附上客戶提供的資料與你已查到的事實" },
           customer_notice: { type: "string", minLength: 1, maxLength: 600, description: "告訴客戶你正在確認的訊息" }
         }, required: ["question", "customer_notice"], additionalProperties: false }),
         execute: ({ question, customer_notice }) => {
@@ -162,7 +162,7 @@ export class SupportAgent {
         }
       }),
       handoff_to_staff: tool({
-        description: "轉給真人客服接手。summary 給客服看（問題、已查到的事實、已嘗試的步驟），customer_notice 給客戶看。",
+        description: "轉給真人客服接手。需要客戶提供的資料先用 reply_to_customer 問齊再轉交。summary 給客服看（客戶要什麼、客戶提供的資料、已查到的事實、已嘗試的步驟、還缺什麼），customer_notice 給客戶看。",
         inputSchema: jsonSchema<{ summary: string; customer_notice: string }>({ type: "object", properties: {
           summary: { type: "string", minLength: 1, maxLength: 1_500 },
           customer_notice: { type: "string", minLength: 1, maxLength: 600 }
