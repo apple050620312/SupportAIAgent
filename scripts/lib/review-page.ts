@@ -1,10 +1,10 @@
-/** 待批准知識審核頁（由 scripts/review-knowledge.ts 提供）。內容一律以 textContent 寫入，不解析 HTML。 */
+/** 知識審核頁（由 scripts/review-knowledge.ts 提供）：審核待批准知識，或檢查並下架生效中的知識。內容一律以 textContent 寫入，不解析 HTML。 */
 export const REVIEW_PAGE = String.raw`<!DOCTYPE html>
 <html lang="zh-Hant-TW">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>待批准知識審核</title>
+<title>知識審核</title>
 <style>
   :root { color-scheme: light dark; --line: #8884; --muted: #888; --ok: #1a7f37; --bad: #cf222e; }
   body { font: 15px/1.6 system-ui, "Noto Sans TC", sans-serif; margin: 0; }
@@ -31,13 +31,14 @@ export const REVIEW_PAGE = String.raw`<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <h1>待批准知識</h1>
+  <select id="mode"><option value="pending">待批准</option><option value="active">生效中</option></select>
   <input type="search" id="q" placeholder="搜尋標題或內容">
   <select id="kind"><option value="">全部類型</option><option value="fact">規定</option><option value="case">案例</option></select>
-  <select id="group"><option value="">全部項目</option><option value="new">全新</option><option value="replace">取代舊版</option><option value="retire">建議下架</option></select>
+  <select id="group"><option value="">全部項目</option><option value="new">全新</option><option value="replace">取代舊版</option><option value="retire">建議下架</option><option value="sensitive">價格／退款／政策</option></select>
   <label><input type="checkbox" id="all"> 全選目前顯示的</label>
   <button class="ok" id="approveSel">批准選取</button>
   <button class="bad" id="rejectSel">拒絕選取</button>
+  <button class="bad" id="revokeSel" hidden>下架選取</button>
   <span id="count"></span>
 </header>
 <main id="list"></main>
@@ -45,6 +46,7 @@ export const REVIEW_PAGE = String.raw`<!DOCTYPE html>
 <script>
 const token = new URLSearchParams(location.search).get("t") || "";
 let items = [];
+let mode = "pending";
 const decided = new Map();
 const $ = id => document.getElementById(id);
 const el = (tag, props = {}, ...children) => { const node = Object.assign(document.createElement(tag), props); node.append(...children); return node; };
@@ -60,14 +62,14 @@ function toast(text) { const t = $("toast"); t.textContent = text; t.style.displ
 function visible() {
   const q = $("q").value.trim().toLowerCase(); const kind = $("kind").value; const group = $("group").value;
   const groupOf = item => item.retire ? "retire" : item.replaces ? "replace" : "new";
-  return items.filter(item => (!kind || item.kind === kind) && (!group || groupOf(item) === group)
+  return items.filter(item => (!kind || item.kind === kind) && (!group || (group === "sensitive" ? item.sensitive : groupOf(item) === group))
     && (!q || (item.title + "\n" + item.body + "\n" + item.tags.join(" ") + "\n" + (item.replaces ? item.replaces.title + "\n" + item.replaces.body : "")).toLowerCase().includes(q)));
 }
 
 function render() {
   const shown = visible();
   const pending = items.filter(item => !decided.has(item.id)).length;
-  $("count").textContent = "顯示 " + shown.length + " 筆，尚未決定 " + pending + " 筆";
+  $("count").textContent = "顯示 " + shown.length + " 筆，" + (mode === "active" ? "生效中 " : "尚未決定 ") + pending + " 筆";
   $("list").replaceChildren(...shown.map(card));
   $("all").checked = false;
 }
@@ -79,12 +81,14 @@ function card(item) {
   const body = el("div", { className: "body", textContent: item.retire ? "看圖重新判斷後，這張客服單沒有值得學的內容。批准＝下架下面的舊知識；拒絕＝保留舊知識。" : item.body });
   const title = el("h2", {}, ...(item.retire ? [el("span", { className: "badge bad", textContent: "建議下架" })] : item.replaces ? [el("span", { className: "badge", textContent: "看圖新版" })] : []),
     item.retire && item.replaces ? item.replaces.title : item.title);
-  const old = item.replaces ? el("div", { className: "old" }, el("div", { className: "meta", textContent: "舊版（" + item.replaces.status + "）" + (item.retire ? "" : "：批准新版後舊版下架，拒絕則保留舊版") }),
+  const old = item.replaces ? el("div", { className: "old" }, el("div", { className: "meta", textContent: "舊版（" + item.replaces.status + "）" + (item.retire || mode === "active" ? "" : "：批准新版後舊版下架，拒絕則保留舊版") }),
     el("strong", { textContent: item.replaces.title }), el("div", { className: "body", textContent: item.replaces.body })) : null;
-  const meta = el("div", { className: "meta", textContent: (item.kind === "fact" ? "規定" : "案例") + " · " + item.date + " · 來源 " + item.source + (item.tags.length ? " · " + item.tags.join("、") : "") + (state ? " · " + state : "") });
+  const meta = el("div", { className: "meta", textContent: (item.sensitive ? "價格／政策 · " : "") + (item.kind === "fact" ? "規定" : "案例") + " · " + item.date + " · 來源 " + item.source + (item.tags.length ? " · " + item.tags.join("、") : "") + (state ? " · " + state : "") });
   const actions = el("div", { className: "actions" });
   const content = el("div", {}, title, meta, body, ...(old ? [old] : []), actions);
-  if (!state) {
+  if (!state && mode === "active") {
+    actions.append(el("button", { className: "bad", textContent: "下架", onclick: () => revoke([item.id]) }));
+  } else if (!state) {
     actions.append(
       el("button", { className: "ok", textContent: "批准", onclick: () => decide([item.id], "approve") }),
       el("button", { className: "bad", textContent: "拒絕", onclick: () => decide([item.id], "reject") }),
@@ -114,12 +118,33 @@ async function decide(ids, decision) {
   } catch { toast("操作失敗"); }
 }
 
+async function revoke(ids) {
+  if (!ids.length) return toast("沒有選取任何項目");
+  if (!confirm("下架 " + ids.length + " 筆？下架後 AI 不再使用。")) return;
+  try {
+    const { changed } = await api("/api/revoke", { ids });
+    for (const id of ids) decided.set(id, "已下架");
+    toast("已下架 " + changed + " 筆");
+    render();
+  } catch { toast("操作失敗"); }
+}
+
+function load() {
+  mode = $("mode").value;
+  decided.clear(); items = [];
+  $("approveSel").hidden = $("rejectSel").hidden = mode === "active";
+  $("revokeSel").hidden = mode !== "active";
+  $("list").textContent = "載入中…";
+  api(mode === "active" ? "/api/active" : "/api/pending").then(data => { items = data; render(); }).catch(() => { $("list").textContent = "無法載入，請確認網址中的存取碼。"; });
+}
+
 const selected = () => [...document.querySelectorAll("article input[type=checkbox]:checked")].map(box => box.dataset.id);
 $("approveSel").onclick = () => decide(selected(), "approve");
 $("rejectSel").onclick = () => decide(selected(), "reject");
+$("revokeSel").onclick = () => revoke(selected());
 $("all").onchange = event => document.querySelectorAll("article input[type=checkbox]:not(:disabled)").forEach(box => box.checked = event.target.checked);
-$("q").oninput = render; $("kind").onchange = render; $("group").onchange = render;
-api("/api/pending").then(data => { items = data; render(); }).catch(() => { $("list").textContent = "無法載入，請確認網址中的存取碼。"; });
+$("q").oninput = render; $("kind").onchange = render; $("group").onchange = render; $("mode").onchange = load;
+load();
 </script>
 </body>
 </html>`;

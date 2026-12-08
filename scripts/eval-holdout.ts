@@ -1,10 +1,11 @@
 /**
  * 用保留測試集評估新代理：每題只給客戶在真人回覆前說的話，看 AI 的第一個回應，再由評審模型對照真人客服的實際處理評分。
  *
- * 用法：pnpm eval:holdout [--transcripts transcripts] [--limit N] [--concurrency 5] [--staff-ids id,id] [--no-account] [--no-images]
+ * 用法：pnpm eval:holdout [--transcripts transcripts] [--limit N] [--concurrency 5] [--staff-ids id,id] [--no-account] [--no-images] [--rerun-errors <結果檔>]
  * 需要先執行過 ingest-history（產生 .agent-data/holdout.json），或用 --holdout <檔案> 指定。
  * 歷史客服單沒有當時的帳戶狀態：預設由模擬器依真人客服的處理推測工具結果（--no-account 則不提供帳戶工具）。
  * 客戶附的圖片會一起交給代理（--no-images 關閉）。結果分「文件可回答」與「需要帳戶狀態」兩類。
+ * --rerun-errors 只重跑上次結果中因逾時或限流而失敗的題目，並與其餘結果合併計分。
  * 結果寫入 eval-results/（不進版控，內含客戶對話）。
  */
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
@@ -31,7 +32,8 @@ for (const file of [".env.agent", ".env.ticket-support"]) {
 const { values: args } = parseArgs({ options: {
   transcripts: { type: "string" }, holdout: { type: "string" }, limit: { type: "string" }, concurrency: { type: "string" },
   "staff-ids": { type: "string" }, "min-staff-tickets": { type: "string" },
-  "no-account": { type: "boolean", default: false }, "no-images": { type: "boolean", default: false }
+  "no-account": { type: "boolean", default: false }, "no-images": { type: "boolean", default: false },
+  "rerun-errors": { type: "string" }
 } });
 const env = process.env;
 const paths = agentPaths(env);
@@ -60,9 +62,16 @@ if (!args["no-images"]) {
     if (withImages) byId.set(id, withImages);
   }
 }
-const cases = holdoutIds.map(id => byId.get(id)).filter(transcript => transcript !== undefined)
+const allCases = holdoutIds.map(id => byId.get(id)).filter(transcript => transcript !== undefined)
   .map(transcript => buildCase(transcript, staff)).filter(item => item !== null)
   .slice(0, args.limit ? Number.parseInt(args.limit, 10) : undefined);
+// 重跑上次失敗的題目：沿用其餘已有結果。
+const previous: CaseResult[] = args["rerun-errors"]
+  ? (JSON.parse(await readFile(resolve(args["rerun-errors"]), "utf8")) as { results: CaseResult[] }).results.filter(result => result.decision !== "error")
+  : [];
+const done = new Set(previous.map(result => result.id));
+const cases = allCases.filter(item => !done.has(item.id));
+if (previous.length) console.log(`沿用上次 ${previous.length} 題結果，重跑 ${cases.length} 題。`);
 
 console.log(`保留測試集 ${holdoutIds.length} 張，可出題 ${cases.length} 題（其餘缺少客服回覆前的客戶訊息）。`);
 
@@ -84,7 +93,9 @@ if (paths.knowledgeRoot) {
 const knowledge = new CombinedRetriever(docs, new LearnedKnowledgeRetriever(store, embedder));
 // 與正式環境一致：啟用依據檢查。
 const agentModel = createAgentModel(env);
-const agent = new SupportAgent({ model: agentModel, grounding: createGroundingChecker(agentModel), maxSteps: 12, timeoutMs: 150_000,
+const agent = new SupportAgent({ model: agentModel, grounding: createGroundingChecker(agentModel), maxSteps: 12,
+  // 模擬帳戶工具每次都要多呼叫一次模型，比正式環境慢，給較長時間。
+  timeoutMs: 300_000,
   ...(args["no-images"] ? {} : { images: dataUrlImageLoader() }) });
 // 評審預設用不同的模型，避免自己評自己。
 const judge = createAgentModel(env, { modelId: env.JUDGE_MODEL_ID || "gpt-6.1-sol" });
@@ -95,7 +106,11 @@ console.log(`文件知識 ${docs ? "已載入" : "無"}；學到的知識 ${stor
 async function retry<T>(task: () => Promise<T>, attempts = 3): Promise<T> {
   let last: unknown;
   for (let attempt = 0; attempt < attempts; attempt++) {
-    try { return await task(); } catch (error) { last = error; }
+    try { return await task(); } catch (error) {
+      last = error;
+      // 限流或暫時無法服務時，等一下再試。
+      if (attempt < attempts - 1) await new Promise(wake => setTimeout(wake, 10_000 * (attempt + 1)));
+    }
   }
   throw last;
 }
@@ -129,7 +144,7 @@ async function evaluate(item: HoldoutCase): Promise<CaseResult> {
   }
 }
 
-const results: CaseResult[] = [];
+const results: CaseResult[] = [...previous];
 const concurrency = Math.max(1, Number.parseInt(args.concurrency ?? env.AGENT_CONCURRENCY ?? "5", 10));
 let next = 0;
 await Promise.all(Array.from({ length: concurrency }, async () => {
@@ -137,7 +152,7 @@ await Promise.all(Array.from({ length: concurrency }, async () => {
     const item = cases[next++];
     if (!item) break;
     results.push(await evaluate(item));
-    if (results.length % 10 === 0) console.log(`${results.length}/${cases.length}`);
+    if (results.length % 10 === 0) console.log(`${results.length}/${allCases.length}`);
   }
 }));
 

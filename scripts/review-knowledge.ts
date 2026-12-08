@@ -1,5 +1,5 @@
 /**
- * 擁有者批次審核「待批准」知識（價格、退款、政策類）的本機網頁。
+ * 擁有者批次審核「待批准」知識（價格、退款、政策類）的本機網頁；也可切到「生效中」檢查並下架已生效的知識。
  * 用法：pnpm review:knowledge [--port 8787]，開啟終端機印出的網址（含一次性存取碼）。
  * 只聽 127.0.0.1；在遠端伺服器上請用 SSH 通道（ssh -L 8787:127.0.0.1:8787 主機）開啟。
  */
@@ -28,7 +28,7 @@ const STATUS_TEXT: Readonly<Record<KnowledgeEntry["status"], string>> = { active
 function view(entry: KnowledgeEntry) {
   const old = entry.replaces ? store.getKnowledge(entry.replaces) : null;
   return { id: entry.id, kind: entry.kind, title: entry.title, body: entry.body, tags: entry.tags, source: entry.source,
-    date: new Date(entry.createdAt).toISOString().slice(0, 10), retire: entry.retire,
+    date: new Date(entry.createdAt).toISOString().slice(0, 10), retire: entry.retire, sensitive: entry.sensitive,
     replaces: old ? { id: old.id, title: old.title, body: old.body, status: STATUS_TEXT[old.status] } : null };
 }
 
@@ -79,6 +79,20 @@ const server = createServer((request, response) => {
     if (request.method === "GET" && url.pathname === "/") return send(response, 200, REVIEW_PAGE, "text/html; charset=utf-8");
     if (request.method === "GET" && url.pathname === "/api/pending") {
       return send(response, 200, JSON.stringify(pendingViews()));
+    }
+    if (request.method === "GET" && url.pathname === "/api/active") {
+      return send(response, 200, JSON.stringify(store.listKnowledge("active", 100_000).map(view)));
+    }
+    if (request.method === "POST" && url.pathname === "/api/revoke") {
+      const body = await readJson(request) as { ids?: unknown };
+      if (!Array.isArray(body.ids)) return send(response, 400, JSON.stringify({ error: "bad request" }));
+      let changed = 0;
+      for (const id of body.ids.filter((value): value is string => typeof value === "string").slice(0, 5_000)) {
+        if (!store.decideKnowledge(id, ["active"], "revoked", reviewer)) continue;
+        changed++;
+        store.logEvent("knowledge_revoked", null, { knowledgeId: id, via: "review_page" });
+      }
+      return send(response, 200, JSON.stringify({ changed }));
     }
     if (request.method === "POST" && url.pathname === "/api/decide") {
       const body = await readJson(request) as { ids?: unknown; decision?: unknown };
