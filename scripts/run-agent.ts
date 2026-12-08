@@ -4,10 +4,10 @@ import {
   CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createAgentModel, createGroundingChecker,
   type Embedder, type KnowledgeRetriever
 } from "@support-ai-agent/agent";
-import { AgentStore } from "@support-ai-agent/store";
+import { AgentStore, type TicketRecord } from "@support-ai-agent/store";
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
 import { AgentSetupError, agentPaths, loadAgentDiscordConfig, prepareAgentProviders } from "./lib/agent-setup.js";
-import { coreActionExecutor, customerToolsFor, docsRetriever, publicFailure } from "./lib/agent-services.js";
+import { coreActionExecutor, customerToolsFor, docsRetriever, publicFailure, ticketGreetingFor } from "./lib/agent-services.js";
 import { DiscordAgentAdapter } from "./lib/discord-agent.js";
 import { attachPublicAgent } from "./lib/public-agent.js";
 import { loadTicketKnowledge } from "./lib/ticket-support-setup.js";
@@ -63,6 +63,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     tools: ticket => Promise.resolve(support.resolveCustomer({ actor: { discordUserId: ticket.customerId }, correlationId: "agent-identity" }))
       .then(() => ({ tools: customerToolsFor(ticket, support, store) }))
       .catch((error: unknown) => ({ tools: null, unavailableReason: publicFailure(error).publicMessage })),
+    ...(env.AGENT_TICKET_GREETING === "false" ? {} : { greeting: (ticket: TicketRecord, displayName?: string) => ticketGreetingFor(ticket, support, displayName) }),
     quietMs: Number(env.AGENT_QUIET_MS ?? 8_000)
   });
   adapter.bind(coordinator);

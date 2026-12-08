@@ -329,3 +329,64 @@ describe("學習與檢索", () => {
     expect(scrubPersonalData("IP 1.2.3.4:25565 使用者 <@123456789012345678> 金鑰 ptlc_abcdefghijklmnopqrstuv")).toBe("IP [IP] 使用者 [使用者] 金鑰 [金鑰]");
   });
 });
+
+describe("開單問候摘要", () => {
+  function greetingSetup(mode: "test" | "live", greeting: () => Promise<string | null>) {
+    const store = new AgentStore(":memory:");
+    const sent: string[] = [];
+    const previews: { kind: string; text: string; note?: string }[] = [];
+    let id = 0;
+    const coordinator = new TicketCoordinator({
+      store, knowledge: noKnowledge, quietMs: 0, greeting,
+      agent: new SupportAgent({ model: model(call("reply_to_customer", { message: "我來看看。" })) }),
+      delivery: {
+        sendToCustomer: (_ticket, value) => { sent.push(value); return Promise.resolve(`out-${++id}`); },
+        postPreview: (_ticket, preview) => { previews.push(preview); return Promise.resolve(`preview-${++id}`); },
+        postActionConfirmation: () => Promise.resolve()
+      },
+      staff: { askStaff: () => Promise.resolve(undefined), notifyHandoff: () => Promise.resolve(), requestApproval: () => Promise.resolve() },
+      tools: () => Promise.resolve({ tools: fakeTools() })
+    });
+    const open = (greet: boolean) => coordinator.openTicket({ channelId: "c1", guildId: "g1", customerId: "cust", mode, serviceRef: null },
+      greet ? { greet: { displayName: "小明" } } : {});
+    return { store, sent, previews, coordinator, open };
+  }
+
+  it("新單先發問候，再回覆客戶第一則訊息，代理也看得到問候內容", async () => {
+    const h = greetingSetup("live", () => Promise.resolve("你好，小明。伺服器：生存服 — 運行中"));
+    h.open(true);
+    h.coordinator.customerMessage({ channelId: "c1", messageId: "m1", authorId: "cust", content: "連不上" });
+    await h.coordinator.idle();
+    expect(h.sent).toEqual(["你好，小明。伺服器：生存服 — 運行中", "我來看看。"]);
+    expect(h.store.transcript("c1")[0]).toMatchObject({ role: "agent", delivered: true });
+  });
+
+  it("測試模式貼到審閱討論串", async () => {
+    const h = greetingSetup("test", () => Promise.resolve("你好"));
+    h.open(true);
+    await h.coordinator.idle();
+    expect(h.sent).toEqual([]);
+    expect(h.previews[0]).toMatchObject({ kind: "notice", text: "你好" });
+  });
+
+  it("重啟補登的舊單、查詢失敗、或查詢期間客服已接手時不發", async () => {
+    const replay = greetingSetup("live", () => Promise.resolve("你好"));
+    replay.open(false);
+    await replay.coordinator.idle();
+    expect(replay.sent).toEqual([]);
+
+    const failing = greetingSetup("live", () => Promise.reject(new Error("down")));
+    failing.open(true);
+    await failing.coordinator.idle();
+    expect(failing.sent).toEqual([]);
+
+    let release!: (value: string) => void;
+    const slow = greetingSetup("live", () => new Promise(resolve => { release = resolve; }));
+    slow.open(true);
+    slow.coordinator.staffMessage({ channelId: "c1", messageId: "s1", authorId: "staff", content: "我來處理" });
+    await new Promise(resolve => setTimeout(resolve, 0)); // 等問候開始查詢
+    release("你好");
+    await slow.coordinator.idle();
+    expect(slow.sent).toEqual([]);
+  });
+});

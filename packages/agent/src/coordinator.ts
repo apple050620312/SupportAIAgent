@@ -42,6 +42,8 @@ export interface CoordinatorDependencies {
   readonly learner?: Learner;
   /** 依客服單建立綁定已驗證客戶的帳戶工具；無法建立時回傳原因。 */
   readonly tools: (ticket: TicketRecord) => Promise<{ tools: CustomerTools | null; unavailableReason?: string }>;
+  /** 開單問候摘要：唯讀查詢客戶的服務與帳單，組成一則問候；查不到時回傳 null。 */
+  readonly greeting?: (ticket: TicketRecord, displayName?: string) => Promise<string | null>;
   /** 客戶連續訊息的靜默合併時間。 */
   readonly quietMs?: number;
   readonly log?: (event: Record<string, unknown>) => void;
@@ -95,12 +97,31 @@ export class TicketCoordinator {
     this.#timers.clear();
   }
 
-  openTicket(ticket: NewTicket): TicketRecord {
+  /** 納入客服單。greet 只用於剛開的新單（重啟補登的舊單不問候）。 */
+  openTicket(ticket: NewTicket, options: { greet?: { displayName?: string } } = {}): TicketRecord {
     const existing = this.deps.store.getTicket(ticket.channelId);
     if (existing) return existing;
     const opened = this.deps.store.openTicket(ticket);
     this.deps.store.logEvent("ticket_opened", ticket.channelId, { mode: ticket.mode, category: ticket.categoryLabel ?? null });
+    if (options.greet && this.deps.greeting) {
+      // 排在同一張單的佇列最前面：客戶第一則訊息的回覆會在問候之後，代理也能從逐字稿看到查到的資料。
+      void this.#enqueue(ticket.channelId, () => this.#greet(ticket.channelId, options.greet?.displayName));
+    }
     return opened;
+  }
+
+  async #greet(channelId: string, displayName: string | undefined): Promise<void> {
+    const ticket = this.deps.store.getTicket(channelId);
+    if (!ticket || ticket.state === "CLOSED") return;
+    const text = await this.deps.greeting!(ticket, displayName).catch(() => null);
+    const current = this.deps.store.getTicket(channelId);
+    // 查詢期間客服已接手或單已關閉就不發。
+    if (!text || !current || current.state !== "AI_ACTIVE") return;
+    // 逐字稿裡排在開單時間：客戶若在查詢期間先發言，代理仍會把客戶訊息當成最新一則來回覆。
+    const first = this.deps.store.transcript(channelId)[0];
+    const at = Math.min(current.createdAt, first ? first.createdAt - 1 : Number.POSITIVE_INFINITY);
+    await this.#deliver(current, "notice", text, "開單問候摘要（自動查詢的帳戶資料）", at);
+    this.#log({ event: "ticket_greeted", channelId });
   }
 
   /** 客戶訊息：記入逐字稿，靜默一段時間後合併處理。 */
@@ -317,13 +338,14 @@ export class TicketCoordinator {
     await this.#apply(current, result.decision);
   }
 
-  async #deliver(ticket: TicketRecord, kind: "reply" | "notice" | "handoff" | "action", text: string, note?: string): Promise<void> {
+  async #deliver(ticket: TicketRecord, kind: "reply" | "notice" | "handoff" | "action", text: string, note?: string, createdAt?: number): Promise<void> {
+    const at = createdAt === undefined ? {} : { createdAt };
     if (ticket.mode === "live") {
       const id = await this.deps.delivery.sendToCustomer(ticket, text);
-      this.deps.store.appendMessage({ id, channelId: ticket.channelId, role: "agent", authorId: null, content: text, delivered: true });
+      this.deps.store.appendMessage({ id, channelId: ticket.channelId, role: "agent", authorId: null, content: text, delivered: true, ...at });
     } else {
       const id = await this.deps.delivery.postPreview(ticket, { kind, text, ...(note ? { note } : {}) });
-      this.deps.store.appendMessage({ id, channelId: ticket.channelId, role: "agent", authorId: null, content: text, delivered: false });
+      this.deps.store.appendMessage({ id, channelId: ticket.channelId, role: "agent", authorId: null, content: text, delivered: false, ...at });
     }
   }
 

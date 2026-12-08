@@ -6,6 +6,7 @@ import { WHMCS_LATEST_INVOICE_REF } from "@support-ai-agent/whmcs";
 import { SupportDomainError } from "../../apps/support-core/dist/src/domain/errors.js";
 import type { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
 import type { SupportKnowledgeService } from "../../apps/support-core/dist/src/services/support-knowledge-service.js";
+import { fetchTicketGreeting } from "./ticket-greeting.js";
 
 /** Support Core 的網域錯誤轉成可以讓模型看到的說明；其他錯誤一律通用化。 */
 export function publicFailure(error: unknown): ToolFailure {
@@ -96,6 +97,20 @@ export function customerToolsFor(ticket: TicketRecord, support: HostingSupportSe
       return { latest: { status: invoice.status, amount: invoice.amountMinor / 100, currency: invoice.currency } };
     })
   };
+}
+
+/**
+ * 開單問候摘要：經 Support Core 唯讀查詢開單者的服務、伺服器與最近帳單。
+ * 身分一律取自已驗證的開單者；任一查詢失敗只影響該段內容。
+ */
+export function ticketGreetingFor(ticket: TicketRecord, support: HostingSupportService, displayName?: string): Promise<string> {
+  const actor = () => actorFor(ticket);
+  return fetchTicketGreeting({
+    identity: () => support.resolveCustomer(actor()).then(() => ({ linked: true })),
+    services: () => support.listMyServices(actor()),
+    servers: () => support.listMyServers(actor()),
+    invoice: () => support.getInvoice(actor(), WHMCS_LATEST_INVOICE_REF)
+  }, displayName);
 }
 
 /** 代理的操作請求轉成 Support Core 的型別化操作。 */

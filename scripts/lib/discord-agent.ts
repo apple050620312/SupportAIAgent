@@ -318,7 +318,12 @@ export class DiscordAgentAdapter {
     if (message.author.bot) {
       if (edited) return;
       const opening = parseOpening(message, this.config.ticketBotId, this.config.whmcsServicePage);
-      if (opening) { this.#admit(channel, opening); return; }
+      if (opening) {
+        // 剛開的新單：附上問候摘要（顯示名稱取自快取，取不到時問候不具名）。
+        const displayName = channel.guild.members.cache.get(opening.customerId)?.displayName;
+        this.#admit(channel, opening, { greet: displayName ? { displayName } : {} });
+        return;
+      }
       if (isClosedNotice(message, this.config.ticketBotId)) await this.#agent.closeTicket(channel.id);
       return;
     }
@@ -391,9 +396,9 @@ export class DiscordAgentAdapter {
     await reply("指令：`!ai 狀態 [天數]`、`!ai 待批准`、`!ai 知識 [來源]`、`!ai 撤銷 <ID>`、`!ai 教 <要 AI 記住的規定>`");
   }
 
-  #admit(channel: TextChannel, opening: OpeningInfo): TicketRecord {
+  #admit(channel: TextChannel, opening: OpeningInfo, options: { greet?: { displayName?: string } } = {}): TicketRecord {
     const ticket = this.#agent.openTicket({ channelId: channel.id, guildId: channel.guildId, customerId: opening.customerId,
-      categoryId: channel.parentId, categoryLabel: opening.categoryLabel, mode: this.modeFor(channel.parentId), serviceRef: opening.serviceRef });
+      categoryId: channel.parentId, categoryLabel: opening.categoryLabel, mode: this.modeFor(channel.parentId), serviceRef: opening.serviceRef }, options);
     this.log({ event: "ticket_admitted", channelId: channel.id, mode: ticket.mode });
     return ticket;
   }
