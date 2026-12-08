@@ -113,6 +113,7 @@ export class DiscordAgentAdapter {
     private readonly log: (event: Record<string, unknown>) => void = event => console.log(JSON.stringify(event)),
     private readonly teach?: (text: string, userId: string) => Promise<KnowledgeEntry | null>) {}
 
+  #managementGuildId: string | null = null;
   #publicRelay: ((relay: RelayRecord, answer: string) => Promise<void>) | undefined;
 
   bind(coordinator: TicketCoordinator): void { this.#coordinator = coordinator; }
@@ -311,8 +312,12 @@ export class DiscordAgentAdapter {
   }
 
   /** 在客服 Discord 伺服器註冊 /ai 指令（伺服器指令立即生效）。 */
+  /** 管理頻道可能在另一個 Discord 伺服器；兩邊都註冊 /ai。 */
   async registerCommands(): Promise<void> {
     await this.#guild().commands.set([AI_COMMAND.toJSON()]);
+    const management = await this.#management();
+    this.#managementGuildId = management.guildId;
+    if (management.guildId !== this.config.guildId) await management.guild.commands.set([AI_COMMAND.toJSON()]);
   }
 
   // ── 事件 ──────────────────────────────────────────────────
@@ -381,7 +386,7 @@ export class DiscordAgentAdapter {
   // ── /ai 斜線指令 ──────────────────────────────────────────
 
   async #slashCommand(interaction: ChatInputCommandInteraction): Promise<void> {
-    if (interaction.guildId !== this.config.guildId) return;
+    if (interaction.guildId !== this.config.guildId && interaction.guildId !== this.#managementGuildId) return;
     const reply = (spec: Parameters<typeof cards>[0]) =>
       interaction.reply({ components: cards(spec), flags: EPHEMERAL_V2, allowedMentions: noMentions }).then(() => undefined);
     if (!await this.isStaff(interaction.user.id)) return reply({ body: "這個指令只限客服人員。" });
