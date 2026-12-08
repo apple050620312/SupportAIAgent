@@ -1,9 +1,11 @@
-import { hasToolCall, jsonSchema, stepCountIs, tool, ToolLoopAgent, type FilePart, type LanguageModel, type TextPart, type ToolSet } from "ai";
+import { jsonSchema, stepCountIs, tool, ToolLoopAgent, type FilePart, type LanguageModel, type TextPart, type ToolSet } from "ai";
 import { MAX_TURN_IMAGES, type ImageLoader } from "./images.js";
 import { buildTurnPrompt, SYSTEM_PROMPT } from "./prompt.js";
+import { ACTION_KINDS, ACTIONS, isActionKind, type ServerActionKind } from "./actions.js";
 import type {
-  AgentDecision, AgentToolCall, AgentTurnInput, AgentTurnResult, KnowledgePassage, ServerActionKind
+  AgentDecision, AgentToolCall, AgentTurnInput, AgentTurnResult, KnowledgePassage
 } from "./types.js";
+import type { PermissionMode } from "@support-ai-agent/store";
 
 /** 工具失敗時可以讓模型看到的說明；其他錯誤一律以通用訊息取代，避免洩漏內部細節。 */
 export class ToolFailure extends Error {
@@ -27,9 +29,10 @@ export interface AgentOptions {
 /** 交給模型的圖片與對應的逐字稿（附圖位置標上編號）。 */
 interface TurnImages { readonly transcript: AgentTurnInput["transcript"]; readonly parts: readonly (TextPart | FilePart)[] }
 
-const TERMINAL_TOOLS = ["reply_to_customer", "ask_staff", "request_server_action"] as const;
-const ACTION_KINDS: readonly ServerActionKind[] = ["restart", "start", "stop", "kill", "reinstall", "update_startup_variable",
-  "update_docker_image", "write_file", "move_file"];
+/** request_server_action 的操作清單說明。 */
+const ACTION_CATALOG = ACTION_KINDS.map(kind => `- ${kind}：${ACTIONS[kind].label}${ACTIONS[kind].params ? `（${ACTIONS[kind].params}）` : ""}${"staff" in ACTIONS[kind] ? "【客服核准】" : ""}`).join("\n");
+const SERVER_TOPICS = ["details", "backups", "databases", "schedules", "schedule", "allocations", "subusers", "activity", "console", "file_download_link", "backup_download_link"] as const;
+const ACCOUNT_TOPICS = ["profile", "services", "invoices", "invoice", "orders", "transactions", "domains", "addons", "credits", "quotes", "emails", "catalog", "payment_methods", "upgrade_options"] as const;
 /** 回覆中出現這些內容時，才需要檢查是否有知識庫依據。 */
 const POLICY_CLAIM = /退款|退費|補償|賠償|價格|費用|收費|折扣|優惠|方案|保證|承諾|期限|天內|小時內|工作天|NT\$|\$\s?\d|\d+\s?(?:元|塊|%|％)|政策|規定|條款|終止|刪除|停用|暫停|到期|續費|自動扣款|自動升級|自動開通|補繳|差額|升級|降級|轉移|轉讓|保留|refund|price|guarantee|policy/iu;
 const MAX_TOOL_TEXT = 6_000;
@@ -164,19 +167,44 @@ export class SupportAgent {
       }),
       ...(input.tools ? {
         request_server_action: tool({
-          description: "請求對客戶伺服器執行操作。restart/start/stop 由客戶在客服單按確認；其他操作需客服核准。params：update_startup_variable 用 key、value；update_docker_image 用 image；write_file 用 path、content；move_file 用 from、to。",
+          description: `請求執行一個操作（每次一個，結束這輪）。伺服器操作依這張客服單的授權模式處理：每次詢問模式會把 customer_notice 當成問題問客戶並附同意按鈕；交給 AI 審核模式由審核模型決定後直接執行；唯讀或尚未授權時不能用。標【客服核准】的操作一律由客服核准。參數都用字串（布林用 "true"/"false"，清單用 JSON 陣列）。可用的操作：\n${ACTION_CATALOG}`,
           inputSchema: jsonSchema<{ action: ServerActionKind; serviceRef?: string; params?: Record<string, string>; reason: string; customer_notice: string }>({
             type: "object", properties: {
               action: { type: "string", enum: [...ACTION_KINDS] },
               ...optionalService,
               params: { type: "object", additionalProperties: { type: "string", maxLength: 20_000 } },
-              reason: { type: "string", minLength: 1, maxLength: 800, description: "為什麼需要這個操作（給核准者看）" },
-              customer_notice: { type: "string", minLength: 1, maxLength: 800, description: "向客戶說明即將執行的操作與影響" }
+              reason: { type: "string", minLength: 1, maxLength: 800, description: "為什麼需要這個操作、預期結果（給審核者看）" },
+              customer_notice: { type: "string", minLength: 1, maxLength: 800, description: "用白話對客戶說明要做什麼、為什麼、會有什麼影響（例如會中斷連線、會刪除哪些檔案）。每次詢問模式下要寫成徵求同意的問句" }
             }, required: ["action", "reason", "customer_notice"], additionalProperties: false
           }),
           execute: ({ action, serviceRef, params, reason, customer_notice }) => {
+            if (!isActionKind(action)) return { error: `沒有 ${String(action)} 這個操作。` };
+            const problem = input.validateAction?.(action, params ?? {}) ?? null;
+            // 參數有問題時不結束這輪，讓模型修正後再送。
+            if (problem) return { error: `參數有問題：${problem}` };
             decision ??= { type: "action", kind: action, serviceRef: serviceRef ?? null, params: params ?? {}, reason: reason.trim(),
               customerNotice: cleanCustomerText(customer_notice) };
+            return "已送出";
+          }
+        }),
+        request_server_access: tool({
+          description: "第一次需要查看或操作客戶的伺服器（日誌、檔案、設定、主控台或任何修改）前呼叫，結束這輪：客戶會看到免責聲明並選擇授權方式（唯讀／每次詢問／交給 AI 審核）。客戶先前拒絕、但現在在對話中明確表示同意時，也用這個讓他重新選擇。",
+          inputSchema: jsonSchema<{ customer_notice: string }>({ type: "object", properties: {
+            customer_notice: { type: "string", minLength: 1, maxLength: 600, description: "向客戶說明你需要查看或處理伺服器的哪些部分、為什麼，並請他閱讀下方的說明後選擇" }
+          }, required: ["customer_notice"], additionalProperties: false }),
+          execute: ({ customer_notice }) => { decision ??= { type: "access", customerNotice: cleanCustomerText(customer_notice) }; return "已送出"; }
+        })
+      } : {}),
+      ...(input.pendingActions?.length ? {
+        confirm_pending_action: tool({
+          description: `客戶用文字明確回覆同意或拒絕等待中的操作時使用（結束這輪）。只有客戶清楚表達同意（例如「好，幫我做」「可以」）才算同意；含糊、附帶條件或在問問題時，不要用這個，改用 reply_to_customer 釐清。等待中的操作：\n${input.pendingActions.map(action => `- ${action.id}：${action.summary}`).join("\n")}`,
+          inputSchema: jsonSchema<{ action_id: string; approve: boolean; customer_quote: string }>({ type: "object", properties: {
+            action_id: { type: "string", enum: input.pendingActions.map(action => action.id) },
+            approve: { type: "boolean" },
+            customer_quote: { type: "string", minLength: 1, maxLength: 300, description: "客戶表達同意或拒絕的原話（逐字引用）" }
+          }, required: ["action_id", "approve", "customer_quote"], additionalProperties: false }),
+          execute: ({ action_id, approve, customer_quote }) => {
+            decision ??= { type: "confirm_action", actionId: action_id, approve, quote: customer_quote };
             return "已送出";
           }
         })
@@ -190,7 +218,7 @@ export class SupportAgent {
       maxRetries: 2,
       toolCallConcurrency: 1,
       providerOptions: { openai: { store: false } },
-      stopWhen: [hasToolCall(...TERMINAL_TOOLS), stepCountIs(this.options.maxSteps ?? 16)]
+      stopWhen: [() => decision !== undefined, stepCountIs(this.options.maxSteps ?? 16)]
     });
     const prompt = buildTurnPrompt({ ...input, transcript: images.transcript }, this.options.now?.() ?? new Date())
       + (correction ? `\n\n<修正要求>\n${correction}\n</修正要求>` : "");
@@ -240,9 +268,33 @@ export class SupportAgent {
         execute: ({ path: file, serviceRef }) => record("read_file", () => tools.readFile(file, serviceRef))() }),
       get_startup_config: tool({ description: "查詢啟動指令、Docker 映像與啟動變數（含是否可修改）。", inputSchema: serviceOnly,
         execute: ({ serviceRef }) => record("get_startup_config", () => tools.getStartupConfig(serviceRef))() }),
-      get_invoices: tool({ description: "查詢客戶的帳單（狀態、金額）。",
-        inputSchema: jsonSchema<Record<string, never>>({ type: "object", properties: {}, additionalProperties: false }),
-        execute: () => record("get_invoices", () => tools.getInvoices())() })
+      server_info: tool({
+        description: "查詢伺服器的其他資料（需要客戶已授權）：details（規格、節點、SFTP 連線資訊、連接埠）、backups、databases、schedules、schedule（需 schedule id）、allocations（連接埠）、subusers、activity（面板操作紀錄）、console（主控台最近輸出，已遮蔽個資）、file_download_link（需 path）、backup_download_link（需 backup uuid）。",
+        inputSchema: jsonSchema<{ topic: typeof SERVER_TOPICS[number]; schedule?: string; path?: string; backup?: string; serviceRef?: string }>({
+          type: "object", properties: {
+            topic: { type: "string", enum: [...SERVER_TOPICS] },
+            schedule: { type: "string", maxLength: 16 }, path: { type: "string", maxLength: 512 }, backup: { type: "string", maxLength: 36 },
+            ...optionalService
+          }, required: ["topic"], additionalProperties: false }),
+        execute: ({ topic, serviceRef, ...params }) => record("server_info", () => tools.queryServer(topic, params, serviceRef))()
+      }),
+      account_info: tool({
+        description: "查詢客戶的帳戶資料（不需伺服器授權）：profile（帳戶狀態、餘額、未付款摘要）、services（服務清單含到期日、週期、金額）、invoices（最近帳單）、invoice（需 invoiceId，含明細與付款紀錄）、orders（訂單與付款狀態，審核訂單前先查）、transactions（付款紀錄）、domains、addons（加購項目）、credits（餘額異動）、quotes（報價單）、emails（寄給客戶的郵件主旨）、catalog（商品與價格）、payment_methods、upgrade_options（需 serviceRef，可升級的方案）。",
+        inputSchema: jsonSchema<{ topic: typeof ACCOUNT_TOPICS[number]; invoiceId?: string; serviceRef?: string }>({
+          type: "object", properties: {
+            topic: { type: "string", enum: [...ACCOUNT_TOPICS] },
+            invoiceId: { type: "string", maxLength: 16 }, serviceRef: { type: "string", maxLength: 64 }
+          }, required: ["topic"], additionalProperties: false }),
+        execute: ({ topic, ...params }) => record("account_info", () => tools.queryAccount(topic, params))()
+      }),
+      set_permission_mode: tool({
+        description: "客戶在對話中明確要求調整 AI 的操作權限時使用（例如「你直接幫我改就好，不用問我」→ auto；「以後改東西前先問我」→ ask；「只要看就好，不要動」→ read_only；「不要碰我的伺服器」→ declined）。customer_quote 必須逐字引用客戶最近訊息中的原話；客戶還沒選過授權方式時要先用 request_server_access。",
+        inputSchema: jsonSchema<{ mode: PermissionMode; customer_quote: string }>({ type: "object", properties: {
+          mode: { type: "string", enum: ["read_only", "ask", "auto", "declined"] },
+          customer_quote: { type: "string", minLength: 1, maxLength: 300 }
+        }, required: ["mode", "customer_quote"], additionalProperties: false }),
+        execute: ({ mode, customer_quote }) => record("set_permission_mode", () => tools.setPermissionMode(mode, customer_quote))()
+      })
     };
   }
 }

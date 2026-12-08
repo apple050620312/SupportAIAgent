@@ -1,4 +1,5 @@
-import type { TicketRecord, TranscriptMessage } from "@support-ai-agent/store";
+import type { PermissionMode, TicketRecord, TranscriptMessage } from "@support-ai-agent/store";
+import type { ServerActionKind } from "./actions.js";
 
 /**
  * 綁定在已驗證客服單客戶身上的帳戶工具。由可信任的主程式建立；
@@ -15,7 +16,15 @@ export interface CustomerTools {
   listFiles(path: string, serviceRef?: string): Promise<unknown>;
   readFile(path: string, serviceRef?: string): Promise<unknown>;
   getStartupConfig(serviceRef?: string): Promise<unknown>;
-  getInvoices(): Promise<unknown>;
+  /** 伺服器的其他唯讀資料（備份、資料庫、排程、網路、子使用者、活動紀錄、主控台、下載連結）。 */
+  queryServer(topic: string, params: Readonly<Record<string, string>>, serviceRef?: string): Promise<unknown>;
+  /** 客戶帳戶的唯讀資料（帳單、訂單、交易、網域、加購、餘額、報價、郵件、商品與價格）。 */
+  queryAccount(topic: string, params: Readonly<Record<string, string>>): Promise<unknown>;
+  /**
+   * 客戶在對話中明確授權調整 AI 的操作權限。quote 必須是客戶最近訊息裡的原話；
+   * 客戶還沒看過免責聲明時不能用（要先 request_server_access）。
+   */
+  setPermissionMode(mode: PermissionMode, quote: string): Promise<unknown>;
 }
 
 export type KnowledgeOrigin = "docs" | "learned" | "case";
@@ -38,17 +47,23 @@ export interface KnowledgeRetriever {
   read?(ref: string, signal?: AbortSignal): Promise<string | null>;
 }
 
-export type ServerActionKind =
-  | "restart" | "start" | "stop" | "kill"
-  | "reinstall" | "update_startup_variable" | "update_docker_image" | "write_file" | "move_file";
-
-export const LOW_RISK_ACTIONS: ReadonlySet<ServerActionKind> = new Set(["restart", "start", "stop"]);
 
 export type AgentDecision =
   | { readonly type: "reply"; readonly text: string; readonly resolved: boolean }
   | { readonly type: "ask_staff"; readonly question: string; readonly customerNotice: string; readonly urgent?: boolean }
   | { readonly type: "action"; readonly kind: ServerActionKind; readonly serviceRef: string | null;
-      readonly params: Readonly<Record<string, string>>; readonly reason: string; readonly customerNotice: string };
+      readonly params: Readonly<Record<string, string>>; readonly reason: string; readonly customerNotice: string }
+  /** 第一次操作伺服器前，請客戶看免責聲明並選擇授權方式。 */
+  | { readonly type: "access"; readonly customerNotice: string }
+  /** 每次詢問模式下，客戶用文字回覆同意或拒絕等待中的操作。 */
+  | { readonly type: "confirm_action"; readonly actionId: string; readonly approve: boolean; readonly quote: string };
+
+/** 等待客戶同意的操作（讓代理理解客戶用文字的回覆）。 */
+export interface PendingActionView {
+  readonly id: string;
+  readonly kind: string;
+  readonly summary: string;
+}
 
 export interface AgentToolCall {
   readonly name: string;
@@ -78,5 +93,9 @@ export interface AgentTurnInput {
   readonly accountUnavailableReason?: string;
   /** 額外的場合規則（例如公開頻道）。 */
   readonly channelGuidance?: string;
+  /** 等待客戶用文字或按鈕同意的操作。 */
+  readonly pendingActions?: readonly PendingActionView[];
+  /** 送出操作請求前檢查參數；有問題時回傳說明，代理可以修正後再送。 */
+  readonly validateAction?: (kind: string, params: Readonly<Record<string, string>>) => string | null;
   readonly signal?: AbortSignal;
 }

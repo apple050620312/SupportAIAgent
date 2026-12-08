@@ -3,7 +3,7 @@ import { ToolFailure } from "@support-ai-agent/agent";
 import type { GameServer, HostingService, MutationOperation } from "@support-ai-agent/contracts";
 import { AgentStore } from "@support-ai-agent/store";
 import { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
-import { coreActionExecutor, customerToolsFor, mutationFor, publicFailure, stripDocImages } from "../lib/agent-services.js";
+import { coreActionExecutor, validateActionParams, customerToolsFor, mutationFor, publicFailure, stripDocImages } from "../lib/agent-services.js";
 import { chunkText, isClosedNotice, parseOpening } from "../lib/discord-agent.js";
 import { PUBLIC_CASUAL_PROBABILITY, isHostingQuestion } from "../lib/public-agent.js";
 
@@ -44,6 +44,11 @@ describe("客戶帳戶工具", () => {
     const tools = customerToolsFor(ticketIn(store), support, store);
     expect(await tools.getServerStatus()).toMatchObject({ serviceRef: "whmcs-service:1", status: "running" });
     expect(store.getTicket("c1")?.serviceRef).toBe("whmcs-service:1");
+    // 查看日誌前要先取得客戶授權。
+    await expect(tools.getServerLogs()).rejects.toThrow(/request_server_access/u);
+    store.updateTicket("c1", { permissionMode: "declined" });
+    await expect(tools.getServerLogs()).rejects.toThrow(/不同意/u);
+    store.updateTicket("c1", { permissionMode: "read_only" });
     expect(await tools.getServerLogs()).toContain("Done");
   });
 
@@ -78,7 +83,16 @@ describe("操作執行", () => {
   it("把代理的操作轉成型別化的 Core 操作，缺參數時拒絕", () => {
     const base = { id: "a", channelId: "c1", serviceRef: "whmcs-service:1", risk: "high" as const, reason: "", status: "approved" as const,
       ticketRevision: 0, decidedBy: null, result: null, createdAt: 0, updatedAt: 0 };
-    expect(mutationFor({ ...base, kind: "restart", params: {} })).toBe("restart");
+    expect(mutationFor({ ...base, kind: "restart", params: {} })).toEqual({ special: "restart" });
+    expect(mutationFor({ ...base, kind: "accept_order", params: { orderId: "12" } })).toEqual({ special: "accept_order", orderId: "12" });
+    expect(mutationFor({ ...base, kind: "delete_files", params: { root: "/plugins", files: '["a.jar","b.jar"]' } }))
+      .toEqual({ operation: "delete_files", serviceRef: "whmcs-service:1", root: "/plugins", files: ["a.jar", "b.jar"] });
+    expect(mutationFor({ ...base, kind: "restore_backup", params: { backup: "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b", truncate: "false" } }))
+      .toMatchObject({ operation: "restore_backup", truncate: false });
+    expect(() => mutationFor({ ...base, kind: "delete_files", params: { root: "/", files: "../etc/passwd" } })).toThrow();
+    expect(validateActionParams("send_command", { command: "whitelist add Steve" })).toBeNull();
+    expect(validateActionParams("pull_file", { url: "http://x.example/a.jar", directory: "/plugins" })).toMatch(/url/u);
+    expect(validateActionParams("accept_order", { orderId: "abc" })).toMatch(/orderId/u);
     expect(mutationFor({ ...base, kind: "stop", params: {} })).toEqual({ operation: "power", serviceRef: "whmcs-service:1", action: "stop" });
     expect(mutationFor({ ...base, kind: "update_docker_image", params: { image: "ghcr.io/java:21" } }))
       .toEqual({ operation: "update_docker_image", serviceRef: "whmcs-service:1", image: "ghcr.io/java:21" });

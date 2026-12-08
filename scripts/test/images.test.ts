@@ -49,7 +49,7 @@ describe("代理看得到客戶附的圖片", () => {
     const loader: ImageLoader = { load: url => Promise.resolve(url.endsWith("broken.png") ? null : { data: new Uint8Array([1, 2, 3]), mediaType: "image/png" }) };
     const agent = new SupportAgent({ model, images: loader });
     const ticket: TicketRecord = { channelId: "c", guildId: "g", customerId: "cust", categoryId: null, categoryLabel: null, state: "AI_ACTIVE",
-      revision: 0, mode: "test", serviceRef: null, reviewThreadId: null, createdAt: 0, updatedAt: 0 };
+      revision: 0, mode: "test", serviceRef: null, reviewThreadId: null, permissionMode: null, createdAt: 0, updatedAt: 0 };
     await agent.run({ ticket, tools: null, knowledge: { search: () => Promise.resolve([]) }, transcript: [
       { id: "m1", channelId: "c", role: "customer", authorId: "cust", content: "開不起來", createdAt: 1, delivered: true,
         images: ["https://cdn.discordapp.com/error.png", "https://cdn.discordapp.com/broken.png"] }
@@ -64,7 +64,7 @@ describe("代理看得到客戶附的圖片", () => {
     const model = new MockLanguageModelV4({ doGenerate: [replyCall] });
     const agent = new SupportAgent({ model });
     const ticket = { channelId: "c", guildId: "g", customerId: "cust", categoryId: null, categoryLabel: null, state: "AI_ACTIVE" as const,
-      revision: 0, mode: "test" as const, serviceRef: null, reviewThreadId: null, createdAt: 0, updatedAt: 0 };
+      revision: 0, mode: "test" as const, serviceRef: null, reviewThreadId: null, permissionMode: null, createdAt: 0, updatedAt: 0 };
     await agent.run({ ticket, tools: null, knowledge: { search: () => Promise.resolve([]) }, transcript: [
       { id: "m1", channelId: "c", role: "customer", authorId: "cust", content: "看圖", createdAt: 1, delivered: true, images: ["https://cdn.discordapp.com/a.png"] }
     ] });

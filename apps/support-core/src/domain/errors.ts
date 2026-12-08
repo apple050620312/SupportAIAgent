@@ -7,7 +7,9 @@ export type SupportErrorCode =
   | "SERVER_NOT_FOUND"
   | "MUTATION_NOT_ALLOWED"
   | "MUTATION_RATE_LIMITED"
-  | "UPSTREAM_UNAVAILABLE";
+  | "UPSTREAM_UNAVAILABLE"
+  | "UPSTREAM_REJECTED"
+  | "PROVIDER_PERMISSION_DENIED";
 
 export abstract class SupportDomainError extends Error {
   abstract readonly code: SupportErrorCode;
@@ -81,4 +83,16 @@ export class MutationRateLimitedError extends SupportDomainError {
 export class KnowledgeNotFoundError extends SupportDomainError {
   readonly code = "KNOWLEDGE_NOT_FOUND" as const;
   constructor() { super("此知識庫文章或指定行數已無法使用，請重新搜尋"); }
+}
+
+/** 上游（面板、帳務系統）拒絕了請求，附上清理過的原因讓代理說明。 */
+export class UpstreamRejectedError extends SupportDomainError {
+  readonly code = "UPSTREAM_REJECTED" as const;
+  constructor(readonly provider: string, readonly detail: string) { super(`${provider}拒絕了請求：${detail}`); }
+}
+
+/** 介接帳號沒有開放這個動作的權限（例如 WHMCS API 角色）。 */
+export class ProviderPermissionDeniedError extends SupportDomainError {
+  readonly code = "PROVIDER_PERMISSION_DENIED" as const;
+  constructor(readonly action: string) { super(`介接帳號沒有 ${action} 的權限`); }
 }

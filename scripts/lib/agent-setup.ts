@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { isCanonicalDiscordSnowflake } from "@support-ai-agent/contracts";
 import type { DeliveryMode } from "@support-ai-agent/store";
 import {
-  VerifiedWhmcsCustomerResolver, WhmcsCustomerIdentityResolver, WhmcsHostingServiceProvider, WhmcsInvoicePermissionError, WhmcsInvoiceProvider
+  VerifiedWhmcsCustomerResolver, WhmcsAccountReader, WhmcsCustomerIdentityResolver, WhmcsHostingServiceProvider, WhmcsInvoicePermissionError, WhmcsInvoiceProvider
 } from "@support-ai-agent/whmcs";
 import { PterodactylGameServerProvider } from "@support-ai-agent/pterodactyl";
 import { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
@@ -64,7 +64,8 @@ export function loadAgentDiscordConfig(env: Environment): DiscordAgentConfig & {
     ownerUserId: snowflake(env, "AGENT_OWNER_USER_ID", "TEACHING_OWNER_USER_ID"),
     ticketBotId: env.AGENT_TICKET_BOT_ID?.trim() || TICKET_BOT_ID,
     liveCategoryIds: snowflakes(env, "AGENT_LIVE_CATEGORY_IDS"),
-    whmcsServicePage
+    whmcsServicePage,
+    modelLabel: env.MODEL_ID?.trim() || "gpt"
   };
 }
 
@@ -84,6 +85,7 @@ export function prepareAgentProviders(env: Environment, fetchImpl: typeof fetch 
     applicationApiKey: required(env, "PTERODACTYL_APPLICATION_API_KEY"), clientApiKey: required(env, "PTERODACTYL_CLIENT_API_KEY"),
     externalIdStrategy: "whmcs-service-id" }, panelFetch);
   const invoices = new WhmcsInvoiceProvider(whmcs, identities, fetchImpl);
+  const accounts = new WhmcsAccountReader(whmcs, fetchImpl);
   const support = new HostingSupportService({
     identityResolver: identities,
     hostingServices: new WhmcsHostingServiceProvider(whmcs, identities, fetchImpl),
@@ -96,10 +98,12 @@ export function prepareAgentProviders(env: Environment, fetchImpl: typeof fetch 
         }
       }
     },
-    gameServers: pterodactyl, gameServerFiles: pterodactyl, logs: pterodactyl,
-    ...(allowWrites ? { gameServerMutations: pterodactyl } : {})
+    gameServers: pterodactyl, gameServerFiles: pterodactyl, logs: pterodactyl, gameServerQueries: pterodactyl,
+    accounts,
+    // 審核訂單與伺服器寫入一樣，只有正式模式且明確允許時才接上。
+    ...(allowWrites ? { gameServerMutations: pterodactyl, orderReview: accounts } : {})
   });
-  return { support, allowWrites };
+  return { support, allowWrites, accounts };
 }
 
 export function agentPaths(env: Environment) {

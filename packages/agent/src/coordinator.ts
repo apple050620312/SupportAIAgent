@@ -1,6 +1,8 @@
-import type { ActionRecord, AgentStore, KnowledgeEntry, NewTicket, RelayRecord, TicketRecord, TranscriptMessage } from "@support-ai-agent/store";
+import type { ActionRecord, AgentStore, KnowledgeEntry, NewTicket, PermissionMode, RelayRecord, TicketRecord, TranscriptMessage } from "@support-ai-agent/store";
+import { actionLabel, actionSpec, isStaffAction } from "./actions.js";
 import type { SupportAgent } from "./agent.js";
-import { LOW_RISK_ACTIONS, type AgentDecision, type CustomerTools, type KnowledgeRetriever, type ServerActionKind } from "./types.js";
+import type { ActionReviewer } from "./reviewer.js";
+import type { AgentDecision, CustomerTools, KnowledgeRetriever, PendingActionView } from "./types.js";
 
 /** 把代理要說的話送到客戶面前（正式模式）或審閱討論串（測試模式）。 */
 export interface TicketDelivery {
@@ -8,8 +10,10 @@ export interface TicketDelivery {
   sendToCustomer(ticket: TicketRecord, text: string): Promise<string>;
   /** 測試模式：貼到私人審閱討論串並附回饋按鈕，回傳訊息 ID。 */
   postPreview(ticket: TicketRecord, preview: { kind: "reply" | "notice" | "action"; text: string; note?: string }): Promise<string>;
-  /** 低風險操作的確認按鈕（正式模式給客戶按；測試模式貼在審閱討論串）。 */
+  /** 每次詢問模式的同意按鈕（正式模式給客戶按；測試模式貼在審閱討論串）。 */
   postActionConfirmation(ticket: TicketRecord, action: ActionRecord): Promise<void>;
+  /** 免責聲明與授權方式選擇（唯讀／每次詢問／交給 AI 審核／不同意）。 */
+  postAccessRequest(ticket: TicketRecord): Promise<void>;
   showTyping?(ticket: TicketRecord): Promise<void>;
 }
 
@@ -55,6 +59,10 @@ export interface CoordinatorDependencies {
   readonly delivery: TicketDelivery;
   readonly staff: StaffChannel;
   readonly executor?: ActionExecutor;
+  /** 交給 AI 審核模式的審核模型；未提供時該模式的操作一律改問客戶。 */
+  readonly reviewer?: ActionReviewer;
+  /** 操作參數檢查（轉成 Support Core 的操作並驗證）；有問題回傳說明。 */
+  readonly validateAction?: (kind: string, params: Readonly<Record<string, string>>) => string | null;
   readonly learner?: Learner;
   /** 依客服單建立綁定已驗證客戶的帳戶工具；無法建立時回傳原因。 */
   readonly tools: (ticket: TicketRecord) => Promise<{ tools: CustomerTools | null; unavailableReason?: string }>;
@@ -65,15 +73,27 @@ export interface CoordinatorDependencies {
   readonly log?: (event: Record<string, unknown>) => void;
 }
 
-export type ActionActor = { readonly kind: "customer" | "staff"; readonly id: string };
+export type ActionActor = { readonly kind: "customer" | "staff" | "reviewer"; readonly id: string };
+
+/** 連續自動處理（操作→結果→下一個操作）的上限，避免代理無限循環。 */
+const MAX_CHAIN = 8;
+const PERMISSION_LABELS: Readonly<Record<PermissionMode, string>> = {
+  read_only: "唯讀（只能查看，不能修改）", ask: "每次詢問（每個修改前先徵求客戶同意）",
+  auto: "交給 AI 審核（由審核模型判斷後直接執行）", declined: "不同意 AI 操作伺服器"
+};
+export function permissionLabel(mode: PermissionMode | null): string { return mode ? PERMISSION_LABELS[mode] : "尚未選擇"; }
 
 const ACTIVE_STATES = new Set(["AI_ACTIVE", "WAITING_STAFF", "WAITING_APPROVAL"]);
+/** 比對引用時忽略空白、標點與大小寫。 */
+function normalizeQuote(text: string): string { return text.replace(/[\s\p{P}\p{S}]+/gu, "").toLowerCase(); }
 const FALLBACK_NOTICE = "我這邊處理時遇到一點狀況，已經請同事接手，會盡快回覆你。";
 
 /** 客服單協調器：狀態機、合併訊息、執行代理並套用它的決定。與 Discord 無關，可離線測試。 */
 export class TicketCoordinator {
   readonly #timers = new Map<string, NodeJS.Timeout>();
   readonly #queues = new Map<string, Promise<void>>();
+  /** 等客戶選擇授權方式時，記住代理原本想做的操作（選完後提醒它）。 */
+  readonly #intents = new Map<string, string>();
   #disposed = false;
 
   constructor(private readonly deps: CoordinatorDependencies) {}
@@ -278,57 +298,87 @@ export class TicketCoordinator {
     const action = this.deps.store.getAction(actionId);
     if (!action) return Promise.resolve({ ok: false, message: "找不到這個操作。" });
     let outcome = { ok: false, message: "這個操作已經處理過或已失效。" };
-    return this.#enqueue(action.channelId, async () => {
-      const ticket = this.deps.store.getTicket(action.channelId);
-      const current = this.deps.store.getAction(actionId);
-      if (!ticket || !current || !["pending_customer", "pending_staff"].includes(current.status)) return;
-      if (current.status === "pending_customer") {
-        const allowed = actor.kind === "customer" ? actor.id === ticket.customerId : ticket.mode === "test";
-        if (!allowed) { outcome = { ok: false, message: "只有客服單的客戶可以確認這個操作。" }; return; }
-      } else if (actor.kind !== "staff") {
-        outcome = { ok: false, message: "這個操作需要客服人員核准。" };
-        return;
-      }
-      if (ticket.state === "HUMAN" || ticket.state === "CLOSED") {
-        this.deps.store.transitionAction(actionId, [current.status], "expired");
-        outcome = { ok: false, message: "客服單已由真人接手或已關閉，操作已失效。" };
-        return;
-      }
-      if (!approve) {
-        this.deps.store.transitionAction(actionId, [current.status], "rejected", { decidedBy: actor.id });
-        this.deps.store.logEvent("action_rejected", ticket.channelId, { actionId, kind: current.kind });
-        this.#releaseApproval(ticket);
-        outcome = { ok: true, message: "已取消這個操作。" };
-        await this.#runTurn(ticket.channelId, { systemNote: `${actor.kind === "customer" ? "客戶" : "客服"}拒絕了操作「${current.kind}」。請告知客戶並提供其他做法。` });
-        return;
-      }
-      const approved = this.deps.store.transitionAction(actionId, [current.status], "approved", { decidedBy: actor.id });
-      if (!approved) return;
-      let note: string;
-      if (ticket.mode === "test" || !this.deps.executor) {
-        this.deps.store.transitionAction(actionId, ["approved"], "simulated", { result: "測試模式：未實際執行" });
-        note = `操作「${current.kind}」已確認（測試模式，未實際執行，請當作已成功繼續回覆）。`;
-      } else {
-        try {
-          const result = await this.deps.executor.execute(ticket, approved);
-          this.deps.store.transitionAction(actionId, ["approved"], "executed", { result });
-          note = `操作「${current.kind}」已執行。結果：${result}`;
-        } catch (error) {
-          const message = error instanceof Error ? error.message : "執行失敗";
-          this.deps.store.transitionAction(actionId, ["approved"], "failed", { result: message });
-          note = `操作「${current.kind}」執行失敗：${message}。不要重試同一個操作；說明情況並決定下一步。`;
-        }
-      }
-      this.deps.store.logEvent("action_executed", ticket.channelId, { actionId, kind: current.kind, mode: ticket.mode });
+    return this.#enqueue(action.channelId, async () => { outcome = await this.#decide(actionId, approve, actor, 0); }).then(() => outcome);
+  }
+
+  /** 決定一個等待中的操作（不排隊，呼叫端必須已在這張單的佇列裡）。 */
+  async #decide(actionId: string, approve: boolean, actor: ActionActor, depth: number, note?: string): Promise<{ ok: boolean; message: string }> {
+    const { store } = this.deps;
+    const current = store.getAction(actionId);
+    const ticket = current ? store.getTicket(current.channelId) : null;
+    if (!ticket || !current || !["pending_customer", "pending_staff", "pending_review"].includes(current.status)) {
+      return { ok: false, message: "這個操作已經處理過或已失效。" };
+    }
+    if (current.status === "pending_customer") {
+      const allowed = actor.kind === "customer" ? actor.id === ticket.customerId : actor.kind === "staff" && ticket.mode === "test";
+      if (!allowed) return { ok: false, message: "只有客服單的客戶可以確認這個操作。" };
+    } else if (current.status === "pending_staff" && actor.kind !== "staff") {
+      return { ok: false, message: "這個操作需要客服人員核准。" };
+    } else if (current.status === "pending_review" && actor.kind !== "reviewer") {
+      return { ok: false, message: "這個操作由審核模型處理中。" };
+    }
+    if (ticket.state === "HUMAN" || ticket.state === "CLOSED") {
+      store.transitionAction(actionId, [current.status], "expired");
+      return { ok: false, message: "客服單已由真人接手或已關閉，操作已失效。" };
+    }
+    const label = actionLabel(current.kind);
+    const who = actor.kind === "customer" ? "客戶" : actor.kind === "staff" ? "客服" : "審核模型";
+    if (!approve) {
+      store.transitionAction(actionId, [current.status], "rejected", { decidedBy: actor.id, ...(note ? { result: note } : {}) });
+      store.logEvent("action_rejected", ticket.channelId, { actionId, kind: current.kind, by: actor.kind });
       this.#releaseApproval(ticket);
-      outcome = { ok: true, message: "已確認，正在處理。" };
-      await this.#runTurn(ticket.channelId, { systemNote: note });
+      await this.#runTurn(ticket.channelId, { depth: depth + 1, systemNote: actor.kind === "reviewer"
+        ? `審核模型沒有核准操作「${label}」：${note ?? "沒有說明"}。向客戶簡短說明你沒有執行，並依審核意見改用其他做法（例如先備份、改用較保守的操作，或請客戶明確確認）。不要原樣再送一次。`
+        : `${who}拒絕了操作「${label}」。請告知客戶並提供其他做法。` });
+      return { ok: true, message: "已取消這個操作。" };
+    }
+    const approved = store.transitionAction(actionId, [current.status], "approved", { decidedBy: actor.id });
+    if (!approved) return { ok: false, message: "這個操作已經處理過或已失效。" };
+    let result: string;
+    if (ticket.mode === "test" || !this.deps.executor) {
+      store.transitionAction(actionId, ["approved"], "simulated", { result: "測試模式：未實際執行" });
+      result = `操作「${label}」已由${who}同意（測試模式，未實際執行，請當作已成功繼續處理）。`;
+    } else {
+      try {
+        const output = await this.deps.executor.execute(ticket, approved);
+        store.transitionAction(actionId, ["approved"], "executed", { result: output.slice(0, 4_000) });
+        result = `操作「${label}」已執行。結果：${output}`;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "執行失敗";
+        store.transitionAction(actionId, ["approved"], "failed", { result: message });
+        result = `操作「${label}」執行失敗：${message}。不要原樣重試同一個操作；說明情況並決定下一步。`;
+      }
+    }
+    store.logEvent("action_executed", ticket.channelId, { actionId, kind: current.kind, mode: ticket.mode, by: actor.kind });
+    this.#releaseApproval(ticket);
+    await this.#runTurn(ticket.channelId, { depth: depth + 1,
+      systemNote: `${result}\n修改後要確認結果（例如查看主控台或日誌確認伺服器能正常啟動），確認之前不要說已經修好。` });
+    return { ok: true, message: "已確認，正在處理。" };
+  }
+
+  /** 客戶在免責聲明後選擇授權方式（測試模式由客服代按）。 */
+  setPermission(channelId: string, mode: PermissionMode, actor: ActionActor): Promise<{ ok: boolean; message: string }> {
+    let outcome = { ok: false, message: "找不到這張客服單。" };
+    return this.#enqueue(channelId, async () => {
+      const ticket = this.deps.store.getTicket(channelId);
+      if (!ticket || ticket.state === "CLOSED") return;
+      const allowed = actor.kind === "customer" ? actor.id === ticket.customerId : actor.kind === "staff" && ticket.mode === "test";
+      if (!allowed) { outcome = { ok: false, message: "只有客服單的客戶可以選擇。" }; return; }
+      this.deps.store.updateTicket(channelId, { permissionMode: mode });
+      this.deps.store.logEvent("permission_set", channelId, { mode, by: actor.kind, via: "card" });
+      outcome = { ok: true, message: `已選擇：${permissionLabel(mode)}` };
+      const intent = this.#intents.get(channelId);
+      this.#intents.delete(channelId);
+      await this.#runTurn(channelId, { systemNote: `客戶看過免責聲明後選擇了「${permissionLabel(mode)}」。${mode === "declined"
+        ? "不要查看或操作他的伺服器，改用文字引導他自己處理。"
+        : `請繼續處理客戶的問題${intent ? `（你先前想做的是：${intent}）` : ""}。`}` });
     }).then(() => outcome);
   }
 
   #releaseApproval(ticket: TicketRecord): void {
     const fresh = this.deps.store.getTicket(ticket.channelId);
     if (fresh?.state === "WAITING_APPROVAL" && !this.deps.store.pendingActions(ticket.channelId).some(action => action.status === "pending_staff")) {
+      // 待客服核准的操作都處理完才回到 AI 處理中。
       this.deps.store.updateTicket(ticket.channelId, { state: "AI_ACTIVE" }, fresh.revision);
     }
   }
@@ -383,13 +433,23 @@ export class TicketCoordinator {
   }
 
   /** 執行一輪；有回覆客戶時回傳那則訊息。 */
-  async #runTurn(channelId: string, extra: { staffAnswer?: { question: string; answer: string; scope?: "general" | "once" }; systemNote?: string }):
+  async #runTurn(channelId: string, extra: { staffAnswer?: { question: string; answer: string; scope?: "general" | "once" }; systemNote?: string; depth?: number }):
   Promise<{ messageId: string; text: string; delivered: boolean } | null> {
     const ticket = this.deps.store.getTicket(channelId);
     if (!ticket || !ACTIVE_STATES.has(ticket.state)) return null;
+    const depth = extra.depth ?? 0;
+    if (depth >= MAX_CHAIN) {
+      // 連續自動處理太多輪：停下來請真人看。
+      this.#log({ event: "chain_limit", channelId, depth });
+      await this.#apply(ticket, { type: "ask_staff", customerNotice: "我已經嘗試處理了幾個步驟，接下來請同事一起確認，請稍等。",
+        question: `AI 連續處理了 ${depth} 個步驟仍未完成，請協助查看這張客服單的狀況。${extra.systemNote ? `\n最後的系統事件：${extra.systemNote.slice(0, 600)}` : ""}` }, depth);
+      return null;
+    }
     const transcript = this.deps.store.transcript(channelId);
     if (!extra.staffAnswer && !extra.systemNote && transcript.at(-1)?.role !== "customer") return null;
     const pendingQuestions = this.deps.store.openRelays(channelId).map(withSupplements);
+    const pendingActions: PendingActionView[] = this.deps.store.pendingActions(channelId).filter(action => action.status === "pending_customer")
+      .map(action => ({ id: action.id, kind: action.kind, summary: `${actionLabel(action.kind)} ${JSON.stringify(action.params).slice(0, 300)}` }));
     if (ticket.mode === "live") void this.deps.delivery.showTyping?.(ticket).catch(() => undefined);
     let account: Awaited<ReturnType<CoordinatorDependencies["tools"]>>;
     try { account = await this.deps.tools(ticket); }
@@ -402,13 +462,15 @@ export class TicketCoordinator {
         ...(extra.staffAnswer ? { staffAnswer: extra.staffAnswer } : {}),
         ...(extra.systemNote ? { systemNote: extra.systemNote } : {}),
         ...(account.unavailableReason ? { accountUnavailableReason: account.unavailableReason } : {}),
-        ...(pendingQuestions.length ? { pendingQuestions } : {})
+        ...(pendingQuestions.length ? { pendingQuestions } : {}),
+        ...(pendingActions.length ? { pendingActions } : {}),
+        ...(this.deps.validateAction ? { validateAction: this.deps.validateAction } : {})
       });
     } catch (error) {
       this.#log({ event: "agent_failed", channelId, error: error instanceof Error ? error.message : String(error) });
       const latest = transcript.filter(message => message.role === "customer").at(-1)?.content ?? "";
       await this.#apply(ticket, { type: "ask_staff", customerNotice: FALLBACK_NOTICE,
-        question: `AI 處理這張客服單時發生錯誤，請回答客戶最新的訊息（你的回答會由 AI 轉達），或直接到客服單接手。${latest ? `\n客戶最新訊息：${latest.slice(0, 800)}` : ""}` });
+        question: `AI 處理這張客服單時發生錯誤，請回答客戶最新的訊息（你的回答會由 AI 轉達），或直接到客服單接手。${latest ? `\n客戶最新訊息：${latest.slice(0, 800)}` : ""}` }, depth);
       return null;
     }
     const current = this.deps.store.getTicket(channelId);
@@ -421,7 +483,7 @@ export class TicketCoordinator {
       decision: result.decision.type, tools: result.toolCalls.map(call => `${call.name}${call.ok ? "" : "!"}`),
       knowledge: result.passages.map(passage => passage.ref), rewrites: result.rewrites, ms: Date.now() - startedAt
     });
-    return this.#apply(current, result.decision);
+    return this.#apply(current, result.decision, depth);
   }
 
   async #deliver(ticket: TicketRecord, kind: "reply" | "notice" | "action", text: string, note?: string, createdAt?: number):
@@ -436,7 +498,7 @@ export class TicketCoordinator {
   }
 
   /** 套用代理的決定；回覆客戶時回傳那則訊息。 */
-  async #apply(ticket: TicketRecord, decision: AgentDecision): Promise<{ messageId: string; text: string; delivered: boolean } | null> {
+  async #apply(ticket: TicketRecord, decision: AgentDecision, depth = 0): Promise<{ messageId: string; text: string; delivered: boolean } | null> {
     const { store } = this.deps;
     switch (decision.type) {
       case "reply": {
@@ -463,34 +525,97 @@ export class TicketCoordinator {
         return null;
       }
       case "action":
-        await this.#requestAction(ticket, decision);
+        await this.#requestAction(ticket, decision, depth);
         return null;
+      case "access": {
+        await this.#deliver(ticket, "notice", decision.customerNotice, "請客戶閱讀免責聲明並選擇授權方式");
+        await this.deps.delivery.postAccessRequest(store.getTicket(ticket.channelId)!);
+        store.logEvent("permission_set", ticket.channelId, { requested: true });
+        return null;
+      }
+      case "confirm_action": {
+        const action = store.getAction(decision.actionId);
+        const quote = normalizeQuote(decision.quote);
+        // 引用必須真的出自客戶最近的訊息，避免代理自己假設客戶同意。
+        const recent = this.#recentCustomerText(ticket.channelId);
+        if (!action || action.channelId !== ticket.channelId || action.status !== "pending_customer" || quote.length < 1 || !recent.includes(quote)) {
+          this.#log({ event: "confirm_rejected", channelId: ticket.channelId, actionId: decision.actionId });
+          return this.#deliver(ticket, "reply", `想確認一下：要我執行「${action ? actionLabel(action.kind) : "這個操作"}」嗎？可以直接按上方的按鈕，或回覆「同意」或「取消」。`);
+        }
+        await this.#decide(action.id, decision.approve, { kind: "customer", id: ticket.customerId }, depth);
+        return null;
+      }
     }
   }
 
-  async #requestAction(ticket: TicketRecord, decision: Extract<AgentDecision, { type: "action" }>): Promise<void> {
+  /** 客戶在 AI 上一次發言之後說的話（正規化空白），用來核對引用。 */
+  #recentCustomerText(channelId: string): string {
+    const transcript = this.deps.store.transcript(channelId, 30);
+    const lastAgent = transcript.map(message => message.role).lastIndexOf("agent");
+    return normalizeQuote(transcript.slice(lastAgent + 1).filter(message => message.role === "customer").map(message => message.content).join("\n"));
+  }
+
+  async #requestAction(ticket: TicketRecord, decision: Extract<AgentDecision, { type: "action" }>, depth: number): Promise<void> {
     const { store } = this.deps;
-    const serviceRef = decision.serviceRef ?? ticket.serviceRef;
+    const kind = decision.kind;
+    const label = actionLabel(kind);
+    const spec = actionSpec(kind);
+    const serviceRef = decision.serviceRef ?? ticket.serviceRef ?? (isStaffAction(kind) ? "account" : null);
     if (!serviceRef) {
       await this.#deliver(ticket, "reply", "請問你要操作的是哪一台伺服器？告訴我服務名稱，我就幫你處理。");
       return;
     }
-    const kind: ServerActionKind = decision.kind;
-    const lowRisk = LOW_RISK_ACTIONS.has(kind);
-    await this.#deliver(ticket, "action", decision.customerNotice, `${lowRisk ? "等待客戶確認" : "等待客服核准"}：${kind} ${JSON.stringify(decision.params)}`);
-    const fresh = store.getTicket(ticket.channelId)!;
-    if (lowRisk) {
-      const action = store.createAction({ channelId: ticket.channelId, kind, serviceRef, params: { ...decision.params }, risk: "low",
-        reason: decision.reason, status: "pending_customer", ticketRevision: fresh.revision });
-      store.logEvent("action_requested", ticket.channelId, { actionId: action.id, kind, risk: "low" });
-      await this.deps.delivery.postActionConfirmation(fresh, action);
-    } else {
+    const params = { ...decision.params };
+    const summary = `${label} ${JSON.stringify(params).slice(0, 300)}`;
+    if (isStaffAction(kind)) {
+      // 審核訂單等帳務操作一律由客服核准，不受客戶授權模式影響。
+      await this.#deliver(ticket, "action", decision.customerNotice, `等待客服核准：${summary}`);
+      const fresh = store.getTicket(ticket.channelId)!;
       const waiting = store.updateTicket(ticket.channelId, { state: "WAITING_APPROVAL" }, fresh.revision) ?? fresh;
-      const action = store.createAction({ channelId: ticket.channelId, kind, serviceRef, params: { ...decision.params }, risk: "high",
+      const action = store.createAction({ channelId: ticket.channelId, kind, serviceRef, params, risk: "high",
         reason: decision.reason, status: "pending_staff", ticketRevision: waiting.revision });
-      store.logEvent("action_requested", ticket.channelId, { actionId: action.id, kind, risk: "high" });
+      store.logEvent("action_requested", ticket.channelId, { actionId: action.id, kind, via: "staff" });
       await this.deps.staff.requestApproval(waiting, action);
+      return;
     }
+    const mode = store.getTicket(ticket.channelId)?.permissionMode ?? null;
+    if (mode === null) {
+      this.#intents.set(ticket.channelId, summary);
+      await this.#deliver(ticket, "notice", decision.customerNotice, `需要先取得授權：${summary}`);
+      await this.deps.delivery.postAccessRequest(store.getTicket(ticket.channelId)!);
+      return;
+    }
+    if (mode === "read_only" || mode === "declined") {
+      await this.#deliver(ticket, "reply", mode === "read_only"
+        ? `這張客服單目前是唯讀模式，我只能查看、不能修改，所以沒有執行「${label}」。如果你希望我幫你處理，請直接告訴我你授權我修改（例如「我授權你幫我改」），我會照你選的方式進行。`
+        : `你先前選擇不讓 AI 操作伺服器，所以我沒有執行「${label}」。如果改變主意，告訴我「我同意讓 AI 處理」就可以。`);
+      return;
+    }
+    const risk = spec?.destructive ? "high" : "low";
+    if (mode === "ask" || !this.deps.reviewer) {
+      await this.#deliver(ticket, "action", decision.customerNotice, `等待客戶同意：${summary}`);
+      const fresh = store.getTicket(ticket.channelId)!;
+      const action = store.createAction({ channelId: ticket.channelId, kind, serviceRef, params, risk,
+        reason: decision.reason, status: "pending_customer", ticketRevision: fresh.revision });
+      store.logEvent("action_requested", ticket.channelId, { actionId: action.id, kind, via: "customer" });
+      await this.deps.delivery.postActionConfirmation(fresh, action);
+      return;
+    }
+    // 交給 AI 審核：審核模型決定後直接執行。
+    await this.#deliver(ticket, "action", decision.customerNotice, `交給審核模型：${summary}`);
+    const fresh = store.getTicket(ticket.channelId)!;
+    const action = store.createAction({ channelId: ticket.channelId, kind, serviceRef, params, risk,
+      reason: decision.reason, status: "pending_review", ticketRevision: fresh.revision });
+    store.logEvent("action_requested", ticket.channelId, { actionId: action.id, kind, via: "reviewer" });
+    let verdict: { approve: boolean; reason: string };
+    try {
+      verdict = await this.deps.reviewer.review({ ticket: fresh, action: { kind, params, reason: decision.reason, serviceRef },
+        transcript: store.transcript(ticket.channelId, 40) });
+    } catch {
+      verdict = { approve: false, reason: "審核暫時無法完成，請改問客戶是否同意" };
+    }
+    store.logEvent("action_reviewed", ticket.channelId, { actionId: action.id, kind, approve: verdict.approve });
+    await this.#decide(action.id, verdict.approve, { kind: "reviewer", id: "ai-reviewer" }, depth, verdict.reason);
   }
 
   /** 給真人客服看的客服單脈絡（最近對話摘錄）。 */

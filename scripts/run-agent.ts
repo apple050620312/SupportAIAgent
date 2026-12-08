@@ -1,13 +1,13 @@
 import { once } from "node:events";
 import { Client, Events, GatewayIntentBits, Partials } from "discord.js";
 import {
-  CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createAgentModel, createGroundingChecker, discordImageLoader,
+  CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createActionReviewer, createAgentModel, createGroundingChecker, discordImageLoader,
   type Embedder, type KnowledgeRetriever
 } from "@support-ai-agent/agent";
 import { AgentStore, type TicketRecord } from "@support-ai-agent/store";
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
 import { AgentSetupError, agentPaths, loadAgentDiscordConfig, prepareAgentProviders } from "./lib/agent-setup.js";
-import { coreActionExecutor, customerToolsFor, docsRetriever, publicFailure, ticketGreetingFor } from "./lib/agent-services.js";
+import { coreActionExecutor, validateActionParams, customerToolsFor, docsRetriever, publicFailure, ticketGreetingFor } from "./lib/agent-services.js";
 import { DiscordAgentAdapter } from "./lib/discord-agent.js";
 import { attachPublicAgent } from "./lib/public-agent.js";
 import { loadTicketKnowledge } from "./lib/ticket-support-setup.js";
@@ -22,7 +22,7 @@ function log(event: Record<string, unknown>): void {
 /** 組合並啟動自主客服代理（ADR 0010）。 */
 export async function startAgent(env: NodeJS.ProcessEnv) {
   const config = loadAgentDiscordConfig(env);
-  const { support, allowWrites } = prepareAgentProviders(env);
+  const { support, allowWrites, accounts } = prepareAgentProviders(env);
   const paths = agentPaths(env);
   const store = new AgentStore(paths.dbPath);
   const model = createAgentModel(env);
@@ -60,6 +60,9 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     delivery: adapter.delivery(),
     staff: adapter.staffChannel(),
     ...(allowWrites ? { executor: coreActionExecutor(support) } : {}),
+    // 交給 AI 審核模式的審核模型（REVIEW_MODEL_ID → JUDGE_MODEL_ID → 學習用模型）。
+    reviewer: createActionReviewer(env.REVIEW_MODEL_ID || env.JUDGE_MODEL_ID ? createAgentModel(env, { modelId: (env.REVIEW_MODEL_ID || env.JUDGE_MODEL_ID)! }) : learningModel),
+    validateAction: validateActionParams,
     tools: ticket => Promise.resolve(support.resolveCustomer({ actor: { discordUserId: ticket.customerId }, correlationId: "agent-identity" }))
       .then(() => ({ tools: customerToolsFor(ticket, support, store) }))
       .catch((error: unknown) => ({ tools: null, unavailableReason: publicFailure(error).publicMessage })),
@@ -78,6 +81,9 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   // 斜線指令需要 bot 邀請時含 applications.commands 範圍；失敗不影響客服單處理。
   await adapter.registerCommands().catch(error => log({ event: "commands_register_failed", error: error instanceof Error ? error.message : String(error),
     hint: "請用含 applications.commands 範圍的邀請連結重新授權 bot" }));
+  // WHMCS API 角色開放了哪些動作（只用不存在的 ID 檢查，不讀客戶資料）。
+  void accounts.permissionReport().then(report => log({ event: "whmcs_permissions", ...report }))
+    .catch(error => log({ event: "whmcs_permissions_failed", error: error instanceof Error ? error.message : String(error) }));
   await adapter.scan().catch(error => log({ event: "scan_failed", error: error instanceof Error ? error.message : String(error) }));
   // 每分鐘檢查太久沒人回答的提問，提醒管理頻道。
   const reminder = setInterval(() => {

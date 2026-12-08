@@ -1,9 +1,21 @@
 /** Internal provider transport. Never expose this package as an agent tool. */
 export class ProviderReadError extends Error {
-  constructor(readonly reason: "configuration" | "transport" | "http" | "response" | "policy", readonly httpStatus?: number) {
+  /**
+   * 上游拒絕請求時的說明（例如面板回傳「備份數量已達上限」）。只保留清理過的短文字，
+   * 可以讓代理看到；不含請求設定或憑證。
+   */
+  readonly detail: string | undefined;
+  constructor(readonly reason: "configuration" | "transport" | "http" | "response" | "policy", readonly httpStatus?: number, detail?: string) {
     super(`Provider read failed (${reason})`);
     this.name = "ProviderReadError";
+    this.detail = detail === undefined ? undefined : publicDetail(detail);
   }
+}
+
+/** 上游錯誤說明的清理：去掉控制字元、網址與過長內容。 */
+export function publicDetail(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/[\u0000-\u001f\u007f]+/gu, " ").replace(/https?:\/\/\S+/giu, "[網址]").trim().slice(0, 300);
 }
 
 export function httpsInstallationBase(value: string): URL {

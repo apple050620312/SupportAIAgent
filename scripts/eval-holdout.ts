@@ -90,7 +90,7 @@ async function retry<T>(task: () => Promise<T>, attempts = 3): Promise<T> {
 async function evaluate(item: HoldoutCase): Promise<CaseResult> {
   const start = item.question[0]?.at ?? Date.now();
   const ticket: TicketRecord = { channelId: `eval:${item.id}`, guildId: "eval", customerId: item.customerId, categoryId: null,
-    categoryLabel: item.category, state: "AI_ACTIVE", revision: 0, mode: "test", serviceRef: null, reviewThreadId: null,
+    categoryLabel: item.category, state: "AI_ACTIVE", revision: 0, mode: "test", serviceRef: null, reviewThreadId: null, permissionMode: null,
     createdAt: start, updatedAt: start };
   const transcript: TranscriptMessage[] = item.question.map((line, index) => ({ id: `${item.id}-${index}`, channelId: ticket.channelId,
     authorId: item.customerId, role: "customer", content: scrubPersonalData(line.text), createdAt: line.at || start, delivered: true }));

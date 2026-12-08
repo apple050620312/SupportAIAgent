@@ -1,0 +1,363 @@
+import type { GameServer, MutationOperation, ServerQuery } from "@support-ai-agent/contracts";
+import { positiveId, ProviderReadError, record } from "@support-ai-agent/provider-http";
+import { recentRedactedLogLines } from "./server-log-lines.js";
+
+/**
+ * Pterodactyl 用戶端 API 的完整操作（客戶在面板上能做的事）。只由 PterodactylGameServerProvider 使用；
+ * 呼叫前 Support Core 已核對服務歸屬並解析出伺服器。
+ */
+export interface PanelHttp {
+  readonly base: URL;
+  readonly clientKey: string;
+  readonly applicationKey: string;
+  readonly fetch: typeof fetch;
+}
+
+const MAX_BODY = 524_288;
+const MAX_TEXT = 300;
+
+function text(value: unknown, limit = MAX_TEXT): string | null {
+  if (typeof value !== "string") return null;
+  // eslint-disable-next-line no-control-regex
+  return value.replace(/[\u0000-\u001f\u007f]+/gu, " ").slice(0, limit);
+}
+function num(value: unknown): number | null { return typeof value === "number" && Number.isFinite(value) ? value : null; }
+function bool(value: unknown): boolean | null { return typeof value === "boolean" ? value : null; }
+function list(value: unknown): unknown[] {
+  const data = record(value).data;
+  if (!Array.isArray(data)) throw new ProviderReadError("response");
+  return data;
+}
+function attributes(value: unknown): Record<string, unknown> { return record(record(value).attributes); }
+
+/** 面板請求。上游拒絕時保留面板的錯誤說明（例如「備份數量已達上限」）讓代理知道原因。 */
+export async function panelRequest(http: PanelHttp, method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown,
+  key: "client" | "application" = "client"): Promise<unknown> {
+  let response: Response;
+  try {
+    response = await http.fetch(new URL(path, http.base).href, {
+      method, redirect: "error", signal: AbortSignal.timeout(20_000),
+      headers: {
+        authorization: `Bearer ${key === "client" ? http.clientKey : http.applicationKey}`,
+        accept: "application/vnd.pterodactyl.v1+json",
+        ...(body === undefined ? {} : { "content-type": "application/json" })
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) })
+    });
+  } catch { throw new ProviderReadError("transport"); }
+  if (response.redirected) { await response.body?.cancel().catch(() => undefined); throw new ProviderReadError("http"); }
+  const length = Number(response.headers.get("content-length") ?? 0);
+  if (length > MAX_BODY) { await response.body?.cancel().catch(() => undefined); throw new ProviderReadError("response"); }
+  const raw = await response.text().catch(() => "");
+  if (raw.length > MAX_BODY) throw new ProviderReadError("response");
+  let parsed: unknown = null;
+  if (raw.trim()) { try { parsed = JSON.parse(raw); } catch { parsed = null; } }
+  if (!response.ok) {
+    const errors = parsed && typeof parsed === "object" ? (parsed as { errors?: unknown }).errors : undefined;
+    const first = Array.isArray(errors) ? errors[0] as { detail?: unknown } | undefined : undefined;
+    throw new ProviderReadError("http", response.status, typeof first?.detail === "string" ? first.detail : undefined);
+  }
+  return parsed;
+}
+
+function maskEmail(value: unknown): string | null {
+  const email = text(value, 191);
+  if (!email) return null;
+  const [name, domain] = email.split("@");
+  return domain ? `${(name ?? "").slice(0, 1)}***@${domain}` : "***";
+}
+
+function schedule(value: unknown) {
+  const item = attributes(value);
+  const cron = record(item.cron);
+  const tasks = item.relationships ? record(record(item.relationships).tasks).data : [];
+  return {
+    id: num(item.id), name: text(item.name),
+    cron: [cron.minute, cron.hour, cron.day_of_month, cron.month, cron.day_of_week].map(part => text(part, 64)).join(" "),
+    active: bool(item.is_active), onlyWhenOnline: bool(item.only_when_online), processing: bool(item.is_processing),
+    lastRunAt: text(item.last_run_at), nextRunAt: text(item.next_run_at),
+    tasks: Array.isArray(tasks) ? tasks.map(task => {
+      const t = attributes(task);
+      return { id: num(t.id), sequence: num(t.sequence_id), action: text(t.action), payload: text(t.payload, 500), timeOffset: num(t.time_offset),
+        continueOnFailure: bool(t.continue_on_failure) };
+    }) : []
+  };
+}
+
+/** 唯讀查詢：回傳整理過、去除敏感欄位（密碼、IP 來源、他人完整信箱）的資料。 */
+export async function queryServer(http: PanelHttp, uuid: string, query: ServerQuery): Promise<unknown> {
+  const server = `api/client/servers/${uuid}`;
+  switch (query.topic) {
+    case "details": {
+      const value = await panelRequest(http, "GET", `${server}?include=allocations`);
+      const item = attributes(value);
+      const limits = record(item.limits);
+      const features = record(item.feature_limits);
+      const sftp = item.sftp_details ? record(item.sftp_details) : {};
+      const allocations = item.relationships ? record(record(item.relationships).allocations).data : [];
+      return {
+        name: text(item.name), description: text(item.description), node: text(item.node), egg: text(item.egg_name),
+        dockerImage: text(item.docker_image), status: text(item.status) ?? "normal", installing: bool(item.is_installing),
+        transferring: bool(item.is_transferring), suspended: bool(item.is_suspended),
+        limits: { memoryMB: num(limits.memory), swapMB: num(limits.swap), diskMB: num(limits.disk), cpuPercent: num(limits.cpu) },
+        featureLimits: { databases: num(features.databases), backups: num(features.backups), allocations: num(features.allocations) },
+        sftp: { host: text(sftp.ip), port: num(sftp.port) },
+        allocations: Array.isArray(allocations) ? allocations.map(entry => {
+          const a = attributes(entry);
+          return { id: num(a.id), address: `${text(a.ip_alias) ?? text(a.ip)}:${num(a.port)}`, primary: bool(a.is_default), notes: text(a.notes) };
+        }) : []
+      };
+    }
+    case "backups":
+      return list(await panelRequest(http, "GET", `${server}/backups?per_page=50`)).map(entry => {
+        const b = attributes(entry);
+        return { uuid: text(b.uuid), name: text(b.name), sizeMB: typeof b.bytes === "number" ? Math.round(b.bytes / 1_048_576) : null,
+          successful: bool(b.is_successful), locked: bool(b.is_locked), createdAt: text(b.created_at), completedAt: text(b.completed_at),
+          ignored: text(b.ignored_files, 200) };
+      });
+    case "databases":
+      return list(await panelRequest(http, "GET", `${server}/databases`)).map(entry => {
+        const d = attributes(entry);
+        const host = d.host ? record(d.host) : {};
+        return { id: text(d.id), name: text(d.name), username: text(d.username), host: `${text(host.address)}:${num(host.port)}`,
+          connectionsFrom: text(d.connections_from), note: "密碼請客戶到面板「資料庫」頁面查看" };
+      });
+    case "schedules":
+      return list(await panelRequest(http, "GET", `${server}/schedules?include=tasks`)).map(schedule);
+    case "schedule":
+      return schedule(await panelRequest(http, "GET", `${server}/schedules/${positiveId(query.schedule)}?include=tasks`));
+    case "allocations":
+      return list(await panelRequest(http, "GET", `${server}/network/allocations`)).map(entry => {
+        const a = attributes(entry);
+        return { id: num(a.id), address: `${text(a.ip_alias) ?? text(a.ip)}:${num(a.port)}`, primary: bool(a.is_default), notes: text(a.notes) };
+      });
+    case "subusers":
+      return list(await panelRequest(http, "GET", `${server}/users`)).map(entry => {
+        const u = attributes(entry);
+        return { uuid: text(u.uuid), username: text(u.username), email: maskEmail(u.email), twoFactor: bool(u["2fa_enabled"]),
+          permissions: Array.isArray(u.permissions) ? u.permissions.filter((p): p is string => typeof p === "string").slice(0, 80) : [] };
+      });
+    case "activity":
+      return list(await panelRequest(http, "GET", `${server}/activity?per_page=25&sort=-timestamp`)).map(entry => {
+        const a = attributes(entry);
+        return { event: text(a.event), at: text(a.timestamp), viaApi: bool(a.is_api), details: text(JSON.stringify(a.properties ?? {}), 300) };
+      });
+    case "console":
+      return { lines: (await consoleSession(http, uuid, {})).lines };
+    case "file_download_link": {
+      const url = attributes(await panelRequest(http, "GET", `${server}/files/download?file=${encodeURIComponent(query.path)}`)).url;
+      return { url: signedUrl(http, url), note: "一次性下載連結，約 15 分鐘內有效" };
+    }
+    case "backup_download_link": {
+      const url = attributes(await panelRequest(http, "GET", `${server}/backups/${query.backup}/download`)).url;
+      return { url: signedUrl(http, url), note: "一次性下載連結，約 15 分鐘內有效" };
+    }
+  }
+  throw new ProviderReadError("policy");
+}
+
+/** 下載連結只接受 https。 */
+function signedUrl(_http: PanelHttp, value: unknown): string {
+  if (typeof value !== "string") throw new ProviderReadError("response");
+  const url = new URL(value);
+  if (url.protocol !== "https:") throw new ProviderReadError("response");
+  return url.href;
+}
+
+type BasicOperation = "power" | "write_file" | "move_file" | "update_startup_variable" | "update_docker_image" | "reinstall" | "suspend" | "unsuspend";
+export type ExtendedOperation = Exclude<MutationOperation, { operation: BasicOperation }>;
+
+/** 寫入操作；回傳給代理看的結果摘要（不含密碼）。 */
+export async function executeExtended(http: PanelHttp, server: GameServer, uuid: string, op: ExtendedOperation): Promise<unknown> {
+  const base = `api/client/servers/${uuid}`;
+  switch (op.operation) {
+    case "send_command":
+      await panelRequest(http, "POST", `${base}/command`, { command: op.command });
+      return { sent: op.command };
+    case "copy_file":
+      await panelRequest(http, "POST", `${base}/files/copy`, { location: op.path });
+      return { copied: op.path };
+    case "delete_files":
+      await panelRequest(http, "POST", `${base}/files/delete`, { root: op.root, files: op.files });
+      return { deleted: op.files.map(file => `${op.root.replace(/\/$/u, "")}/${file}`) };
+    case "create_folder":
+      await panelRequest(http, "POST", `${base}/files/create-folder`, { root: op.root, name: op.name });
+      return { created: `${op.root.replace(/\/$/u, "")}/${op.name}` };
+    case "compress_files": {
+      const archive = await panelRequest(http, "POST", `${base}/files/compress`, { root: op.root, files: op.files });
+      return { archive: archive ? text(attributes(archive).name) : null };
+    }
+    case "decompress_file":
+      await panelRequest(http, "POST", `${base}/files/decompress`, { root: op.root, file: op.file });
+      return { decompressed: op.file };
+    case "chmod_file":
+      await panelRequest(http, "POST", `${base}/files/chmod`, { root: op.root, files: [{ file: op.file, mode: op.mode }] });
+      return { file: op.file, mode: op.mode };
+    case "pull_file":
+      await panelRequest(http, "POST", `${base}/files/pull`, { url: op.url, directory: op.directory, use_header: true, foreground: false,
+        ...(op.filename ? { filename: op.filename } : {}) });
+      return { downloading: op.url, into: op.directory, note: "面板在背景下載，稍後用 list_files 確認" };
+    case "rename_server":
+      await panelRequest(http, "POST", `${base}/settings/rename`, { name: op.name });
+      return { name: op.name };
+    case "create_backup": {
+      const backup = await panelRequest(http, "POST", `${base}/backups`, {
+        ...(op.name ? { name: op.name } : {}), ...(op.ignored ? { ignored: op.ignored } : {}), ...(op.locked !== undefined ? { is_locked: op.locked } : {})
+      });
+      return { backup: backup ? text(attributes(backup).uuid) : null, note: "備份在背景建立，稍後查詢 backups 確認完成" };
+    }
+    case "delete_backup":
+      await panelRequest(http, "DELETE", `${base}/backups/${op.backup}`);
+      return { deleted: op.backup };
+    case "restore_backup":
+      await panelRequest(http, "POST", `${base}/backups/${op.backup}/restore`, { truncate: op.truncate });
+      return { restoring: op.backup, truncate: op.truncate, note: "還原在背景進行，完成前伺服器無法啟動" };
+    case "toggle_backup_lock": {
+      const backup = await panelRequest(http, "POST", `${base}/backups/${op.backup}/lock`);
+      return { backup: op.backup, locked: backup ? bool(attributes(backup).is_locked) : null };
+    }
+    case "create_database": {
+      const database = await panelRequest(http, "POST", `${base}/databases`, { database: op.database, remote: op.remote });
+      const d = database ? attributes(database) : {};
+      return { id: text(d.id), name: text(d.name), username: text(d.username), note: "密碼請客戶到面板「資料庫」頁面查看" };
+    }
+    case "rotate_database_password":
+      await panelRequest(http, "POST", `${base}/databases/${op.database}/rotate-password`);
+      return { rotated: op.database, note: "新密碼請客戶到面板「資料庫」頁面查看；使用這個資料庫的外掛設定要一起更新" };
+    case "delete_database":
+      await panelRequest(http, "DELETE", `${base}/databases/${op.database}`);
+      return { deleted: op.database };
+    case "create_schedule":
+    case "update_schedule": {
+      const body = { name: op.name, minute: op.minute, hour: op.hour, day_of_month: op.dayOfMonth, month: op.month, day_of_week: op.dayOfWeek,
+        is_active: op.isActive, only_when_online: op.onlyWhenOnline };
+      const path = op.operation === "create_schedule" ? `${base}/schedules` : `${base}/schedules/${positiveId(op.schedule)}`;
+      const saved = await panelRequest(http, "POST", path, body);
+      return saved ? schedule(saved) : { saved: true };
+    }
+    case "delete_schedule":
+      await panelRequest(http, "DELETE", `${base}/schedules/${positiveId(op.schedule)}`);
+      return { deleted: op.schedule };
+    case "run_schedule":
+      await panelRequest(http, "POST", `${base}/schedules/${positiveId(op.schedule)}/execute`);
+      return { running: op.schedule };
+    case "create_schedule_task": {
+      const task = await panelRequest(http, "POST", `${base}/schedules/${positiveId(op.schedule)}/tasks`, {
+        action: op.action, payload: op.payload, time_offset: op.timeOffset, continue_on_failure: op.continueOnFailure
+      });
+      return { task: task ? num(attributes(task).id) : null };
+    }
+    case "delete_schedule_task":
+      await panelRequest(http, "DELETE", `${base}/schedules/${positiveId(op.schedule)}/tasks/${positiveId(op.task)}`);
+      return { deleted: op.task };
+    case "assign_allocation": {
+      const allocation = await panelRequest(http, "POST", `${base}/network/allocations`);
+      const a = allocation ? attributes(allocation) : {};
+      return { id: num(a.id), address: `${text(a.ip_alias) ?? text(a.ip)}:${num(a.port)}` };
+    }
+    case "set_primary_allocation":
+      await panelRequest(http, "POST", `${base}/network/allocations/${positiveId(op.allocation)}/primary`);
+      return { primary: op.allocation, note: "主要連接埠變更後要重新啟動伺服器才會生效" };
+    case "set_allocation_notes":
+      await panelRequest(http, "POST", `${base}/network/allocations/${positiveId(op.allocation)}`, { notes: op.notes });
+      return { allocation: op.allocation, notes: op.notes };
+    case "delete_allocation":
+      await panelRequest(http, "DELETE", `${base}/network/allocations/${positiveId(op.allocation)}`);
+      return { deleted: op.allocation };
+    case "create_subuser": {
+      const user = await panelRequest(http, "POST", `${base}/users`, { email: op.email, permissions: op.permissions });
+      return { uuid: user ? text(attributes(user).uuid) : null, email: maskEmail(op.email), permissions: op.permissions.length };
+    }
+    case "update_subuser":
+      await panelRequest(http, "POST", `${base}/users/${op.user}`, { permissions: op.permissions });
+      return { user: op.user, permissions: op.permissions.length };
+    case "delete_subuser":
+      await panelRequest(http, "DELETE", `${base}/users/${op.user}`);
+      return { deleted: op.user };
+    case "fix_stuck_install": {
+      const externalId = positiveId(server.serviceRef.slice("whmcs-service:".length));
+      const mapping = attributes(await panelRequest(http, "GET", `api/application/servers/external/${externalId}`, undefined, "application"));
+      if (mapping.uuid !== uuid || positiveId(mapping.external_id) !== externalId) throw new ProviderReadError("policy");
+      // 只處理沒有被停權的伺服器，避免繞過帳務停權。
+      if (mapping.suspended !== false) throw new ProviderReadError("policy");
+      const id = positiveId(mapping.id);
+      await panelRequest(http, "POST", `api/application/servers/${id}/suspend`, undefined, "application");
+      await new Promise(resolve => setTimeout(resolve, 3_000));
+      await panelRequest(http, "POST", `api/application/servers/${id}/unsuspend`, undefined, "application");
+      return { done: true, note: "已重新整理安裝狀態，請客戶回面板確認" };
+    }
+  }
+}
+
+/**
+ * 主控台：連上 Wings 的 websocket。沒有 power 時只讀取最近的主控台輸出；
+ * 有 power 時送出電源指令並看到伺服器進入 running、停下來或逾時為止（沿用 PteroAI 的確認方式）。
+ */
+export async function consoleSession(http: PanelHttp, uuid: string, options: { power?: "start" | "restart"; timeoutMs?: number }):
+Promise<{ state: string; lines: string[] }> {
+  const credentials = record(record(await panelRequest(http, "GET", `api/client/servers/${uuid}/websocket`)).data);
+  const socket = credentials.socket;
+  const token = credentials.token;
+  if (typeof socket !== "string" || typeof token !== "string" || !/^wss:\/\//u.test(socket)) throw new ProviderReadError("response");
+  const watch = options.power !== undefined;
+  const timeoutMs = options.timeoutMs ?? (watch ? 90_000 : 6_000);
+  return await new Promise((resolve, reject) => {
+    let output = "";
+    let state = "unknown";
+    let started = false;
+    let settled = false;
+    let idle: NodeJS.Timeout | undefined;
+    const ws = new WebSocket(socket, { headers: { Origin: http.base.origin } });
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(overall); clearTimeout(idle);
+      try { ws.close(); } catch { /* 已關閉 */ }
+      if (error) reject(error);
+      else resolve({ state, lines: recentRedactedLogLines(output).slice(watch ? -60 : -100) });
+    };
+    const overall = setTimeout(() => finish(), timeoutMs);
+    const quiet = () => { clearTimeout(idle); idle = setTimeout(() => finish(), watch ? 30_000 : 2_500); };
+    ws.onopen = () => ws.send(JSON.stringify({ event: "auth", args: [token] }));
+    ws.onerror = () => finish(new ProviderReadError("transport"));
+    ws.onclose = () => finish();
+    ws.onmessage = (message: MessageEvent) => {
+      let event: { event?: unknown; args?: unknown };
+      try { event = JSON.parse(String(message.data)) as typeof event; } catch { return; }
+      const args = Array.isArray(event.args) ? event.args.filter((arg): arg is string => typeof arg === "string") : [];
+      switch (event.event) {
+        case "auth success":
+          if (watch) {
+            ws.send(JSON.stringify({ event: "set state", args: [options.power] }));
+            started = true;
+          } else {
+            ws.send(JSON.stringify({ event: "send logs", args: [null] }));
+          }
+          quiet();
+          return;
+        case "jwt error":
+          finish(new ProviderReadError("http", 403));
+          return;
+        case "status":
+          state = args[0] ?? state;
+          if (watch && started && state === "running") finish();
+          if (watch && started && state === "offline" && output) {
+            // 啟動後又停下來：通常是崩潰，留一點時間收最後的輸出。
+            clearTimeout(idle); idle = setTimeout(() => finish(), 1_500);
+          }
+          return;
+        case "console output":
+        case "install output":
+        case "daemon message":
+          output += `${args.join("\n")}\n`;
+          if (output.length > 200_000) output = output.slice(-100_000);
+          quiet();
+          return;
+        case "install completed":
+          state = "install completed";
+          finish();
+          return;
+      }
+    };
+  });
+}

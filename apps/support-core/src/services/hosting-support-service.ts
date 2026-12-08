@@ -4,6 +4,10 @@ import {
   HostingServiceSchema,
   GameServerSchema,
   MutationOperationSchema,
+  ServerQuerySchema,
+  AccountQuerySchema,
+  type AccountQuery,
+  type ServerQuery,
   type ActorContext,
   type CustomerIdentity,
   type FileContentsResponse,
@@ -22,7 +26,9 @@ import {
   SupportDomainError,
   MutationNotAllowedError,
   MutationRateLimitedError,
-  UpstreamUnavailableError
+  UpstreamUnavailableError,
+  UpstreamRejectedError,
+  ProviderPermissionDeniedError
 } from "../domain/errors.js";
 import type {
   InvoiceProvider, RedactedServerLogProvider,
@@ -30,7 +36,10 @@ import type {
   GameServerProvider,
   GameServerFileProvider,
   HostingServiceProvider,
-  GameServerMutationProvider
+  GameServerMutationProvider,
+  GameServerQueryProvider,
+  AccountQueryProvider,
+  OrderReviewProvider
 } from "../ports/index.js";
 
 export interface HostingSupportDependencies {
@@ -41,6 +50,10 @@ export interface HostingSupportDependencies {
   readonly gameServers: GameServerProvider;
   readonly gameServerFiles?: GameServerFileProvider;
   readonly gameServerMutations?: GameServerMutationProvider;
+  readonly gameServerQueries?: GameServerQueryProvider;
+  readonly accounts?: AccountQueryProvider;
+  /** 只有允許寫入時才提供。 */
+  readonly orderReview?: OrderReviewProvider;
 }
 
 export class HostingSupportService {
@@ -183,8 +196,48 @@ export class HostingSupportService {
     return this.callUpstream("遊戲伺服器啟動設定介接器", () => this.dependencies.gameServerFiles!.getStartupConfig(server, actorContext));
   }
 
+  /** 伺服器唯讀查詢：先核對服務歸屬。 */
+  async queryMyServer(actorContext: ActorContext, serviceRef: string, query: ServerQuery): Promise<unknown> {
+    if (!Value.Check(ServerQuerySchema, query) || !this.dependencies.gameServerQueries) throw new MutationNotAllowedError();
+    const server = await this.getMyServer(actorContext, serviceRef);
+    return this.callUpstream("遊戲伺服器面板", () => this.dependencies.gameServerQueries!.query(server, query, actorContext));
+  }
+
+  /** 客戶帳戶唯讀查詢：客戶一律取自已驗證的身分。 */
+  async queryMyAccount(actorContext: ActorContext, query: AccountQuery): Promise<unknown> {
+    if (!Value.Check(AccountQuerySchema, query) || !this.dependencies.accounts) throw new ServiceNotFoundError("尚未設定帳戶查詢介接器");
+    const customer = await this.resolveCustomer(actorContext);
+    return this.callUpstream("帳務系統", () => this.dependencies.accounts!.query(customer, query, actorContext));
+  }
+
+  /** 讀取客戶自己的一筆訂單（給審核者看）。 */
+  async getMyOrder(actorContext: ActorContext, orderId: string) {
+    if (!this.dependencies.accounts) throw new ServiceNotFoundError("尚未設定帳戶查詢介接器");
+    const customer = await this.resolveCustomer(actorContext);
+    return this.callUpstream("帳務系統", () => this.dependencies.accounts!.order(customer, orderId));
+  }
+
+  /** 客服核准後審核（接受）客戶的待處理訂單。 */
+  async acceptMyOrder(actorContext: ActorContext, orderId: string): Promise<{ orderId: string; status: string | null }> {
+    if (!this.dependencies.orderReview) throw new MutationNotAllowedError();
+    const customer = await this.resolveCustomer(actorContext);
+    return this.callUpstream("帳務系統", () => this.dependencies.orderReview!.acceptOrder(customer, orderId));
+  }
+
+  /** 開機或重啟並觀察啟動結果（沿用 PteroAI 的確認方式）。和重啟共用頻率限制。 */
+  async powerAndWatch(actorContext: ActorContext, serviceRef: string, power: "start" | "restart"): Promise<{ state: string; lines: string[] }> {
+    const mutations = this.dependencies.gameServerMutations;
+    if (!mutations?.powerAndWatch) throw new MutationNotAllowedError();
+    const server = await this.getMyServer(actorContext, serviceRef);
+    if (power === "start" && server.status !== "offline") throw new MutationNotAllowedError();
+    const now = Date.now();
+    if (now - (this.#restartAt.get(server.serverRef) ?? 0) < 120_000) throw new MutationRateLimitedError();
+    this.#restartAt.set(server.serverRef, now);
+    return this.callUpstream("遊戲伺服器面板", () => mutations.powerAndWatch!(server, power, actorContext));
+  }
+
   /** Called only by the approval workflow after it has consumed a single-use approval. */
-  async executeApprovedMutation(actorContext: ActorContext, operation: MutationOperation, binding: { customerRef: string; serverRef: string }): Promise<void> {
+  async executeApprovedMutation(actorContext: ActorContext, operation: MutationOperation, binding: { customerRef: string; serverRef: string }): Promise<unknown> {
     if (!Value.Check(MutationOperationSchema, operation) || !this.dependencies.gameServerMutations) {
       throw new MutationNotAllowedError();
     }
@@ -199,11 +252,19 @@ export class HostingSupportService {
       const variable = startup.variables.find((item) => item.key === operation.key);
       if (!variable?.editable) throw new MutationNotAllowedError();
     }
-    await this.callUpstream("遊戲伺服器變更介接器", () =>
+    if (operation.operation === "update_docker_image") {
+      // 只能換成這個伺服器類型（egg）允許的映像。
+      if (!this.dependencies.gameServerFiles) throw new MutationNotAllowedError();
+      const startup = await this.callUpstream("遊戲伺服器啟動設定介接器", () =>
+        this.dependencies.gameServerFiles!.getStartupConfig(server, actorContext));
+      if (!startup.dockerImages.includes(operation.image)) throw new MutationNotAllowedError();
+    }
+    const result = await this.callUpstream("遊戲伺服器面板", () =>
       this.dependencies.gameServerMutations!.execute(operation, server, actorContext)
     );
     const verified = await this.getMyServer(actorContext, operation.serviceRef);
     if (verified.status === "unknown") throw new UpstreamUnavailableError("遊戲伺服器變更結果驗證");
+    return result;
   }
 
   /** Low-risk, reversible remediation. Ownership and active state are checked immediately before execution. */
@@ -237,6 +298,12 @@ export class HostingSupportService {
     } catch (error: unknown) {
       if (error instanceof SupportDomainError) {
         throw error;
+      }
+      // 介接器標記為可公開的拒絕原因（已清理），讓代理能說明為什麼失敗。
+      const detail = (error as { detail?: unknown } | null)?.detail;
+      if (typeof detail === "string" && detail) throw new UpstreamRejectedError(provider, detail);
+      if (error instanceof Error && (error.name === "WhmcsPermissionError" || error.name === "WhmcsInvoicePermissionError")) {
+        throw new ProviderPermissionDeniedError((error as { action?: string }).action ?? provider);
       }
 
       // An arbitrary port failure may contain raw credentials/customer information.

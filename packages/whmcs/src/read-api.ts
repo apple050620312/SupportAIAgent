@@ -10,6 +10,19 @@ export class WhmcsInvoicePermissionError extends Error {
   }
 }
 
+/** 客服用到的其他 WHMCS API 動作（一般讀取查詢與審核訂單）。 */
+export const WHMCS_ACCOUNT_ACTIONS = ["GetOrders", "GetTransactions", "GetClientsDomains", "GetClientsAddons", "GetCredits", "GetQuotes",
+  "GetEmails", "GetProducts", "GetUpgradeProducts", "GetPaymentMethods", "AcceptOrder"] as const;
+export type WhmcsAccountAction = typeof WHMCS_ACCOUNT_ACTIONS[number];
+
+/** WHMCS API 角色沒有開放這個動作。 */
+export class WhmcsPermissionError extends Error {
+  constructor(readonly action: string) {
+    super(`WHMCS 未開放 ${action} 權限`);
+    this.name = "WhmcsPermissionError";
+  }
+}
+
 const invoiceErrors = {
   reference: "WHMCS 帳單查詢需要有效的客服單選擇條件",
   ownership: "WHMCS 回傳的帳單不屬於已驗證的客戶",
@@ -39,24 +52,31 @@ export class WhmcsReadApi {
     this.#fetch = fetchImpl;
   }
 
-  async read(action: "GetClientsDetails" | "GetClientsProducts" | InvoiceReadAction, parameters: Record<string, string>) {
+  async read(action: "GetClientsDetails" | "GetClientsProducts" | InvoiceReadAction | WhmcsAccountAction, parameters: Record<string, string>) {
     const body = new URLSearchParams({
       ...parameters, action, identifier: this.#identifier, secret: this.#secret, responsetype: "json"
     });
     const invoiceRead = action === "GetInvoices" || action === "GetInvoice";
+    const accountRead = (WHMCS_ACCOUNT_ACTIONS as readonly string[]).includes(action);
     const result = record(await readJson(this.#fetch, this.#endpoint, {
       method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body
     }).catch((error: unknown) => {
       if (invoiceRead && error instanceof ProviderReadError && (error.httpStatus === 401 || error.httpStatus === 403)) {
         throw new WhmcsInvoicePermissionError(action);
       }
+      if (accountRead && error instanceof ProviderReadError && (error.httpStatus === 401 || error.httpStatus === 403)) {
+        throw new WhmcsPermissionError(action);
+      }
       throw error;
     }));
+    const permissionDenied = typeof result.message === "string" && /^(?:invalid permissions|permission denied|access denied)\b/i.test(result.message.trim());
     if (invoiceRead && result.result === "error") {
-      if (typeof result.message === "string" && /^(?:invalid permissions|permission denied|access denied)\b/i.test(result.message.trim())) {
-        throw new WhmcsInvoicePermissionError(action);
-      }
+      if (permissionDenied) throw new WhmcsInvoicePermissionError(action);
       throw new WhmcsInvoiceReadError("unavailable");
+    }
+    if (accountRead && result.result === "error") {
+      if (permissionDenied) throw new WhmcsPermissionError(action);
+      throw new ProviderReadError("http", undefined, typeof result.message === "string" ? result.message : undefined);
     }
     if (result.result !== "success") throw new ProviderReadError("response");
     return result;

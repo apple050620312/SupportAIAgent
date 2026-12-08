@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { ToolFailure, type ActionExecutor, type CustomerTools, type KnowledgePassage, type KnowledgeRetriever } from "@support-ai-agent/agent";
-import type { ActorContext, MutationOperation } from "@support-ai-agent/contracts";
-import type { ActionRecord, AgentStore, TicketRecord } from "@support-ai-agent/store";
+import type { TSchema } from "@sinclair/typebox";
+import { Value } from "@sinclair/typebox/value";
+import { AccountQuerySchema, BasicOperationSchemas, MutationOperationSchema, ServerOperationSchemas, ServerQuerySchema, type AccountQuery, type ActorContext, type MutationOperation, type ServerQuery } from "@support-ai-agent/contracts";
+import { PERMISSION_MODES, type ActionRecord, type AgentStore, type PermissionMode, type TicketRecord } from "@support-ai-agent/store";
 import { WHMCS_LATEST_INVOICE_REF } from "@support-ai-agent/whmcs";
 import { SupportDomainError } from "../../apps/support-core/dist/src/domain/errors.js";
 import type { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
@@ -30,6 +32,10 @@ export function publicFailure(error: unknown): ToolFailure {
         return new ToolFailure("找不到這份文件。");
       case "UPSTREAM_UNAVAILABLE":
         return new ToolFailure("相關系統暫時無法連線，請稍後再試或請真人協助。");
+      case "UPSTREAM_REJECTED":
+        return new ToolFailure(`系統拒絕了這個請求：${(error as SupportDomainError & { detail?: string }).detail ?? "沒有說明"}`);
+      case "PROVIDER_PERMISSION_DENIED":
+        return new ToolFailure("帳務系統目前沒有開放這項查詢的權限，請改問真人客服。");
     }
   }
   return new ToolFailure("查詢暫時失敗，請稍後再試或改用其他方式確認。");
@@ -49,6 +55,12 @@ export function customerToolsFor(ticket: TicketRecord, support: HostingSupportSe
     try { return await work(); }
     catch (error) { throw publicFailure(error); }
   };
+  /** 查看伺服器內容前，客戶必須已在免責聲明後選擇授權（唯讀以上）。 */
+  function requireServerAccess(): void {
+    const mode: PermissionMode | null = store.getTicket(ticket.channelId)?.permissionMode ?? null;
+    if (mode === null) throw new ToolFailure("還沒取得客戶授權查看伺服器。請用 request_server_access 說明你要看什麼，讓客戶看免責聲明並選擇授權方式。");
+    if (mode === "declined") throw new ToolFailure("客戶不同意 AI 查看或操作伺服器，只能用文字引導；客戶明確改口時再用 request_server_access。");
+  }
   async function activeServiceRef(requested?: string): Promise<string> {
     if (requested) return requested;
     const current = store.getTicket(ticket.channelId)?.serviceRef;
@@ -88,15 +100,43 @@ export function customerToolsFor(ticket: TicketRecord, support: HostingSupportSe
       return { status: server.status, cpuPercent: Math.round(resources.cpuPercent), memoryMB: mb(resources.memoryBytes),
         memoryLimitMB: mb(resources.memoryLimitBytes), diskMB: mb(resources.diskBytes), diskLimitMB: mb(resources.diskLimitBytes) };
     }),
-    getServerLogs: serviceRef => guard(async () => (await support.getServerLogs(actor(), await activeServiceRef(serviceRef))).lines.join("\n")),
-    listFiles: (path, serviceRef) => guard(async () => support.listMyFiles(actor(), await activeServiceRef(serviceRef), path)),
-    readFile: (path, serviceRef) => guard(async () => support.readMyFile(actor(), await activeServiceRef(serviceRef), path)),
-    getStartupConfig: serviceRef => guard(async () => support.getMyStartupConfig(actor(), await activeServiceRef(serviceRef))),
-    getInvoices: () => guard(async () => {
-      const invoice = await support.getInvoice(actor(), WHMCS_LATEST_INVOICE_REF);
-      return { latest: { status: invoice.status, amount: invoice.amountMinor / 100, currency: invoice.currency } };
+    getServerLogs: serviceRef => guard(async () => { requireServerAccess(); return (await support.getServerLogs(actor(), await activeServiceRef(serviceRef))).lines.join("\n"); }),
+    listFiles: (path, serviceRef) => guard(async () => { requireServerAccess(); return support.listMyFiles(actor(), await activeServiceRef(serviceRef), path); }),
+    readFile: (path, serviceRef) => guard(async () => { requireServerAccess(); return support.readMyFile(actor(), await activeServiceRef(serviceRef), path); }),
+    getStartupConfig: serviceRef => guard(async () => { requireServerAccess(); return support.getMyStartupConfig(actor(), await activeServiceRef(serviceRef)); }),
+    queryServer: (topic, params, serviceRef) => guard(async () => {
+      requireServerAccess();
+      const query = { topic, ...params } as ServerQuery;
+      if (!Value.Check(ServerQuerySchema, query)) throw new ToolFailure("查詢參數不正確：schedule 需要排程 id、file_download_link 需要 / 開頭的 path、backup_download_link 需要備份 uuid。");
+      return support.queryMyServer(actor(), await activeServiceRef(serviceRef), query);
+    }),
+    queryAccount: (topic, params) => guard(async () => {
+      const query = { topic, ...params } as AccountQuery;
+      if (!Value.Check(AccountQuerySchema, query)) throw new ToolFailure("查詢參數不正確：invoice 需要 invoiceId，upgrade_options 需要 serviceRef。");
+      return support.queryMyAccount(actor(), query);
+    }),
+    setPermissionMode: (mode, quote) => guard(() => {
+      const current = store.getTicket(ticket.channelId);
+      if (!current?.permissionMode) throw new ToolFailure("客戶還沒看過免責聲明，請先用 request_server_access 讓他選擇。");
+      if (!(PERMISSION_MODES as readonly string[]).includes(mode)) throw new ToolFailure("沒有這個授權方式。");
+      if (!quoteFromCustomer(store, ticket.channelId, quote)) throw new ToolFailure("找不到客戶說過這句話。只有客戶在最近的訊息中明確表示時才能調整授權，請逐字引用。");
+      store.updateTicket(ticket.channelId, { permissionMode: mode });
+      store.logEvent("permission_set", ticket.channelId, { mode, by: "customer", via: "conversation" });
+      return Promise.resolve({ permissionMode: mode, note: "已依客戶的明確授權調整" });
     })
   };
+}
+
+/** 比對引用時忽略空白、標點與大小寫。 */
+function normalizeQuote(text: string): string { return text.replace(/[\s\p{P}\p{S}]+/gu, "").toLowerCase(); }
+
+/** 引用必須出自客戶最近幾則訊息（AI 最後一次發言之後，或最近 3 則）。 */
+export function quoteFromCustomer(store: AgentStore, channelId: string, quote: string): boolean {
+  const wanted = normalizeQuote(quote);
+  if (wanted.length < 2) return false;
+  const transcript = store.transcript(channelId, 30);
+  const customer = transcript.filter(message => message.role === "customer").slice(-3).map(message => normalizeQuote(message.content));
+  return customer.some(text => text.includes(wanted));
 }
 
 /**
@@ -113,25 +153,78 @@ export function ticketGreetingFor(ticket: TicketRecord, support: HostingSupportS
   }, displayName);
 }
 
-/** 代理的操作請求轉成 Support Core 的型別化操作。 */
-export function mutationFor(action: ActionRecord): MutationOperation | "restart" {
-  const params = action.params as Record<string, string | undefined>;
-  const serviceRef = action.serviceRef;
-  const required = (key: string) => {
-    const value = params[key];
-    if (typeof value !== "string" || !value) throw new ToolFailure(`缺少參數 ${key}`);
-    return value;
-  };
-  switch (action.kind) {
-    case "restart": return "restart";
-    case "start": case "stop": case "kill": return { operation: "power", serviceRef, action: action.kind };
-    case "reinstall": return { operation: "reinstall", serviceRef };
-    case "update_startup_variable": return { operation: "update_startup_variable", serviceRef, key: required("key"), value: params.value ?? "" };
-    case "update_docker_image": return { operation: "update_docker_image", serviceRef, image: required("image") };
-    case "write_file": return { operation: "write_file", serviceRef, path: required("path"), content: required("content") };
-    case "move_file": return { operation: "move_file", serviceRef, from: required("from"), to: required("to") };
-    default: throw new ToolFailure(`不支援的操作 ${action.kind}`);
+const BOOLEAN_PARAMS = new Set(["truncate", "locked", "isActive", "onlyWhenOnline", "continueOnFailure"]);
+const LIST_PARAMS = new Set(["files", "permissions"]);
+const SERVICE_PLACEHOLDER = "whmcs-service:1";
+
+/** 模型給的字串參數轉成操作需要的型別（布林、整數、清單）。 */
+function typedParams(params: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [key, raw] of Object.entries(params)) {
+    if (typeof raw !== "string") { result[key] = raw; continue; }
+    const value = raw.trim();
+    if (BOOLEAN_PARAMS.has(key)) result[key] = value === "true" ? true : value === "false" ? false : value;
+    else if (key === "timeOffset") result[key] = /^\d+$/u.test(value) ? Number(value) : value;
+    else if (LIST_PARAMS.has(key)) {
+      let list: unknown = null;
+      if (value.startsWith("[")) { try { list = JSON.parse(value); } catch { list = null; } }
+      result[key] = Array.isArray(list) ? list : value.split(/[,\n]/u).map(item => item.trim()).filter(Boolean);
+    } else result[key] = key === "content" || key === "value" || key === "payload" || key === "notes" ? raw : value;
   }
+  return result;
+}
+
+/** 代理的操作請求轉成 Support Core 的型別化操作；restart、start 與 accept_order 走專用流程。 */
+export function mutationFor(action: Pick<ActionRecord, "kind" | "serviceRef" | "params">): MutationOperation | { special: "restart" | "start" | "accept_order"; orderId?: string } {
+  const params = typedParams(action.params);
+  switch (action.kind) {
+    case "restart": case "start": return { special: action.kind };
+    case "accept_order": {
+      const orderId = typeof params.orderId === "string" ? params.orderId : "";
+      if (!/^[1-9][0-9]{0,15}$/u.test(orderId)) throw new ToolFailure("orderId 必須是訂單 ID（數字）");
+      return { special: "accept_order", orderId };
+    }
+    case "stop": case "kill": return { operation: "power", serviceRef: action.serviceRef, action: action.kind };
+    case "reinstall": case "assign_allocation": case "fix_stuck_install":
+      return { operation: action.kind, serviceRef: action.serviceRef };
+    case "update_startup_variable":
+      return { operation: "update_startup_variable", serviceRef: action.serviceRef, key: params.key, value: params.value ?? "" } as MutationOperation;
+    default: {
+      const operation = { operation: action.kind, serviceRef: action.serviceRef, ...params } as MutationOperation;
+      const problem = operationProblem(operation);
+      if (problem) throw new ToolFailure(problem);
+      return operation;
+    }
+  }
+}
+
+/** 驗證型別化操作；用該操作自己的結構產生指出欄位的錯誤說明（聯集結構的錯誤訊息看不出哪個欄位有問題）。 */
+function operationProblem(operation: MutationOperation): string | null {
+  if (Value.Check(MutationOperationSchema, operation)) return null;
+  const name = (operation as { operation?: unknown }).operation;
+  const specific = [...BasicOperationSchemas, ...ServerOperationSchemas].find(schema => {
+    const literal = schema.properties.operation as { const?: unknown; anyOf?: { const?: unknown }[] };
+    return literal.const === name || literal.anyOf?.some(option => option.const === name);
+  }) as TSchema | undefined;
+  const first = specific ? [...Value.Errors(specific, operation)][0] : undefined;
+  return first ? `${first.path.slice(1) || String(name)}：${first.message}` : `${String(name)} 的參數不正確`;
+}
+
+/** 送出操作請求前檢查參數（用占位的服務代號，實際服務在執行時才核對歸屬）。 */
+export function validateActionParams(kind: string, params: Readonly<Record<string, string>>): string | null {
+  try {
+    const operation = mutationFor({ kind, serviceRef: SERVICE_PLACEHOLDER, params });
+    if ("special" in operation) return null;
+    return operationProblem(operation);
+  } catch (error) {
+    return error instanceof ToolFailure ? error.publicMessage : "參數不正確";
+  }
+}
+
+function describe(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  return text.length > 1_500 ? `${text.slice(0, 1_500)}…` : text;
 }
 
 /** 正式模式的操作執行器。執行前重新解析客戶與伺服器，執行後讀回狀態。 */
@@ -141,15 +234,20 @@ export function coreActionExecutor(support: HostingSupportService): ActionExecut
       const actor = actorFor(ticket);
       try {
         const operation = mutationFor(action);
-        if (operation === "restart") {
-          await support.restartMyServer(actor, action.serviceRef);
-        } else {
-          const customer = await support.resolveCustomer(actor);
-          const server = await support.getMyServer(actor, action.serviceRef);
-          await support.executeApprovedMutation(actor, operation, { customerRef: customer.customerRef, serverRef: server.serverRef });
+        if ("special" in operation) {
+          if (operation.special === "accept_order") {
+            const result = await support.acceptMyOrder(actor, operation.orderId!);
+            return `訂單 ${result.orderId} 目前狀態：${result.status ?? "未知"}`;
+          }
+          // 開機／重啟後看主控台到伺服器進入 running、停下或逾時（沿用 PteroAI 的確認方式）。
+          const watched = await support.powerAndWatch(actor, action.serviceRef, operation.special);
+          return `伺服器狀態：${watched.state}${watched.state === "running" ? "（已正常啟動）" : ""}\n主控台最後輸出：\n${watched.lines.slice(-40).join("\n")}`;
         }
+        const customer = await support.resolveCustomer(actor);
+        const server = await support.getMyServer(actor, action.serviceRef);
+        const result = await support.executeApprovedMutation(actor, operation, { customerRef: customer.customerRef, serverRef: server.serverRef });
         const after = await support.getMyServer(actor, action.serviceRef);
-        return `完成，伺服器目前狀態：${after.status}`;
+        return `完成。${describe(result)}\n伺服器目前狀態：${after.status}`;
       } catch (error) {
         throw new Error(publicFailure(error).publicMessage);
       }

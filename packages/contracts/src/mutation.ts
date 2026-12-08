@@ -1,4 +1,4 @@
-import { Type, type Static } from "@sinclair/typebox";
+import { Type, type Static, type TSchema } from "@sinclair/typebox";
 
 const serviceRef = Type.String({ pattern: "^whmcs-service:[1-9][0-9]{0,15}$" });
 const filePath = Type.String({
@@ -32,10 +32,79 @@ const dockerImage = Type.Object({ operation: Type.Literal("update_docker_image")
 const reinstall = Type.Object({ operation: Type.Literal("reinstall"), serviceRef }, { additionalProperties: false });
 const suspension = Type.Object({ operation: Type.Union([Type.Literal("suspend"), Type.Literal("unsuspend")]), serviceRef }, { additionalProperties: false });
 
+// ── Pterodactyl 用戶端 API 的其他操作（客戶在面板上能做的事）──
+/** 相對於 root 的檔名，不可含 ..。 */
+const relativeName = Type.String({ minLength: 1, maxLength: 255, pattern: "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[^\\u0000\\r\\n]*$" });
+const label = Type.String({ minLength: 1, maxLength: 191, pattern: "^[^\\u0000-\\u001f\\u007f]+$" });
+const uuid = Type.String({ pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" });
+const numericId = Type.String({ pattern: "^[1-9][0-9]{0,15}$" });
+const databaseId = Type.String({ pattern: "^[A-Za-z0-9]{1,32}$" });
+const cron = Type.String({ minLength: 1, maxLength: 64, pattern: "^[0-9A-Za-z*/,\\-]+$" });
+const subuserPermission = Type.String({ pattern: "^[a-z_]+\\.[a-z_]+$", maxLength: 64 });
+const op = <T extends string, P extends Record<string, TSchema>>(name: T, properties: P) =>
+  Type.Object({ operation: Type.Literal(name), serviceRef, ...properties }, { additionalProperties: false });
+const scheduleFields = {
+  name: label, minute: cron, hour: cron, dayOfMonth: cron, month: cron, dayOfWeek: cron,
+  isActive: Type.Boolean(), onlyWhenOnline: Type.Boolean()
+};
+
+export const ServerOperationSchemas = [
+  op("send_command", { command: Type.String({ minLength: 1, maxLength: 500, pattern: "^[^\\u0000\\r\\n]+$" }) }),
+  op("copy_file", { path: filePath }),
+  op("delete_files", { root: filePath, files: Type.Array(relativeName, { minItems: 1, maxItems: 50 }) }),
+  op("create_folder", { root: filePath, name: relativeName }),
+  op("compress_files", { root: filePath, files: Type.Array(relativeName, { minItems: 1, maxItems: 50 }) }),
+  op("decompress_file", { root: filePath, file: relativeName }),
+  op("chmod_file", { root: filePath, file: relativeName, mode: Type.String({ pattern: "^[0-7]{3,4}$" }) }),
+  op("pull_file", { url: Type.String({ minLength: 9, maxLength: 2048, pattern: "^https://[^\\s]+$" }), directory: filePath,
+    filename: Type.Optional(relativeName) }),
+  op("rename_server", { name: label }),
+  op("create_backup", { name: Type.Optional(label), ignored: Type.Optional(Type.String({ maxLength: 2000 })), locked: Type.Optional(Type.Boolean()) }),
+  op("delete_backup", { backup: uuid }),
+  op("restore_backup", { backup: uuid, truncate: Type.Boolean() }),
+  op("toggle_backup_lock", { backup: uuid }),
+  op("create_database", { database: Type.String({ minLength: 1, maxLength: 48, pattern: "^[A-Za-z0-9_]+$" }),
+    remote: Type.String({ minLength: 1, maxLength: 64, pattern: "^[0-9A-Za-z.%:_-]+$" }) }),
+  op("rotate_database_password", { database: databaseId }),
+  op("delete_database", { database: databaseId }),
+  op("create_schedule", scheduleFields),
+  op("update_schedule", { schedule: numericId, ...scheduleFields }),
+  op("delete_schedule", { schedule: numericId }),
+  op("run_schedule", { schedule: numericId }),
+  op("create_schedule_task", { schedule: numericId, action: Type.Union([Type.Literal("command"), Type.Literal("power"), Type.Literal("backup")]),
+    payload: Type.String({ maxLength: 2000 }), timeOffset: Type.Integer({ minimum: 0, maximum: 900 }), continueOnFailure: Type.Boolean() }),
+  op("delete_schedule_task", { schedule: numericId, task: numericId }),
+  op("assign_allocation", {}),
+  op("set_primary_allocation", { allocation: numericId }),
+  op("set_allocation_notes", { allocation: numericId, notes: Type.String({ maxLength: 255 }) }),
+  op("delete_allocation", { allocation: numericId }),
+  op("create_subuser", { email: Type.String({ minLength: 3, maxLength: 191, pattern: "^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$" }),
+    permissions: Type.Array(subuserPermission, { minItems: 1, maxItems: 64 }) }),
+  op("update_subuser", { user: uuid, permissions: Type.Array(subuserPermission, { minItems: 1, maxItems: 64 }) }),
+  op("delete_subuser", { user: uuid }),
+  /** 卡在安裝腳本：暫停再恢復伺服器，讓面板重新整理安裝狀態（沿用 PteroAI 的處理方式）。 */
+  op("fix_stuck_install", {})
+] as const;
+
+/** 原本的操作（逐一匯出，供產生指出欄位的錯誤說明）。 */
+export const BasicOperationSchemas = [powerAction, writeFile, moveFile, startupVariable, dockerImage, reinstall, suspension] as const;
+
 /** Model-facing mutation proposal. It never contains a provider ID or credential. */
 export const MutationOperationSchema = Type.Union([
-  powerAction, writeFile, moveFile, startupVariable, dockerImage, reinstall, suspension
+  powerAction, writeFile, moveFile, startupVariable, dockerImage, reinstall, suspension, ...ServerOperationSchemas
 ]);
+export const MUTATION_OPERATIONS = ["power", "write_file", "move_file", "update_startup_variable", "update_docker_image", "reinstall",
+  "suspend", "unsuspend", ...ServerOperationSchemas.map(schema => schema.properties.operation.const)] as const;
+
+/** 伺服器的唯讀查詢（客戶在面板上看得到的資料）。 */
+export const ServerQuerySchema = Type.Union([
+  Type.Object({ topic: Type.Union([Type.Literal("details"), Type.Literal("backups"), Type.Literal("databases"), Type.Literal("schedules"),
+    Type.Literal("allocations"), Type.Literal("subusers"), Type.Literal("activity"), Type.Literal("console")]) }, { additionalProperties: false }),
+  Type.Object({ topic: Type.Literal("schedule"), schedule: numericId }, { additionalProperties: false }),
+  Type.Object({ topic: Type.Literal("file_download_link"), path: filePath }, { additionalProperties: false }),
+  Type.Object({ topic: Type.Literal("backup_download_link"), backup: uuid }, { additionalProperties: false })
+]);
+export type ServerQuery = Static<typeof ServerQuerySchema>;
 export type MutationOperation = Static<typeof MutationOperationSchema>;
 
 export const MutationProposalResponseSchema = Type.Object({

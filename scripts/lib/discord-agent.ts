@@ -3,8 +3,8 @@ import {
   type ButtonInteraction, type ChatInputCommandInteraction, type Client, type Guild, type GuildMember, type Interaction, type Message, type ModalSubmitInteraction,
   type PartialMessage, type TextChannel, type ThreadChannel
 } from "discord.js";
-import { isAllowedImageUrl, type StaffChannel, type TicketCoordinator, type TicketDelivery } from "@support-ai-agent/agent";
-import type { ActionRecord, AgentStore, DeliveryMode, KnowledgeEntry, RelayRecord, TicketRecord } from "@support-ai-agent/store";
+import { actionLabel, isAllowedImageUrl, permissionLabel, type StaffChannel, type TicketCoordinator, type TicketDelivery } from "@support-ai-agent/agent";
+import { PERMISSION_MODES, type ActionRecord, type AgentStore, type DeliveryMode, type KnowledgeEntry, type PermissionMode, type RelayRecord, type TicketRecord } from "@support-ai-agent/store";
 import {
   ACCENT, AI_COMMAND, EPHEMERAL_V2, KNOWLEDGE_SOURCES, V2, button, cards, messageText, plainTexts, quote, row, settle, type ComponentJson
 } from "./discord-ui.js";
@@ -28,6 +28,20 @@ export interface DiscordAgentConfig {
   readonly liveCategoryIds: ReadonlySet<string>;
   /** WHMCS 後台服務頁網址，用於辨識開單訊息中的服務。 */
   readonly whmcsServicePage: URL | null;
+  /** 免責聲明裡顯示的模型名稱。 */
+  readonly modelLabel?: string;
+}
+
+/** 免責聲明（沿用 Coffee-Host/PteroAI 的文字）與授權方式說明。 */
+export function disclaimerText(modelLabel: string): string {
+  return [
+    `本除錯與維護服務由 **人工智慧 (AI)** 自動生成並執行 (模型: \`${modelLabel}\`)。儘管 AI 經過專業訓練，但在複雜環境下仍可能出現不可預期的誤判或錯誤操作。`,
+    "**__在繼續之前，我們強烈建議您對伺服器進行完整備份。\n\n超大咖託管 (Coffee Host) 不對因 AI 自動操作而衍生的任何結果 (包含但不限於資料遺失、檔案損壞、設定錯誤或服務中斷) 承擔責任。__**",
+    "繼續使用本服務，即代表您已閱讀並同意自行承擔上述風險。",
+    "請選擇 AI 可以對你的伺服器做什麼：",
+    "🔍 **Read Only（唯讀）**：AI 只能查看日誌、檔案與設定，不會做任何修改。\n✋ **Ask for approval（每次詢問）**：每個修改前，AI 會用白話說明要做什麼並徵求你同意。\n🤖 **Approve for me（交給 AI 審核）**：不再逐一詢問，由審核 AI 判斷操作是否安全合理後直接執行。",
+    "之後想調整，直接在對話中明確告訴 AI 即可（例如「之後改東西前先問我」）。"
+  ].join("\n\n");
 }
 
 export interface OpeningInfo {
@@ -67,11 +81,7 @@ export function isClosedNotice(message: OpenerMessage, ticketBotId: string): boo
   return message.author.id === ticketBotId && message.embeds[0]?.title === CLOSED_TITLE;
 }
 
-const ACTION_LABELS: Readonly<Record<string, string>> = {
-  restart: "重新啟動伺服器", start: "啟動伺服器", stop: "關閉伺服器", kill: "強制關閉伺服器", reinstall: "重新安裝伺服器（會清除資料）",
-  update_startup_variable: "修改啟動參數", update_docker_image: "更換 Docker 映像", write_file: "寫入檔案", move_file: "搬移／重新命名檔案"
-};
-export function actionLabel(kind: string): string { return ACTION_LABELS[kind] ?? kind; }
+export { actionLabel };
 
 const noMentions = { parse: [] as [] };
 
@@ -202,6 +212,23 @@ export class DiscordAgentAdapter {
           const thread = await this.#previewThread(ticket);
           await thread.send({ components: cards({ accent: ACCENT.preview, header: `🧪 客戶會看到確認按鈕：**${actionLabel(action.kind)}**`,
             note: "測試模式由客服代按，只模擬不執行", rows: [buttons] }), flags: V2, allowedMentions: noMentions });
+        }
+      },
+      postAccessRequest: async ticket => {
+        const buttons = row(
+          button(`ag:perm:read_only:${ticket.channelId}`, "🔍 Read Only", ButtonStyle.Secondary),
+          button(`ag:perm:ask:${ticket.channelId}`, "✋ Ask for approval", ButtonStyle.Primary),
+          button(`ag:perm:auto:${ticket.channelId}`, "🤖 Approve for me", ButtonStyle.Success),
+          button(`ag:perm:declined:${ticket.channelId}`, "✖️ 我不同意", ButtonStyle.Danger));
+        const body = disclaimerText(this.config.modelLabel ?? "AI");
+        if (ticket.mode === "live") {
+          const channel = await this.#textChannel(ticket.channelId);
+          await channel.send({ components: cards({ accent: ACCENT.approval, header: `<@${ticket.customerId}> ⚠️｜免責聲明與使用警告`, body, rows: [buttons] }),
+            flags: V2, allowedMentions: { users: [ticket.customerId] } });
+        } else {
+          const thread = await this.#previewThread(ticket);
+          await thread.send({ components: cards({ accent: ACCENT.preview, header: "🧪 客戶會看到：⚠️｜免責聲明與使用警告", body,
+            note: "測試模式由客服代客戶選擇", rows: [buttons] }), flags: V2, allowedMentions: noMentions });
         }
       },
       showTyping: async ticket => { await (await this.#textChannel(ticket.channelId)).sendTyping(); }
@@ -535,6 +562,7 @@ export class DiscordAgentAdapter {
       switch (kind) {
         case "fb": return this.#feedbackButton(interaction, arg1 === "good");
         case "act": return this.#actionButton(interaction, arg1 === "yes", arg2 ?? "");
+        case "perm": return this.#permissionButton(interaction, arg1 ?? "", arg2 ?? "");
         case "ans": return this.#answerButton(interaction, arg1 ?? "");
         case "take": return this.#takeOverButton(interaction, arg1 ?? "");
         case "fix": return this.#fixButton(interaction, arg1 ?? "", arg2 ?? "");
@@ -608,6 +636,18 @@ export class DiscordAgentAdapter {
     const result = await this.#agent.actionDecision(actionId, approve, actor);
     if (!result.ok) return this.#ephemeral(interaction, result.message);
     await this.#disable(interaction, `${approve ? "✅ 已確認" : "❌ 已取消"}（${interaction.user.username}）`);
+  }
+
+  async #permissionButton(interaction: ButtonInteraction, mode: string, channelId: string): Promise<void> {
+    const ticket = this.store.getTicket(channelId);
+    if (!ticket || !(PERMISSION_MODES as readonly string[]).includes(mode)) return this.#ephemeral(interaction, "找不到這張客服單。");
+    const actor = interaction.user.id === ticket.customerId ? { kind: "customer" as const, id: interaction.user.id }
+      : await this.isStaff(interaction.user.id) ? { kind: "staff" as const, id: interaction.user.id } : null;
+    if (!actor) return this.#ephemeral(interaction, "只有客服單的客戶可以選擇。");
+    await interaction.deferUpdate().catch(() => undefined);
+    const result = await this.#agent.setPermission(channelId, mode as PermissionMode, actor);
+    if (!result.ok) return this.#ephemeral(interaction, result.message);
+    await this.#disable(interaction, `已選擇：${permissionLabel(mode as PermissionMode)}（${interaction.user.username}）`);
   }
 
   async #answerButton(interaction: ButtonInteraction, relayId: string): Promise<void> {

@@ -69,6 +69,8 @@ export function describeDecision(decision: AgentDecision): string {
     case "reply": return `回覆客戶：\n${decision.text}`;
     case "ask_staff": return `問真人（內部問題：${decision.question}）\n告訴客戶：${decision.customerNotice}`;
     case "action": return `請求伺服器操作 ${decision.kind}（理由：${decision.reason}）\n告訴客戶：${decision.customerNotice}`;
+    case "access": return `請客戶授權 AI 查看或操作伺服器\n告訴客戶：${decision.customerNotice}`;
+    case "confirm_action": return `依客戶的文字回覆${decision.approve ? "同意" : "拒絕"}等待中的操作`;
   }
 }
 

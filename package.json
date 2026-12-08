@@ -27,22 +27,25 @@
     "start": "corepack pnpm --filter @support-ai-agent/support-core start"
   },
   "devDependencies": {
+    "@eslint/js": "^9.36.0",
+    "@support-ai-agent/agent": "workspace:*",
+    "@support-ai-agent/contracts": "workspace:*",
+    "@support-ai-agent/pterodactyl": "workspace:*",
+    "@support-ai-agent/store": "workspace:*",
     "@support-ai-agent/support-tools": "workspace:*",
     "@support-ai-agent/ticket-bridge": "workspace:*",
     "@support-ai-agent/trusted-context": "workspace:*",
-    "@support-ai-agent/pterodactyl": "workspace:*",
-    "@support-ai-agent/contracts": "workspace:*",
     "@support-ai-agent/whmcs": "workspace:*",
-    "@eslint/js": "^9.36.0",
     "@types/node": "^24.5.2",
+    "ai": "7.0.172",
+    "discord.js": "14.28.1",
     "eslint": "^9.36.0",
     "tsx": "^4.20.5",
     "typescript": "^5.9.2",
     "typescript-eslint": "^8.44.1",
-    "vitest": "^3.2.4",
-    "ai": "7.0.172",
-    "discord.js": "14.28.1",
-    "@support-ai-agent/store": "workspace:*",
-    "@support-ai-agent/agent": "workspace:*"
+    "vitest": "^3.2.4"
+  },
+  "dependencies": {
+    "@sinclair/typebox": "^0.34.52"
   }
 }

@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { MockLanguageModelV4 } from "ai/test";
-import { AgentStore, type ActionRecord, type KnowledgeEntry, type TicketRecord } from "@support-ai-agent/store";
+import { AgentStore, type ActionRecord, type KnowledgeEntry, type PermissionMode, type TicketRecord } from "@support-ai-agent/store";
 import {
   KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, ToolFailure, scrubPersonalData,
-  type CustomerTools, type KnowledgeRetriever, type Learner, type StaffChannel, type TicketDelivery
+  type ActionReviewer, type CustomerTools, type KnowledgeRetriever, type Learner, type StaffChannel, type TicketDelivery
 } from "@support-ai-agent/agent";
 
 let callId = 0;
@@ -33,7 +33,9 @@ function fakeTools(overrides: Partial<CustomerTools> = {}): CustomerTools & { ca
     listFiles: track("listFiles", []),
     readFile: track("readFile", ""),
     getStartupConfig: track("getStartupConfig", {}),
-    getInvoices: track("getInvoices", []),
+    queryServer: track("queryServer", []),
+    queryAccount: track("queryAccount", []),
+    setPermissionMode: track("setPermissionMode", {}),
     ...overrides
   };
 }
@@ -55,12 +57,12 @@ describe("SupportAgent", () => {
 
   it("工具失敗時只讓模型看到公開說明", async () => {
     const store = new AgentStore(":memory:");
-    const mock = model(call("get_invoices"), call("reply_to_customer", { message: "目前查不到帳單。" }));
-    const tools = fakeTools({ getInvoices: () => Promise.reject(new ToolFailure("你的 Discord 尚未綁定客戶帳號")) });
-    const secret = fakeTools({ getInvoices: () => Promise.reject(new Error("secret-token-123")) });
+    const mock = model(call("account_info", { topic: "invoices" }), call("reply_to_customer", { message: "目前查不到帳單。" }));
+    const tools = fakeTools({ queryAccount: () => Promise.reject(new ToolFailure("你的 Discord 尚未綁定客戶帳號")) });
+    const secret = fakeTools({ queryAccount: () => Promise.reject(new Error("secret-token-123")) });
     await new SupportAgent({ model: mock }).run({ ticket: ticketRecord(store), transcript: [], tools, knowledge: noKnowledge });
     expect(promptOf(mock, 1)).toContain("尚未綁定");
-    const mock2 = model(call("get_invoices"), call("reply_to_customer", { message: "x" }));
+    const mock2 = model(call("account_info", { topic: "invoices" }), call("reply_to_customer", { message: "x" }));
     await new SupportAgent({ model: mock2 }).run({ ticket: ticketRecord(store), transcript: [], tools: secret, knowledge: noKnowledge });
     expect(promptOf(mock2, 1)).not.toContain("secret-token");
   });
@@ -92,7 +94,8 @@ describe("SupportAgent", () => {
   });
 });
 
-function harness(options: { mode?: "test" | "live"; steps: Step[] | ((index: number) => Step | Promise<Step>) }) {
+function harness(options: { mode?: "test" | "live"; permission?: PermissionMode | null; reviewer?: ActionReviewer;
+  steps: Step[] | ((index: number) => Step | Promise<Step>) }) {
   const store = new AgentStore(":memory:");
   const steps = options.steps;
   let index = 0;
@@ -106,11 +109,13 @@ function harness(options: { mode?: "test" | "live"; steps: Step[] | ((index: num
   const replied: { relay: string; text: string; messageId: string }[] = [];
   const approvals: ActionRecord[] = [];
   const executed: string[] = [];
+  const accessRequests: number[] = [];
   let messageId = 0;
   const delivery: TicketDelivery = {
     sendToCustomer: (_ticket, value) => { sent.push(value); return Promise.resolve(`out-${++messageId}`); },
     postPreview: (_ticket, preview) => { previews.push(preview); return Promise.resolve(`preview-${++messageId}`); },
-    postActionConfirmation: (_ticket, action) => { confirmations.push(action); return Promise.resolve(); }
+    postActionConfirmation: (_ticket, action) => { confirmations.push(action); return Promise.resolve(); },
+    postAccessRequest: () => { accessRequests.push(1); return Promise.resolve(); }
   };
   const staff: StaffChannel = {
     askStaff: (_ticket, relay) => { asked.push(relay.question); return Promise.resolve("mgmt-1"); },
@@ -128,13 +133,17 @@ function harness(options: { mode?: "test" | "live"; steps: Step[] | ((index: num
   const coordinator = new TicketCoordinator({
     store, agent: new SupportAgent({ model: mock }), knowledge: noKnowledge, delivery, staff, learner, quietMs: 0,
     executor: { execute: (_ticket, action) => { executed.push(action.kind); return Promise.resolve("伺服器已重新啟動，狀態 running"); } },
-    tools: () => Promise.resolve({ tools: fakeTools() })
+    tools: () => Promise.resolve({ tools: fakeTools() }),
+    validateAction: (kind, params) => kind === "write_file" && !params.path ? "缺少 path" : null,
+    ...(options.reviewer ? { reviewer: options.reviewer } : {})
   });
   coordinator.openTicket({ channelId: "c1", guildId: "g1", customerId: "cust", categoryLabel: "售後服務", mode: options.mode ?? "test", serviceRef: "whmcs-service:1" });
+  const permission = options.permission === undefined ? "ask" : options.permission;
+  if (permission) store.updateTicket("c1", { permissionMode: permission });
   let customerMessage = 0;
   const say = (content: string, authorId = "cust") =>
     coordinator.customerMessage({ channelId: "c1", messageId: `m${++customerMessage}`, authorId, content });
-  return { store, mock, coordinator, sent, previews, confirmations, asked, supplements, reminders, replied, approvals, executed, learner, say };
+  return { store, mock, coordinator, sent, previews, confirmations, asked, supplements, reminders, replied, approvals, executed, accessRequests, learner, say };
 }
 
 describe("TicketCoordinator", () => {
@@ -294,7 +303,7 @@ describe("TicketCoordinator", () => {
     expect(h.store.getTicket("c1")?.state).toBe("WAITING_STAFF");
   });
 
-  it("低風險操作只接受客戶本人確認，執行後代理回報結果", async () => {
+  it("每次詢問模式的操作只接受客戶本人確認，執行後代理回報結果", async () => {
     const h = harness({ mode: "live", steps: [
       call("request_server_action", { action: "restart", reason: "伺服器卡住", customer_notice: "我可以幫你重啟，請按下方確認。" }),
       call("reply_to_customer", { message: "已重新啟動，現在是運行中。" })
@@ -312,19 +321,91 @@ describe("TicketCoordinator", () => {
     expect((await h.coordinator.actionDecision(action.id, true, { kind: "customer", id: "cust" })).ok).toBe(false);
   });
 
-  it("高風險操作需要客服核准，期間客服單等待核准", async () => {
-    const h = harness({ mode: "live", steps: [
-      call("request_server_action", { action: "reinstall", reason: "核心檔損毀", customer_notice: "重灌會清除資料，已送出申請。" }),
-      call("reply_to_customer", { message: "重灌完成。" })
+  it("審核訂單一律需要客服核准，不受客戶授權模式影響", async () => {
+    const h = harness({ mode: "live", permission: null, steps: [
+      call("request_server_action", { action: "accept_order", params: { orderId: "77" }, reason: "客戶已付款但訂單待處理", customer_notice: "已請同事審核你的訂單。" }),
+      call("reply_to_customer", { message: "訂單已開通。" })
     ] });
-    h.say("幫我重灌");
+    h.say("我付款了但還沒開通");
     await h.coordinator.idle();
     const action = h.approvals[0]!;
     expect(h.store.getTicket("c1")?.state).toBe("WAITING_APPROVAL");
     expect((await h.coordinator.actionDecision(action.id, true, { kind: "customer", id: "cust" })).ok).toBe(false);
     expect((await h.coordinator.actionDecision(action.id, true, { kind: "staff", id: "staff" })).ok).toBe(true);
-    expect(h.executed).toEqual(["reinstall"]);
+    expect(h.executed).toEqual(["accept_order"]);
+    expect(h.accessRequests).toEqual([]);
     expect(h.store.getTicket("c1")?.state).toBe("AI_ACTIVE");
+  });
+
+  it("尚未授權時先貼免責聲明，客戶選擇後代理繼續處理", async () => {
+    const h = harness({ mode: "live", permission: null, steps: [
+      call("request_server_action", { action: "restart", reason: "卡住", customer_notice: "我需要先取得你的授權。" }),
+      call("reply_to_customer", { message: "好的，我會每次先問你。" })
+    ] });
+    h.say("伺服器卡住了");
+    await h.coordinator.idle();
+    expect(h.accessRequests).toHaveLength(1);
+    expect(h.confirmations).toEqual([]);
+    expect((await h.coordinator.setPermission("c1", "ask", { kind: "customer", id: "stranger" })).ok).toBe(false);
+    expect((await h.coordinator.setPermission("c1", "ask", { kind: "customer", id: "cust" })).ok).toBe(true);
+    expect(h.store.getTicket("c1")?.permissionMode).toBe("ask");
+    expect(promptOf(h.mock, 1)).toContain("每次詢問");
+    expect(promptOf(h.mock, 1)).toContain("重新啟動伺服器");
+  });
+
+  it("唯讀模式不建立操作，改告訴客戶如何授權", async () => {
+    const h = harness({ mode: "live", permission: "read_only", steps: [
+      call("request_server_action", { action: "stop", reason: "x", customer_notice: "我幫你關機。" })
+    ] });
+    h.say("幫我關機");
+    await h.coordinator.idle();
+    expect(h.confirmations).toEqual([]);
+    expect(h.sent.at(-1)).toContain("唯讀");
+  });
+
+  it("交給 AI 審核模式：核准就直接執行，拒絕就把原因交給代理", async () => {
+    const verdicts = [{ approve: true, reason: "符合需求" }, { approve: false, reason: "應先備份" }];
+    const reviewer: ActionReviewer = { review: () => Promise.resolve(verdicts.shift()!) };
+    const h = harness({ mode: "live", permission: "auto", reviewer, steps: [
+      call("request_server_action", { action: "stop", reason: "要改設定", customer_notice: "我先幫你關機。" }),
+      call("request_server_action", { action: "reinstall", reason: "核心壞了", customer_notice: "我幫你重新安裝。" }),
+      call("reply_to_customer", { message: "我建議先備份再重新安裝。" })
+    ] });
+    h.say("伺服器壞了，幫我處理");
+    await h.coordinator.idle();
+    expect(h.executed).toEqual(["stop"]);
+    expect(h.confirmations).toEqual([]);
+    expect(promptOf(h.mock, 2)).toContain("應先備份");
+    expect(h.sent.at(-1)).toBe("我建議先備份再重新安裝。");
+  });
+
+  it("客戶用文字同意：引用要出自客戶原話才算", async () => {
+    const h = harness({ mode: "live", steps: (index) => {
+      if (index === 0) return call("request_server_action", { action: "stop", reason: "x", customer_notice: "要幫你關機嗎？" });
+      const pending = h.store.pendingActions("c1")[0]!;
+      if (index === 1) return call("confirm_pending_action", { action_id: pending.id, approve: true, customer_quote: "我授權你重灌" });
+      if (index === 2) return call("confirm_pending_action", { action_id: pending.id, approve: true, customer_quote: "好 幫我關" });
+      return call("reply_to_customer", { message: "已關機。" });
+    } });
+    h.say("幫我關機");
+    await h.coordinator.idle();
+    h.say("嗯");
+    await h.coordinator.idle();
+    expect(h.executed).toEqual([]);
+    h.say("好，幫我關");
+    await h.coordinator.idle();
+    expect(h.executed).toEqual(["stop"]);
+  });
+
+  it("參數不合格的操作請求不結束這輪，讓代理修正", async () => {
+    const h = harness({ mode: "live", steps: [
+      call("request_server_action", { action: "write_file", params: { content: "eula=true" }, reason: "x", customer_notice: "要幫你接受 EULA 嗎？" }),
+      call("request_server_action", { action: "write_file", params: { path: "/eula.txt", content: "eula=true" }, reason: "x", customer_notice: "要幫你接受 EULA 嗎？" })
+    ] });
+    h.say("EULA 錯誤");
+    await h.coordinator.idle();
+    expect(h.confirmations[0]).toMatchObject({ kind: "write_file", params: { path: "/eula.txt" } });
+    expect(promptOf(h.mock, 1)).toContain("缺少 path");
   });
 
   it("測試模式的操作只模擬，不呼叫執行器", async () => {
@@ -422,7 +503,8 @@ describe("開單問候摘要", () => {
       delivery: {
         sendToCustomer: (_ticket, value) => { sent.push(value); return Promise.resolve(`out-${++id}`); },
         postPreview: (_ticket, preview) => { previews.push(preview); return Promise.resolve(`preview-${++id}`); },
-        postActionConfirmation: () => Promise.resolve()
+        postActionConfirmation: () => Promise.resolve(),
+        postAccessRequest: () => Promise.resolve()
       },
       staff: { askStaff: () => Promise.resolve(undefined), requestApproval: () => Promise.resolve() },
       tools: () => Promise.resolve({ tools: fakeTools() })

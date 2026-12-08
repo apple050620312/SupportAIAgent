@@ -2,10 +2,11 @@ import { Value } from "@sinclair/typebox/value";
 import {
   isCanonicalDiscordSnowflake, MutationOperationSchema,
   type ActorContext, type FileContentsResponse, type FileListResponse, type GameServer,
-  type HostingService, type MutationOperation, type RedactedServerLogs, type ServerResources, type ServerStatus, type StartupConfigResponse
+  type HostingService, type MutationOperation, type ServerQuery, ServerQuerySchema, type RedactedServerLogs, type ServerResources, type ServerStatus, type StartupConfigResponse
 } from "@support-ai-agent/contracts";
 import { count, httpsInstallationBase, positiveId, ProviderReadError, readJson, record, safeLabel } from "@support-ai-agent/provider-http";
 import { recentRedactedLogLines } from "./server-log-lines.js";
+import { consoleSession, executeExtended, queryServer, type PanelHttp } from "./server-control.js";
 
 export interface ReadOnlyPterodactylConfig {
   readonly baseUrl: string;
@@ -157,7 +158,24 @@ export class PterodactylGameServerProvider {
     return { startupCommand, dockerImages, variables };
   }
 
-  async execute(operation: MutationOperation, server: GameServer, actor: ActorContext): Promise<void> {
+  /** 唯讀查詢（備份、資料庫、排程、網路、子使用者、活動紀錄、主控台、下載連結等）。 */
+  async query(server: GameServer, query: ServerQuery, actor: ActorContext): Promise<unknown> {
+    this.validateServer(server, actor);
+    if (!Value.Check(ServerQuerySchema, query)) throw new ProviderReadError("policy");
+    return queryServer(this.#http(), this.uuid(server), query);
+  }
+
+  /** 送出開機／重啟並看到伺服器進入 running、停下或逾時，回傳期間的主控台輸出（已遮蔽）。 */
+  async powerAndWatch(server: GameServer, power: "start" | "restart", actor: ActorContext): Promise<{ state: string; lines: string[] }> {
+    this.validateServer(server, actor);
+    return consoleSession(this.#http(), this.uuid(server), { power });
+  }
+
+  #http(): PanelHttp {
+    return { base: this.#base, clientKey: this.#clientKey, applicationKey: this.#applicationKey, fetch: this.#fetch };
+  }
+
+  async execute(operation: MutationOperation, server: GameServer, actor: ActorContext): Promise<unknown> {
     this.validateServer(server, actor);
     if (!Value.Check(MutationOperationSchema, operation) || operation.serviceRef !== server.serviceRef) throw new ProviderReadError("policy");
     switch (operation.operation) {
@@ -197,6 +215,8 @@ export class PterodactylGameServerProvider {
           method: "POST", headers: this.headers(this.#applicationKey)
         }); return;
       }
+      default:
+        return executeExtended(this.#http(), server, this.uuid(server), operation);
     }
   }
 
@@ -226,9 +246,15 @@ export class PterodactylGameServerProvider {
   }
 
   private async requestEmpty(url: URL, init: RequestInit): Promise<void> {
-    const response = await this.#fetch(url.href, { ...init, redirect: "error", signal: AbortSignal.timeout(10_000) });
+    const response = await this.#fetch(url.href, { ...init, redirect: "error", signal: AbortSignal.timeout(20_000) });
+    if (![200, 202, 204].includes(response.status) || response.redirected) {
+      // 保留面板的錯誤說明（例如設定值不符合規則），讓代理知道原因。
+      const body = await response.text().catch(() => "");
+      let detail: string | undefined;
+      try { detail = (JSON.parse(body) as { errors?: { detail?: string }[] }).errors?.[0]?.detail; } catch { detail = undefined; }
+      throw new ProviderReadError("http", response.status, typeof detail === "string" ? detail : undefined);
+    }
     await response.body?.cancel().catch(() => undefined);
-    if (![200, 202, 204].includes(response.status) || response.redirected) throw new ProviderReadError("http");
   }
 
   private async readText(response: Response): Promise<string> {

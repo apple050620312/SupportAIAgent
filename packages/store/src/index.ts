@@ -20,9 +20,18 @@ export interface TicketRecord {
   /** 客戶選定（或開單時帶入）的服務代號，例如 whmcs-service:123。 */
   readonly serviceRef: string | null;
   readonly reviewThreadId: string | null;
+  /** 客戶在免責聲明後選的 AI 操作授權；null 表示尚未選擇。 */
+  readonly permissionMode: PermissionMode | null;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
+
+/**
+ * AI 操作伺服器的授權模式（客戶在第一次操作前選擇，可在對話中明確授權調整）。
+ * read_only：只能讀取；ask：每個操作用白話問客戶；auto：由審核模型決定；declined：客戶不同意 AI 操作伺服器。
+ */
+export type PermissionMode = "read_only" | "ask" | "auto" | "declined";
+export const PERMISSION_MODES: readonly PermissionMode[] = ["read_only", "ask", "auto", "declined"];
 
 export type TranscriptRole = "customer" | "staff" | "agent" | "system";
 export interface TranscriptMessage {
@@ -62,7 +71,7 @@ export interface RelayRecord {
 }
 
 export type ActionRisk = "low" | "high";
-export type ActionStatus = "pending_customer" | "pending_staff" | "approved" | "executed" | "rejected" | "failed" | "simulated" | "expired";
+export type ActionStatus = "pending_customer" | "pending_staff" | "pending_review" | "approved" | "executed" | "rejected" | "failed" | "simulated" | "expired";
 export interface ActionRecord {
   readonly id: string;
   readonly channelId: string;
@@ -118,7 +127,7 @@ export interface FeedbackRecord {
 
 export type AgentEventType =
   | "ticket_opened" | "turn" | "reply" | "ask_staff" | "staff_answered" | "handoff" | "human_takeover" | "returned_to_ai" | "reply_corrected"
-  | "action_requested" | "action_executed" | "action_rejected" | "ticket_closed" | "learned" | "knowledge_revoked" | "knowledge_approved" | "knowledge_rejected" | "error";
+  | "action_requested" | "action_executed" | "action_rejected" | "action_reviewed" | "permission_set" | "ticket_closed" | "learned" | "knowledge_revoked" | "knowledge_approved" | "knowledge_rejected" | "error";
 
 export interface AgentMetrics {
   readonly ticketsOpened: number;
@@ -140,7 +149,7 @@ CREATE TABLE IF NOT EXISTS tickets (
   channel_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, customer_id TEXT NOT NULL,
   category_id TEXT, category_label TEXT, state TEXT NOT NULL, revision INTEGER NOT NULL,
   mode TEXT NOT NULL, service_ref TEXT, review_thread_id TEXT,
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, permission_mode TEXT
 );
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, role TEXT NOT NULL, author_id TEXT,
@@ -195,6 +204,7 @@ function ticketFrom(row: Row): TicketRecord {
     categoryId: optStr(row, "category_id"), categoryLabel: optStr(row, "category_label"),
     state: str(row, "state") as TicketState, revision: num(row, "revision"), mode: str(row, "mode") as DeliveryMode,
     serviceRef: optStr(row, "service_ref"), reviewThreadId: optStr(row, "review_thread_id"),
+    permissionMode: (optStr(row, "permission_mode") as PermissionMode | null),
     createdAt: num(row, "created_at"), updatedAt: num(row, "updated_at")
   };
 }
@@ -270,6 +280,8 @@ export class AgentStore {
     this.#db.exec(SCHEMA);
     // 既有資料庫補上後來新增的欄位。
     const messageColumns = (this.#db.prepare("PRAGMA table_info(messages)").all() as { name: string }[]).map(column => column.name);
+    const ticketColumns = (this.#db.prepare("PRAGMA table_info(tickets)").all() as { name: string }[]).map(column => column.name);
+    if (!ticketColumns.includes("permission_mode")) this.#db.exec("ALTER TABLE tickets ADD COLUMN permission_mode TEXT");
     if (!messageColumns.includes("images")) this.#db.exec("ALTER TABLE messages ADD COLUMN images TEXT");
     const knowledgeColumns = (this.#db.prepare("PRAGMA table_info(knowledge)").all() as { name: string }[]).map(column => column.name);
     const relayColumns = (this.#db.prepare("PRAGMA table_info(relays)").all() as { name: string }[]).map(column => column.name);
@@ -324,14 +336,14 @@ export class AgentStore {
    * 以 revision 比對寫入狀態。expectedRevision 不符時回傳 null，呼叫端應放棄這次轉換。
    * 只有 state 改變時 revision 遞增；其他欄位（服務、討論串）不影響投遞資格。
    */
-  updateTicket(channelId: string, patch: Partial<Pick<TicketRecord, "state" | "serviceRef" | "reviewThreadId" | "mode" | "categoryLabel">>,
+  updateTicket(channelId: string, patch: Partial<Pick<TicketRecord, "state" | "serviceRef" | "reviewThreadId" | "mode" | "categoryLabel" | "permissionMode">>,
     expectedRevision?: number): TicketRecord | null {
     const current = this.getTicket(channelId);
     if (!current || (expectedRevision !== undefined && current.revision !== expectedRevision)) return null;
     const next = { ...current, ...patch };
     const revision = patch.state !== undefined && patch.state !== current.state ? current.revision + 1 : current.revision;
-    const result = this.#db.prepare(`UPDATE tickets SET state = ?, service_ref = ?, review_thread_id = ?, mode = ?, category_label = ?, revision = ?, updated_at = ?
-      WHERE channel_id = ? AND revision = ?`).run(next.state, next.serviceRef, next.reviewThreadId, next.mode, next.categoryLabel,
+    const result = this.#db.prepare(`UPDATE tickets SET state = ?, service_ref = ?, review_thread_id = ?, mode = ?, category_label = ?, permission_mode = ?, revision = ?, updated_at = ?
+      WHERE channel_id = ? AND revision = ?`).run(next.state, next.serviceRef, next.reviewThreadId, next.mode, next.categoryLabel, next.permissionMode,
       revision, this.#now(), channelId, current.revision);
     return result.changes ? this.getTicket(channelId) : null;
   }
