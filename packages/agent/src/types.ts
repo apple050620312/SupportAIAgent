@@ -46,8 +46,7 @@ export const LOW_RISK_ACTIONS: ReadonlySet<ServerActionKind> = new Set(["restart
 
 export type AgentDecision =
   | { readonly type: "reply"; readonly text: string; readonly resolved: boolean }
-  | { readonly type: "ask_staff"; readonly question: string; readonly customerNotice: string }
-  | { readonly type: "handoff"; readonly summary: string; readonly customerNotice: string }
+  | { readonly type: "ask_staff"; readonly question: string; readonly customerNotice: string; readonly urgent?: boolean }
   | { readonly type: "action"; readonly kind: ServerActionKind; readonly serviceRef: string | null;
       readonly params: Readonly<Record<string, string>>; readonly reason: string; readonly customerNotice: string };
 
@@ -70,7 +69,9 @@ export interface AgentTurnInput {
   readonly tools: CustomerTools | null;
   readonly knowledge: KnowledgeRetriever;
   /** 真人剛回答的問題；代理要依此續答客戶。 */
-  readonly staffAnswer?: { readonly question: string; readonly answer: string };
+  readonly staffAnswer?: { readonly question: string; readonly answer: string; readonly scope?: "general" | "once" };
+  /** 已經問過真人、還沒得到回答的問題。 */
+  readonly pendingQuestions?: readonly string[];
   /** 系統事件，例如「客戶已確認重啟，結果：成功」。 */
   readonly systemNote?: string;
   /** 帳戶工具無法使用時的原因（例如 Discord 未綁定 WHMCS），讓代理據此回覆。 */

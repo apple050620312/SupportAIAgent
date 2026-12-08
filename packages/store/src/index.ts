@@ -50,6 +50,13 @@ export interface RelayRecord {
   readonly managementMessageId: string | null;
   readonly createdAt: number;
   readonly answeredAt: number | null;
+  /** 緊急（資料遺失、被入侵、服務中斷），提醒間隔較短。 */
+  readonly urgent: boolean;
+  /** 已提醒管理頻道的次數與最後提醒時間。 */
+  readonly reminders: number;
+  readonly remindedAt: number | null;
+  /** 真人標示回答的適用範圍：general 可學習；once 只適用這次，不學習。 */
+  readonly scope: "general" | "once" | null;
 }
 
 export type ActionRisk = "low" | "high";
@@ -108,7 +115,7 @@ export interface FeedbackRecord {
 }
 
 export type AgentEventType =
-  | "ticket_opened" | "turn" | "reply" | "ask_staff" | "staff_answered" | "handoff" | "human_takeover" | "returned_to_ai"
+  | "ticket_opened" | "turn" | "reply" | "ask_staff" | "staff_answered" | "handoff" | "human_takeover" | "returned_to_ai" | "reply_corrected"
   | "action_requested" | "action_executed" | "action_rejected" | "ticket_closed" | "learned" | "knowledge_revoked" | "knowledge_approved" | "knowledge_rejected" | "error";
 
 export interface AgentMetrics {
@@ -141,7 +148,8 @@ CREATE INDEX IF NOT EXISTS messages_channel ON messages(channel_id, created_at);
 CREATE TABLE IF NOT EXISTS relays (
   id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, question TEXT NOT NULL, context TEXT NOT NULL,
   status TEXT NOT NULL, answer TEXT, answered_by TEXT, management_message_id TEXT,
-  created_at INTEGER NOT NULL, answered_at INTEGER
+  created_at INTEGER NOT NULL, answered_at INTEGER,
+  urgent INTEGER NOT NULL DEFAULT 0, reminders INTEGER NOT NULL DEFAULT 0, reminded_at INTEGER, scope TEXT
 );
 CREATE INDEX IF NOT EXISTS relays_channel ON relays(channel_id, status);
 CREATE TABLE IF NOT EXISTS actions (
@@ -200,7 +208,9 @@ function relayFrom(row: Row): RelayRecord {
   return {
     id: str(row, "id"), channelId: str(row, "channel_id"), question: str(row, "question"), context: str(row, "context"),
     status: str(row, "status") as RelayStatus, answer: optStr(row, "answer"), answeredBy: optStr(row, "answered_by"),
-    managementMessageId: optStr(row, "management_message_id"), createdAt: num(row, "created_at"), answeredAt: optNum(row, "answered_at")
+    managementMessageId: optStr(row, "management_message_id"), createdAt: num(row, "created_at"), answeredAt: optNum(row, "answered_at"),
+    urgent: num(row, "urgent") === 1, reminders: num(row, "reminders"), remindedAt: optNum(row, "reminded_at"),
+    scope: (optStr(row, "scope") as RelayRecord["scope"]) ?? null
   };
 }
 function actionFrom(row: Row): ActionRecord {
@@ -259,6 +269,11 @@ export class AgentStore {
     const messageColumns = (this.#db.prepare("PRAGMA table_info(messages)").all() as { name: string }[]).map(column => column.name);
     if (!messageColumns.includes("images")) this.#db.exec("ALTER TABLE messages ADD COLUMN images TEXT");
     const knowledgeColumns = (this.#db.prepare("PRAGMA table_info(knowledge)").all() as { name: string }[]).map(column => column.name);
+    const relayColumns = (this.#db.prepare("PRAGMA table_info(relays)").all() as { name: string }[]).map(column => column.name);
+    if (!relayColumns.includes("urgent")) {
+      this.#db.exec(`ALTER TABLE relays ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0; ALTER TABLE relays ADD COLUMN reminders INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE relays ADD COLUMN reminded_at INTEGER; ALTER TABLE relays ADD COLUMN scope TEXT`);
+    }
     if (!knowledgeColumns.includes("replaces")) this.#db.exec("ALTER TABLE knowledge ADD COLUMN replaces TEXT; ALTER TABLE knowledge ADD COLUMN retire INTEGER NOT NULL DEFAULT 0");
     this.#now = options.now ?? Date.now;
   }
@@ -340,11 +355,27 @@ export class AgentStore {
 
   // ── 問真人 ────────────────────────────────────────────────
 
-  createRelay(channelId: string, question: string, context: string): RelayRecord {
+  createRelay(channelId: string, question: string, context: string, options: { urgent?: boolean } = {}): RelayRecord {
     const id = randomUUID();
-    this.#db.prepare(`INSERT INTO relays (id, channel_id, question, context, status, answer, answered_by, management_message_id, created_at, answered_at)
-      VALUES (?, ?, ?, ?, 'open', NULL, NULL, NULL, ?, NULL)`).run(id, channelId, question, context, this.#now());
+    this.#db.prepare(`INSERT INTO relays (id, channel_id, question, context, status, answer, answered_by, management_message_id, created_at, answered_at, urgent)
+      VALUES (?, ?, ?, ?, 'open', NULL, NULL, NULL, ?, NULL, ?)`).run(id, channelId, question, context, this.#now(), options.urgent ? 1 : 0);
     return this.getRelay(id)!;
+  }
+
+  /** 尚未回答的問題補充資料（客戶後來提供的內容）；變成緊急時一併標記。 */
+  supplementRelay(id: string, supplement: string, options: { urgent?: boolean } = {}): RelayRecord | null {
+    const result = this.#db.prepare(`UPDATE relays SET question = substr(question || char(10) || char(10) || '補充：' || ?, 1, 6000),
+      urgent = max(urgent, ?) WHERE id = ? AND status = 'open'`).run(supplement, options.urgent ? 1 : 0, id);
+    return result.changes ? this.getRelay(id) : null;
+  }
+
+  /** 所有頻道中尚未回答的問題（提醒用）。 */
+  allOpenRelays(): RelayRecord[] {
+    return (this.#db.prepare("SELECT * FROM relays WHERE status = 'open' ORDER BY created_at").all() as Row[]).map(relayFrom);
+  }
+
+  markRelayReminded(id: string): void {
+    this.#db.prepare("UPDATE relays SET reminders = reminders + 1, reminded_at = ? WHERE id = ? AND status = 'open'").run(this.#now(), id);
   }
 
   getRelay(id: string): RelayRecord | null {
@@ -361,9 +392,9 @@ export class AgentStore {
   }
 
   /** 只有開啟中的問題能被回答一次。 */
-  answerRelay(id: string, answer: string, staffId: string): RelayRecord | null {
-    const result = this.#db.prepare("UPDATE relays SET status = 'answered', answer = ?, answered_by = ?, answered_at = ? WHERE id = ? AND status = 'open'")
-      .run(answer, staffId, this.#now(), id);
+  answerRelay(id: string, answer: string, staffId: string, scope: "general" | "once" = "general"): RelayRecord | null {
+    const result = this.#db.prepare("UPDATE relays SET status = 'answered', answer = ?, answered_by = ?, answered_at = ?, scope = ? WHERE id = ? AND status = 'open'")
+      .run(answer, staffId, this.#now(), scope, id);
     return result.changes ? this.getRelay(id) : null;
   }
 

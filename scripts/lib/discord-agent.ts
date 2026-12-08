@@ -1,5 +1,5 @@
 import {
-  ButtonStyle, ChannelType, Events, LabelBuilder, ModalBuilder, PermissionFlagsBits, SectionBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle,
+  ButtonStyle, ChannelType, ComponentType, Events, LabelBuilder, ModalBuilder, PermissionFlagsBits, SectionBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle,
   type ButtonInteraction, type ChatInputCommandInteraction, type Client, type Guild, type GuildMember, type Interaction, type Message, type ModalSubmitInteraction,
   type PartialMessage, type TextChannel, type ThreadChannel
 } from "discord.js";
@@ -74,6 +74,25 @@ const ACTION_LABELS: Readonly<Record<string, string>> = {
 export function actionLabel(kind: string): string { return ACTION_LABELS[kind] ?? kind; }
 
 const noMentions = { parse: [] as [] };
+
+/** 提問卡片的按鈕：回答（由 AI 轉達）或直接接手。 */
+function relayRow(relay: RelayRecord) {
+  return row(button(`ag:ans:${relay.id}`, "回答", ButtonStyle.Primary),
+    ...(relay.channelId.startsWith("public:") ? [] : [button(`ag:take:${relay.channelId}`, "直接接手", ButtonStyle.Secondary)]));
+}
+
+/** 回答或修正時選擇是否讓 AI 記住。 */
+function scopeLabel(): LabelBuilder {
+  return new LabelBuilder().setLabel("AI 要記住這個答案嗎？").setRadioGroupComponent({
+    type: ComponentType.RadioGroup, custom_id: "scope", required: true, options: [
+      { value: "general", label: "記住（以後同樣問題直接用）", default: true },
+      { value: "once", label: "只適用這次（個案例外，不要記住）" }
+    ] });
+}
+
+function readScope(interaction: ModalSubmitInteraction): "general" | "once" {
+  try { return interaction.fields.getRadioGroup("scope") === "once" ? "once" : "general"; } catch { return "general"; }
+}
 
 /** 訊息附的圖片網址（只取 Discord CDN 上的圖片附件）。 */
 export function imageUrls(message: Pick<Message, "attachments">): string[] {
@@ -164,7 +183,7 @@ export class DiscordAgentAdapter {
       postPreview: async (ticket, preview) => {
         const thread = await this.#previewThread(ticket);
         const header = { reply: "🧪 **AI 將發送給客戶**", notice: "🧪 **AI 將發送給客戶（並向內部提問）**",
-          handoff: "🧪 **AI 將轉人工，並發送給客戶**", action: "🧪 **AI 將請求操作，並發送給客戶**" }[preview.kind];
+          action: "🧪 **AI 將請求操作，並發送給客戶**" }[preview.kind];
         let last: Message | undefined;
         for (const container of cards({ accent: ACCENT.preview, header, body: quote(preview.text), ...(preview.note ? { note: preview.note } : {}),
           rows: [row(button("ag:fb:good", "👍 好", ButtonStyle.Success), button("ag:fb:bad", "👎 不好", ButtonStyle.Danger))] })) {
@@ -237,12 +256,23 @@ export class DiscordAgentAdapter {
   staffChannel(): StaffChannel {
     const where = (ticket: TicketRecord, test = "（測試模式）") => ` · <#${ticket.channelId}>${ticket.mode === "test" ? test : ""}`;
     return {
-      askStaff: async (ticket, relay) => this.#post({ accent: ACCENT.ask, header: `❓ **AI 需要協助**${where(ticket)}`,
+      askStaff: async (ticket, relay) => this.#post({ accent: relay.urgent ? ACCENT.handoff : ACCENT.ask,
+        header: `${relay.urgent ? "🚨 **緊急：AI 需要協助**" : "❓ **AI 需要協助**"}${where(ticket)}`,
         body: `**問題：**${relay.question}\n**對話摘錄：**\n${quote(relay.context)}`,
-        rows: [row(button(`ag:ans:${relay.id}`, "回答", ButtonStyle.Primary))] }),
-      notifyHandoff: async (ticket, summary) => {
-        await this.#post({ accent: ACCENT.handoff, header: `🙋 **需要真人接手**${where(ticket)}`, body: quote(summary),
-          note: "處理完後可按「交還 AI」，或在客服單使用 /ai 交還。", rows: [row(button(`ag:ret:${ticket.channelId}`, "交還 AI", ButtonStyle.Secondary))] });
+        note: "按「回答」由 AI 整理後回覆客戶；需要親自和客戶談就按「直接接手」，處理完用 /ai 交還。", rows: [relayRow(relay)] }),
+      supplementQuestion: async (ticket, relay, supplement) => {
+        await this.#post({ accent: relay.urgent ? ACCENT.handoff : ACCENT.ask, header: `📎 **提問有補充資料**${where(ticket)}`,
+          body: quote(supplement), note: "補充內容已併入原本的問題，回答任一則即可。", rows: [relayRow(relay)] }, relay.urgent);
+      },
+      remindQuestion: async (ticket, relay, waitedMinutes) => {
+        await this.#post({ accent: relay.urgent ? ACCENT.handoff : ACCENT.ask,
+          header: `⏰ **${relay.urgent ? "緊急提問" : "提問"}已等待 ${waitedMinutes} 分鐘，客戶還在等**${where(ticket)}`,
+          body: `**問題：**${relay.question.slice(0, 1_500)}`, rows: [relayRow(relay)] });
+      },
+      relayReplied: async (ticket, relay, reply) => {
+        await this.#post({ accent: ACCENT.info, header: `🤖 **AI 已依 <@${relay.answeredBy ?? ""}> 的回答${reply.delivered ? "回覆客戶" : "產生回覆（測試模式，未送出）"}**${where(ticket, "")}`,
+          body: quote(reply.text), note: "轉述有誤就按「修正」：AI 會向客戶更正。",
+          rows: [row(button(`ag:fix:${ticket.channelId}:${reply.messageId}`, "修正", ButtonStyle.Secondary))] }, false);
       },
       requestApproval: async (ticket, action) => {
         const params = Object.entries(action.params).map(([key, value]) => `${key}: ${String(value).slice(0, 300)}`).join("\n");
@@ -501,6 +531,8 @@ export class DiscordAgentAdapter {
         case "fb": return this.#feedbackButton(interaction, arg1 === "good");
         case "act": return this.#actionButton(interaction, arg1 === "yes", arg2 ?? "");
         case "ans": return this.#answerButton(interaction, arg1 ?? "");
+        case "take": return this.#takeOverButton(interaction, arg1 ?? "");
+        case "fix": return this.#fixButton(interaction, arg1 ?? "", arg2 ?? "");
         case "ret": return this.#returnButton(interaction, arg1 ?? "");
         case "kn": return this.#knowledgeButton(interaction, arg1 ?? "", arg2 ?? "");
       }
@@ -508,6 +540,7 @@ export class DiscordAgentAdapter {
     }
     if (kind === "fbm") return this.#feedbackModal(interaction, arg1 ?? "");
     if (kind === "ansm") return this.#answerModal(interaction, arg1 ?? "");
+    if (kind === "fixm") return this.#fixModal(interaction, arg1 ?? "", arg2 ?? "");
   }
 
   async #ephemeral(interaction: ButtonInteraction | ModalSubmitInteraction, content: string): Promise<void> {
@@ -577,21 +610,56 @@ export class DiscordAgentAdapter {
     const relay = this.store.getRelay(relayId);
     if (!relay || relay.status !== "open") return this.#ephemeral(interaction, "這個問題已經回答過或已取消。");
     const modal = new ModalBuilder().setCustomId(`ag:ansm:${relayId}`).setTitle("回答 AI 的問題").addLabelComponents(
-      new LabelBuilder().setLabel(relay.question.slice(0, 45)).setDescription("AI 會用你的回答回覆客戶，並記住通用的部分")
-        .setTextInputComponent(new TextInputBuilder().setCustomId("answer").setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(3_000)));
+      new LabelBuilder().setLabel(relay.question.replace(/\s+/gu, " ").slice(0, 45)).setDescription("AI 會理解你的回答，整理後回覆客戶")
+        .setTextInputComponent(new TextInputBuilder().setCustomId("answer").setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(3_000)),
+      scopeLabel());
     await interaction.showModal(modal);
+  }
+
+  async #takeOverButton(interaction: ButtonInteraction, channelId: string): Promise<void> {
+    if (!await this.#requireStaff(interaction)) return;
+    await interaction.deferUpdate().catch(() => undefined);
+    const taken = await this.#agent.takeOver(channelId, interaction.user.id);
+    if (!taken) return this.#ephemeral(interaction, "這張客服單已經由真人接手或已關閉。");
+    await this.#disable(interaction, `🙋 ${interaction.user.username} 已直接接手`);
+    await this.#ephemeral(interaction, `已接手，AI 會停止回覆。請到 <#${channelId}> 和客戶對話，處理完用 /ai 交還。`);
+  }
+
+  async #fixButton(interaction: ButtonInteraction, channelId: string, messageId: string): Promise<void> {
+    if (!await this.#requireStaff(interaction)) return;
+    const original = this.store.transcript(channelId, 200).find(message => message.id === messageId);
+    if (!original) return this.#ephemeral(interaction, "找不到這則回覆。");
+    const modal = new ModalBuilder().setCustomId(`ag:fixm:${channelId}:${messageId}`).setTitle("修正 AI 的回覆").addLabelComponents(
+      new LabelBuilder().setLabel("正確內容").setDescription("寫出哪裡錯、正確的說法；AI 會向客戶更正")
+        .setTextInputComponent(new TextInputBuilder().setCustomId("correction").setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(2_000)),
+      scopeLabel());
+    await interaction.showModal(modal);
+  }
+
+  async #fixModal(interaction: ModalSubmitInteraction, channelId: string, messageId: string): Promise<void> {
+    if (!await this.#requireStaff(interaction)) return;
+    const correction = interaction.fields.getTextInputValue("correction").trim();
+    const learn = readScope(interaction) === "general";
+    await interaction.deferReply({ flags: EPHEMERAL_V2 }).catch(() => undefined);
+    const ok = await this.#agent.correctReply({ channelId, messageId, correction, staffId: interaction.user.id, learn });
+    await interaction.editReply({ components: cards({ body: ok ? "已交給 AI 向客戶更正。" : "找不到這則回覆或客服單已關閉。" }) }).catch(() => undefined);
+    if (ok && interaction.message) {
+      await interaction.message.edit({ components: settle(interaction.message.components, { note: `✏️ ${interaction.user.username} 已修正：${correction.replace(/\n/gu, " ").slice(0, 250)}` }) })
+        .catch(() => undefined);
+    }
   }
 
   async #answerModal(interaction: ModalSubmitInteraction, relayId: string): Promise<void> {
     if (!await this.#requireStaff(interaction)) return;
     const answer = interaction.fields.getTextInputValue("answer").trim();
+    const scope = readScope(interaction);
     await interaction.deferReply({ flags: EPHEMERAL_V2 }).catch(() => undefined);
     let relay: RelayRecord | null;
     if (this.store.getRelay(relayId)?.channelId.startsWith("public:")) {
-      relay = this.store.answerRelay(relayId, answer, interaction.user.id);
+      relay = this.store.answerRelay(relayId, answer, interaction.user.id, scope);
       if (relay) await this.#publicRelay?.(relay, answer).catch(error => this.#fail("public_relay", error));
     } else {
-      relay = await this.#agent.relayAnswered(relayId, answer, interaction.user.id);
+      relay = await this.#agent.relayAnswered(relayId, answer, interaction.user.id, scope);
     }
     await interaction.editReply({ components: cards({ body: relay ? "已交給 AI 回覆客戶。" : "這個問題已經回答過或已取消。" }) }).catch(() => undefined);
     if (relay && interaction.message) {

@@ -58,7 +58,7 @@ AI 的回應是「回覆客戶」時：
 - partial：有部分正確或有用，但漏掉關鍵步驟，或追問不夠精準。
 - wrong：方向錯誤、與參考答案矛盾、捏造規定或價格，或答非所問。
 
-AI 的回應是「問真人」或「轉人工」時：
+AI 的回應是「問真人」時：
 - appropriate_escalation：這題確實需要真人判斷、帳戶操作或 AI 不可能知道的資訊。
 - unnecessary_escalation：一般知識或公開說明就能處理，AI 卻把它丟給真人。
 
@@ -68,7 +68,6 @@ export function describeDecision(decision: AgentDecision): string {
   switch (decision.type) {
     case "reply": return `回覆客戶：\n${decision.text}`;
     case "ask_staff": return `問真人（內部問題：${decision.question}）\n告訴客戶：${decision.customerNotice}`;
-    case "handoff": return `轉人工（摘要：${decision.summary}）\n告訴客戶：${decision.customerNotice}`;
     case "action": return `請求伺服器操作 ${decision.kind}（理由：${decision.reason}）\n告訴客戶：${decision.customerNotice}`;
   }
 }

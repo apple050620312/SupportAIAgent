@@ -96,7 +96,7 @@ async function evaluate(item: HoldoutCase): Promise<CaseResult> {
     authorId: item.customerId, role: "customer", content: scrubPersonalData(line.text), createdAt: line.at || start, delivered: true }));
   try {
     const result = await retry(() => agent.run({ ticket, transcript, tools: null, knowledge,
-      accountUnavailableReason: "這是離線評估，無法查詢帳戶。需要帳戶資料或操作時，照正常流程追問客戶、問真人或轉人工。" }));
+      accountUnavailableReason: "這是離線評估，無法查詢帳戶。需要帳戶資料或操作時，照正常流程追問客戶或問真人。" }));
     const { output } = await retry(() => generateText({ model: judge, system: JUDGE_SYSTEM, temperature: 0,
       prompt: scrubPersonalData(judgePrompt(item, result.decision)), output: Output.object({ schema: JUDGMENT_SCHEMA }),
       providerOptions: { openai: { store: false } }, abortSignal: AbortSignal.timeout(180_000) }));

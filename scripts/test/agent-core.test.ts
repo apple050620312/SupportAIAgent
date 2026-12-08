@@ -101,7 +101,9 @@ function harness(options: { mode?: "test" | "live"; steps: Step[] | ((index: num
   const previews: { kind: string; text: string; note?: string }[] = [];
   const confirmations: ActionRecord[] = [];
   const asked: string[] = [];
-  const handoffs: string[] = [];
+  const supplements: string[] = [];
+  const reminders: number[] = [];
+  const replied: { relay: string; text: string; messageId: string }[] = [];
   const approvals: ActionRecord[] = [];
   const executed: string[] = [];
   let messageId = 0;
@@ -112,7 +114,9 @@ function harness(options: { mode?: "test" | "live"; steps: Step[] | ((index: num
   };
   const staff: StaffChannel = {
     askStaff: (_ticket, relay) => { asked.push(relay.question); return Promise.resolve("mgmt-1"); },
-    notifyHandoff: (_ticket, summary) => { handoffs.push(summary); return Promise.resolve(); },
+    supplementQuestion: (_ticket, _relay, text) => { supplements.push(text); return Promise.resolve(); },
+    remindQuestion: (_ticket, _relay, minutes) => { reminders.push(minutes); return Promise.resolve(); },
+    relayReplied: (_ticket, relay, reply) => { replied.push({ relay: relay.id, text: reply.text, messageId: reply.messageId }); return Promise.resolve(); },
     requestApproval: (_ticket, action) => { approvals.push(action); return Promise.resolve(); }
   };
   const learner: Learner & { calls: string[] } = {
@@ -130,7 +134,7 @@ function harness(options: { mode?: "test" | "live"; steps: Step[] | ((index: num
   let customerMessage = 0;
   const say = (content: string, authorId = "cust") =>
     coordinator.customerMessage({ channelId: "c1", messageId: `m${++customerMessage}`, authorId, content });
-  return { store, mock, coordinator, sent, previews, confirmations, asked, handoffs, approvals, executed, learner, say };
+  return { store, mock, coordinator, sent, previews, confirmations, asked, supplements, reminders, replied, approvals, executed, learner, say };
 }
 
 describe("TicketCoordinator", () => {
@@ -211,12 +215,82 @@ describe("TicketCoordinator", () => {
     expect(await h.coordinator.relayAnswered(relay.id, "重複回答", "staff")).toBeNull();
   });
 
-  it("轉人工後狀態為 HUMAN 並通知管理頻道", async () => {
-    const h = harness({ mode: "live", steps: [call("handoff_to_staff", { summary: "客戶要求退款", customer_notice: "已請同事協助。" })] });
-    h.say("我要找真人");
+  it("AI 沒有轉人工工具，只能透過問真人", async () => {
+    const h = harness({ steps: [call("reply_to_customer", { message: "好" })] });
+    h.say("找真人");
     await h.coordinator.idle();
-    expect(h.handoffs).toEqual(["客戶要求退款"]);
+    const tools = (h.mock.doGenerateCalls[0]?.tools ?? []).map(item => item.name);
+    expect(tools).toContain("ask_staff");
+    expect(tools).not.toContain("handoff_to_staff");
+  });
+
+  it("等待回答時客戶補充資料：附加到原本的問題，不重複提問，代理看得到待回答的問題", async () => {
+    const h = harness({ mode: "live", steps: [
+      call("ask_staff", { question: "客戶要延長到期日三天", customer_notice: "我請同事確認。" }),
+      call("ask_staff", { question: "客戶補充：是生存服那台", customer_notice: "收到，已補充給同事。" })
+    ] });
+    h.say("我要延長三天");
+    await h.coordinator.idle();
+    h.say("是生存服那台");
+    await h.coordinator.idle();
+    expect(h.asked).toEqual(["客戶要延長到期日三天"]);
+    expect(h.supplements).toEqual(["客戶補充：是生存服那台"]);
+    expect(promptOf(h.mock, 1)).toContain("還在等真人回答的問題");
+    const open = h.store.openRelays("c1");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toContain("補充：客戶補充：是生存服那台");
+  });
+
+  it("只適用這次的回答不學習；回覆後讓回答的人看到實際內容，可修正並向客戶更正", async () => {
+    const h = harness({ mode: "live", steps: [
+      call("ask_staff", { question: "可以延三天嗎？", customer_notice: "我請同事確認。" }),
+      call("reply_to_customer", { message: "已幫你延長五天。" }),
+      call("reply_to_customer", { message: "更正：是延長三天，不是五天。" })
+    ] });
+    h.say("可以延三天嗎");
+    await h.coordinator.idle();
+    const relay = h.store.openRelays("c1")[0]!;
+    await h.coordinator.relayAnswered(relay.id, "這次特例可以延三天", "staff", "once");
+    expect(h.learner.calls).toEqual([]);
+    expect(promptOf(h.mock, 1)).toContain("只適用這位客戶這一次");
+    expect(h.replied).toEqual([{ relay: relay.id, text: "已幫你延長五天。", messageId: "out-2" }]);
+    expect(await h.coordinator.correctReply({ channelId: "c1", messageId: "out-2", correction: "是三天", staffId: "staff", learn: false })).toBe(true);
+    expect(promptOf(h.mock, 2)).toContain("是三天");
+    expect(h.sent.at(-1)).toBe("更正：是延長三天，不是五天。");
+    expect(h.learner.calls).toEqual([]);
+  });
+
+  it("真人選擇直接接手：代理讓出並取消未回答的問題", async () => {
+    const h = harness({ mode: "live", steps: [call("ask_staff", { question: "退款？", customer_notice: "我請同事確認。" })] });
+    h.say("我要退款");
+    await h.coordinator.idle();
+    expect(await h.coordinator.takeOver("c1", "staff")).toBe(true);
     expect(h.store.getTicket("c1")?.state).toBe("HUMAN");
+    expect(h.store.openRelays("c1")).toEqual([]);
+  });
+
+  it("太久沒人回答時提醒管理頻道，等比較久時告訴客戶還在確認", async () => {
+    const h = harness({ mode: "live", steps: [call("ask_staff", { question: "退款？", customer_notice: "我請同事確認。" })] });
+    h.say("我要退款");
+    await h.coordinator.idle();
+    const start = h.store.openRelays("c1")[0]!.createdAt;
+    await h.coordinator.remindStaleQuestions(start + 10 * 60_000);
+    expect(h.reminders).toEqual([]);
+    await h.coordinator.remindStaleQuestions(start + 16 * 60_000);
+    await h.coordinator.remindStaleQuestions(start + 17 * 60_000);
+    expect(h.reminders).toEqual([16]);
+    await h.coordinator.remindStaleQuestions(start + 61 * 60_000);
+    await h.coordinator.idle();
+    expect(h.reminders).toEqual([16, 61]);
+    expect(h.sent.at(-1)).toContain("還在跟同事確認");
+  });
+
+  it("代理發生錯誤時改為問真人，不丟下客戶", async () => {
+    const h = harness({ mode: "live", steps: () => { throw new Error("模型掛了"); } });
+    h.say("伺服器開不起來");
+    await h.coordinator.idle();
+    expect(h.asked[0]).toContain("伺服器開不起來");
+    expect(h.store.getTicket("c1")?.state).toBe("WAITING_STAFF");
   });
 
   it("低風險操作只接受客戶本人確認，執行後代理回報結果", async () => {
@@ -297,7 +371,7 @@ describe("學習與檢索", () => {
   }
   const ticket = { channelId: "c1", categoryLabel: "帳務" } as TicketRecord;
   const relay = { id: "r1", channelId: "c1", question: "付款後多久開通？", context: "", status: "answered" as const, answer: "約五分鐘",
-    answeredBy: "s", managementMessageId: null, createdAt: 0, answeredAt: 0 };
+    answeredBy: "s", managementMessageId: null, createdAt: 0, answeredAt: 0, urgent: false, reminders: 0, remindedAt: null, scope: "general" as const };
 
   it("一般知識立即生效並通知，可被檢索；撤銷後檢索不到", async () => {
     const { store, learner, notified } = learnerWith({ learn: true, kind: "fact", title: "付款後開通時間",
@@ -344,7 +418,7 @@ describe("開單問候摘要", () => {
         postPreview: (_ticket, preview) => { previews.push(preview); return Promise.resolve(`preview-${++id}`); },
         postActionConfirmation: () => Promise.resolve()
       },
-      staff: { askStaff: () => Promise.resolve(undefined), notifyHandoff: () => Promise.resolve(), requestApproval: () => Promise.resolve() },
+      staff: { askStaff: () => Promise.resolve(undefined), requestApproval: () => Promise.resolve() },
       tools: () => Promise.resolve({ tools: fakeTools() })
     });
     const open = (greet: boolean) => coordinator.openTicket({ channelId: "c1", guildId: "g1", customerId: "cust", mode, serviceRef: null },

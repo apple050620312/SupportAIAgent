@@ -79,10 +79,16 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   await adapter.registerCommands().catch(error => log({ event: "commands_register_failed", error: error instanceof Error ? error.message : String(error),
     hint: "請用含 applications.commands 範圍的邀請連結重新授權 bot" }));
   await adapter.scan().catch(error => log({ event: "scan_failed", error: error instanceof Error ? error.message : String(error) }));
+  // 每分鐘檢查太久沒人回答的提問，提醒管理頻道。
+  const reminder = setInterval(() => {
+    coordinator.remindStaleQuestions().catch(error => log({ event: "remind_failed", error: error instanceof Error ? error.message : String(error) }));
+  }, 60_000);
+  reminder.unref();
   const publicAgent = await attachPublicAgent(client, env, { store, model, knowledge, support, adapter, log, learner })
     .catch(error => { log({ event: "public_agent_failed", error: error instanceof Error ? error.message : String(error) }); return undefined; });
 
   return async () => {
+    clearInterval(reminder);
     publicAgent?.();
     detach();
     coordinator.dispose();

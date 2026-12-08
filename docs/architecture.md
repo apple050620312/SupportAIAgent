@@ -13,7 +13,7 @@ flowchart LR
   Observer --> Review["私人草稿審閱討論串"]
 ```
 
-`pnpm start:agent` 啟動自主客服代理（`packages/agent`）：依 CoffeeBot 的開單嵌入訊息辨識客戶，以工具迴圈回覆、問真人、轉人工或請求操作。測試模式只貼到私人預覽討論串。 [自主代理設計](superpowers/specs/2026-12-07-autonomous-agent-design.md)
+`pnpm start:agent` 啟動自主客服代理（`packages/agent`）：依 CoffeeBot 的開單嵌入訊息辨識客戶，以工具迴圈回覆、問真人（AI 當客戶與真人之間的橋樑，不主動轉人工）或請求操作。測試模式只貼到私人預覽討論串。 [自主代理設計](superpowers/specs/2026-12-07-autonomous-agent-design.md)
 
 ## 相依方向與授權
 

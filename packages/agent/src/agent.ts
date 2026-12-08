@@ -27,7 +27,7 @@ export interface AgentOptions {
 /** 交給模型的圖片與對應的逐字稿（附圖位置標上編號）。 */
 interface TurnImages { readonly transcript: AgentTurnInput["transcript"]; readonly parts: readonly (TextPart | FilePart)[] }
 
-const TERMINAL_TOOLS = ["reply_to_customer", "ask_staff", "handoff_to_staff", "request_server_action"] as const;
+const TERMINAL_TOOLS = ["reply_to_customer", "ask_staff", "request_server_action"] as const;
 const ACTION_KINDS: readonly ServerActionKind[] = ["restart", "start", "stop", "kill", "reinstall", "update_startup_variable",
   "update_docker_image", "write_file", "move_file"];
 /** 回覆中出現這些內容時，才需要檢查是否有知識庫依據。 */
@@ -151,24 +151,14 @@ export class SupportAgent {
         execute: ({ message, resolved }) => { decision ??= { type: "reply", text: cleanCustomerText(message), resolved: resolved === true }; return "已送出"; }
       }),
       ask_staff: tool({
-        description: "向內部真人客服提問。客戶會先收到 customer_notice，真人回答後你會繼續回覆客戶。需要客戶提供的資料先用 reply_to_customer 問齊再用這個。",
-        inputSchema: jsonSchema<{ question: string; customer_notice: string }>({ type: "object", properties: {
-          question: { type: "string", minLength: 1, maxLength: 1_500, description: "給真人客服的具體問題，附上客戶提供的資料與你已查到的事實" },
-          customer_notice: { type: "string", minLength: 1, maxLength: 600, description: "告訴客戶你正在確認的訊息" }
+        description: "向內部真人客服提問或請真人處理。客戶會先收到 customer_notice，真人回答後你會繼續回覆客戶。需要客戶提供的資料先用 reply_to_customer 問齊再用這個。已有尚未回答的問題時，這次的內容會補充到原本的問題。",
+        inputSchema: jsonSchema<{ question: string; customer_notice: string; urgent?: boolean }>({ type: "object", properties: {
+          question: { type: "string", minLength: 1, maxLength: 1_500, description: "給真人客服的具體問題或請求：客戶要什麼、客戶提供的資料、你已查到的事實、已嘗試的步驟、還缺什麼，最後寫你需要真人回答或決定什麼" },
+          customer_notice: { type: "string", minLength: 1, maxLength: 600, description: "告訴客戶你正在請同事確認，以及他接下來會收到什麼" },
+          urgent: { type: "boolean", description: "資料遺失、被入侵、服務全部中斷等緊急狀況" }
         }, required: ["question", "customer_notice"], additionalProperties: false }),
-        execute: ({ question, customer_notice }) => {
-          decision ??= { type: "ask_staff", question: question.trim(), customerNotice: cleanCustomerText(customer_notice) };
-          return "已送出";
-        }
-      }),
-      handoff_to_staff: tool({
-        description: "轉給真人客服接手。需要客戶提供的資料先用 reply_to_customer 問齊再轉交。summary 給客服看（客戶要什麼、客戶提供的資料、已查到的事實、已嘗試的步驟、還缺什麼），customer_notice 給客戶看。",
-        inputSchema: jsonSchema<{ summary: string; customer_notice: string }>({ type: "object", properties: {
-          summary: { type: "string", minLength: 1, maxLength: 1_500 },
-          customer_notice: { type: "string", minLength: 1, maxLength: 600 }
-        }, required: ["summary", "customer_notice"], additionalProperties: false }),
-        execute: ({ summary, customer_notice }) => {
-          decision ??= { type: "handoff", summary: summary.trim(), customerNotice: cleanCustomerText(customer_notice) };
+        execute: ({ question, customer_notice, urgent }) => {
+          decision ??= { type: "ask_staff", question: question.trim(), customerNotice: cleanCustomerText(customer_notice), ...(urgent ? { urgent: true } : {}) };
           return "已送出";
         }
       }),

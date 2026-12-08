@@ -7,7 +7,7 @@ export interface TicketDelivery {
   /** 正式模式：發到客服單頻道，回傳第一則訊息 ID。 */
   sendToCustomer(ticket: TicketRecord, text: string): Promise<string>;
   /** 測試模式：貼到私人審閱討論串並附回饋按鈕，回傳訊息 ID。 */
-  postPreview(ticket: TicketRecord, preview: { kind: "reply" | "notice" | "handoff" | "action"; text: string; note?: string }): Promise<string>;
+  postPreview(ticket: TicketRecord, preview: { kind: "reply" | "notice" | "action"; text: string; note?: string }): Promise<string>;
   /** 低風險操作的確認按鈕（正式模式給客戶按；測試模式貼在審閱討論串）。 */
   postActionConfirmation(ticket: TicketRecord, action: ActionRecord): Promise<void>;
   showTyping?(ticket: TicketRecord): Promise<void>;
@@ -16,9 +16,21 @@ export interface TicketDelivery {
 /** 內部管理頻道。 */
 export interface StaffChannel {
   askStaff(ticket: TicketRecord, relay: RelayRecord): Promise<string | undefined>;
-  notifyHandoff(ticket: TicketRecord, summary: string): Promise<void>;
+  /** 尚未回答的問題有了補充資料（客戶後來提供的）。 */
+  supplementQuestion?(ticket: TicketRecord, relay: RelayRecord, supplement: string): Promise<void>;
+  /** 問題太久沒人回答時提醒。 */
+  remindQuestion?(ticket: TicketRecord, relay: RelayRecord, waitedMinutes: number): Promise<void>;
+  /** AI 已根據真人的回答回覆客戶：讓回答的人看到實際送出的內容，必要時修正。 */
+  relayReplied?(ticket: TicketRecord, relay: RelayRecord, reply: { messageId: string; text: string; delivered: boolean }): Promise<void>;
   requestApproval(ticket: TicketRecord, action: ActionRecord): Promise<void>;
 }
+
+/** 提醒時間點（從提問起算的分鐘數）；超過最後一個後依最後間隔重複，最多提醒 MAX_REMINDERS 次。 */
+const REMIND_AFTER_MINUTES = { normal: [15, 60, 180], urgent: [5, 15, 30] } as const;
+const MAX_REMINDERS = 6;
+/** 第幾次提醒時順便告訴客戶還在確認中。 */
+const CUSTOMER_UPDATE_AT_REMINDER = 2;
+const WAITING_NOTICE = "還在跟同事確認中，有結果會第一時間在這裡回覆你，謝謝你耐心等候。";
 
 export interface ActionExecutor {
   /** 實際執行（只在正式模式呼叫）；回傳給代理與客服看的結果摘要。失敗時丟出錯誤。 */
@@ -85,7 +97,7 @@ export class TicketCoordinator {
       for (const [channelId, timer] of this.#timers) {
         clearTimeout(timer);
         this.#timers.delete(channelId);
-        void this.#enqueue(channelId, () => this.#runTurn(channelId, {}));
+        void this.#enqueue(channelId, async () => { await this.#runTurn(channelId, {}); });
       }
       await Promise.all([...this.#queues.values()]);
     }
@@ -144,7 +156,7 @@ export class TicketCoordinator {
     clearTimeout(this.#timers.get(channelId));
     this.#timers.set(channelId, setTimeout(() => {
       this.#timers.delete(channelId);
-      void this.#enqueue(channelId, () => this.#runTurn(channelId, {}));
+      void this.#enqueue(channelId, async () => { await this.#runTurn(channelId, {}); });
     }, this.deps.quietMs ?? 8_000));
   }
 
@@ -177,22 +189,84 @@ export class TicketCoordinator {
   }
 
   /** 真人回答了代理的問題：學習並讓代理續答客戶。 */
-  relayAnswered(relayId: string, answer: string, staffId: string): Promise<RelayRecord | null> {
+  relayAnswered(relayId: string, answer: string, staffId: string, scope: "general" | "once" = "general"): Promise<RelayRecord | null> {
     const relay = this.deps.store.getRelay(relayId);
     if (!relay) return Promise.resolve(null);
     let answered: RelayRecord | null = null;
     return this.#enqueue(relay.channelId, async () => {
-      answered = this.deps.store.answerRelay(relayId, answer.trim(), staffId);
+      answered = this.deps.store.answerRelay(relayId, answer.trim(), staffId, scope);
       if (!answered) return;
-      this.deps.store.logEvent("staff_answered", relay.channelId, { relayId });
+      this.deps.store.logEvent("staff_answered", relay.channelId, { relayId, scope });
       const ticket = this.deps.store.getTicket(relay.channelId);
       if (!ticket) return;
-      void this.#learn(() => this.deps.learner?.fromStaffAnswer(ticket, answered!));
+      // 只適用這次的回答（個案例外）不學，避免變成通則。
+      if (scope === "general") void this.#learn(() => this.deps.learner?.fromStaffAnswer(ticket, answered!));
       if (ticket.state === "WAITING_STAFF" && !this.deps.store.openRelays(relay.channelId).length) {
         this.deps.store.updateTicket(relay.channelId, { state: "AI_ACTIVE" }, ticket.revision);
       }
-      await this.#runTurn(relay.channelId, { staffAnswer: { question: answered.question, answer: answered.answer! } });
+      const reply = await this.#runTurn(relay.channelId, { staffAnswer: { question: answered.question, answer: answered.answer!, scope } });
+      const current = this.deps.store.getTicket(relay.channelId);
+      if (reply && current) await this.deps.staff.relayReplied?.(current, answered, reply).catch(() => undefined);
     }).then(() => answered);
+  }
+
+  /** 真人修正 AI 轉述給客戶的內容：AI 向客戶更正，並把修正當作學習來源。 */
+  correctReply(input: { channelId: string; messageId: string; correction: string; staffId: string; learn: boolean }): Promise<boolean> {
+    let done = false;
+    return this.#enqueue(input.channelId, async () => {
+      const ticket = this.deps.store.getTicket(input.channelId);
+      if (!ticket || ticket.state === "CLOSED") return;
+      const transcript = this.deps.store.transcript(input.channelId);
+      const original = transcript.find(message => message.id === input.messageId && message.role === "agent");
+      if (!original) return;
+      done = true;
+      const correction = input.correction.trim();
+      this.deps.store.logEvent("reply_corrected", input.channelId, { messageId: input.messageId, staffId: input.staffId });
+      if (input.learn) {
+        void this.#learn(() => this.deps.learner?.fromCorrection(ticket, { messageId: input.messageId, agentMessage: original.content, correction, reason: "真人修正 AI 的轉述", transcript }));
+      }
+      if (ticket.state === "HUMAN") return;
+      await this.#runTurn(input.channelId, { systemNote: `真人客服指出你先前這則回覆需要更正：\n「${original.content.slice(0, 1_500)}」\n正確內容：${correction}\n請向客戶簡短說明前一則有誤，並給出正確內容。不要再 ask_staff 問同一件事。` });
+    }).then(() => done);
+  }
+
+  /** 真人選擇直接到客服單處理：代理讓出，未回答的問題一併取消。 */
+  takeOver(channelId: string, staffId: string): Promise<boolean> {
+    let changed = false;
+    return this.#enqueue(channelId, () => {
+      const ticket = this.deps.store.getTicket(channelId);
+      if (!ticket || ticket.state === "CLOSED" || ticket.state === "HUMAN") return Promise.resolve();
+      changed = !!this.deps.store.updateTicket(channelId, { state: "HUMAN" });
+      this.deps.store.cancelRelays(channelId);
+      this.deps.store.logEvent("human_takeover", channelId, { staffId, via: "relay" });
+      return Promise.resolve();
+    }).then(() => changed);
+  }
+
+  /** 定期呼叫：太久沒人回答的問題提醒管理頻道，等比較久時也告訴客戶還在確認。 */
+  async remindStaleQuestions(now = Date.now()): Promise<void> {
+    for (const relay of this.deps.store.allOpenRelays()) {
+      if (relay.reminders >= MAX_REMINDERS) continue;
+      const schedule = REMIND_AFTER_MINUTES[relay.urgent ? "urgent" : "normal"];
+      const last = schedule[schedule.length - 1]!;
+      const dueMinutes = relay.reminders < schedule.length
+        ? schedule[relay.reminders]!
+        : last + (relay.reminders - schedule.length + 1) * (last - (schedule[schedule.length - 2] ?? 0));
+      const waited = Math.floor((now - relay.createdAt) / 60_000);
+      if (waited < dueMinutes) continue;
+      const ticket = this.deps.store.getTicket(relay.channelId);
+      if (!ticket || ticket.state === "CLOSED" || ticket.state === "HUMAN") continue;
+      this.deps.store.markRelayReminded(relay.id);
+      await this.deps.staff.remindQuestion?.(ticket, relay, waited).catch(() => undefined);
+      if (relay.reminders + 1 === CUSTOMER_UPDATE_AT_REMINDER) {
+        await this.#enqueue(relay.channelId, async () => {
+          const fresh = this.deps.store.getTicket(relay.channelId);
+          if (fresh?.state === "WAITING_STAFF" && this.deps.store.getRelay(relay.id)?.status === "open") {
+            await this.#deliver(fresh, "notice", WAITING_NOTICE, "提問等待較久，自動告知客戶仍在確認");
+          }
+        });
+      }
+    }
   }
 
   /** 操作的確認或核准。低風險由客戶（測試模式由客服代按）確認；高風險只接受客服。 */
@@ -304,11 +378,14 @@ export class TicketCoordinator {
     }
   }
 
-  async #runTurn(channelId: string, extra: { staffAnswer?: { question: string; answer: string }; systemNote?: string }): Promise<void> {
+  /** 執行一輪；有回覆客戶時回傳那則訊息。 */
+  async #runTurn(channelId: string, extra: { staffAnswer?: { question: string; answer: string; scope?: "general" | "once" }; systemNote?: string }):
+  Promise<{ messageId: string; text: string; delivered: boolean } | null> {
     const ticket = this.deps.store.getTicket(channelId);
-    if (!ticket || !ACTIVE_STATES.has(ticket.state)) return;
+    if (!ticket || !ACTIVE_STATES.has(ticket.state)) return null;
     const transcript = this.deps.store.transcript(channelId);
-    if (!extra.staffAnswer && !extra.systemNote && transcript.at(-1)?.role !== "customer") return;
+    if (!extra.staffAnswer && !extra.systemNote && transcript.at(-1)?.role !== "customer") return null;
+    const pendingQuestions = this.deps.store.openRelays(channelId).map(relay => relay.question);
     if (ticket.mode === "live") void this.deps.delivery.showTyping?.(ticket).catch(() => undefined);
     let account: Awaited<ReturnType<CoordinatorDependencies["tools"]>>;
     try { account = await this.deps.tools(ticket); }
@@ -320,61 +397,70 @@ export class TicketCoordinator {
         ticket, transcript, tools: account.tools, knowledge: this.deps.knowledge,
         ...(extra.staffAnswer ? { staffAnswer: extra.staffAnswer } : {}),
         ...(extra.systemNote ? { systemNote: extra.systemNote } : {}),
-        ...(account.unavailableReason ? { accountUnavailableReason: account.unavailableReason } : {})
+        ...(account.unavailableReason ? { accountUnavailableReason: account.unavailableReason } : {}),
+        ...(pendingQuestions.length ? { pendingQuestions } : {})
       });
     } catch (error) {
       this.#log({ event: "agent_failed", channelId, error: error instanceof Error ? error.message : String(error) });
-      await this.#apply(ticket, { type: "handoff", summary: "AI 處理這張客服單時發生錯誤，請接手。", customerNotice: FALLBACK_NOTICE });
-      return;
+      const latest = transcript.filter(message => message.role === "customer").at(-1)?.content ?? "";
+      await this.#apply(ticket, { type: "ask_staff", customerNotice: FALLBACK_NOTICE,
+        question: `AI 處理這張客服單時發生錯誤，請回答客戶最新的訊息（你的回答會由 AI 轉達），或直接到客服單接手。${latest ? `\n客戶最新訊息：${latest.slice(0, 800)}` : ""}` });
+      return null;
     }
     const current = this.deps.store.getTicket(channelId);
     // 代理思考期間被真人接手或關閉：丟棄這次結果。
     if (!current || current.revision !== ticket.revision) {
       this.#log({ event: "turn_discarded", channelId, reason: "ticket_changed" });
-      return;
+      return null;
     }
     this.deps.store.logEvent("turn", channelId, {
       decision: result.decision.type, tools: result.toolCalls.map(call => `${call.name}${call.ok ? "" : "!"}`),
       knowledge: result.passages.map(passage => passage.ref), rewrites: result.rewrites, ms: Date.now() - startedAt
     });
-    await this.#apply(current, result.decision);
+    return this.#apply(current, result.decision);
   }
 
-  async #deliver(ticket: TicketRecord, kind: "reply" | "notice" | "handoff" | "action", text: string, note?: string, createdAt?: number): Promise<void> {
+  async #deliver(ticket: TicketRecord, kind: "reply" | "notice" | "action", text: string, note?: string, createdAt?: number):
+  Promise<{ messageId: string; text: string; delivered: boolean }> {
     const at = createdAt === undefined ? {} : { createdAt };
-    if (ticket.mode === "live") {
-      const id = await this.deps.delivery.sendToCustomer(ticket, text);
-      this.deps.store.appendMessage({ id, channelId: ticket.channelId, role: "agent", authorId: null, content: text, delivered: true, ...at });
-    } else {
-      const id = await this.deps.delivery.postPreview(ticket, { kind, text, ...(note ? { note } : {}) });
-      this.deps.store.appendMessage({ id, channelId: ticket.channelId, role: "agent", authorId: null, content: text, delivered: false, ...at });
-    }
+    const delivered = ticket.mode === "live";
+    const id = delivered
+      ? await this.deps.delivery.sendToCustomer(ticket, text)
+      : await this.deps.delivery.postPreview(ticket, { kind, text, ...(note ? { note } : {}) });
+    this.deps.store.appendMessage({ id, channelId: ticket.channelId, role: "agent", authorId: null, content: text, delivered, ...at });
+    return { messageId: id, text, delivered };
   }
 
-  async #apply(ticket: TicketRecord, decision: AgentDecision): Promise<void> {
+  /** 套用代理的決定；回覆客戶時回傳那則訊息。 */
+  async #apply(ticket: TicketRecord, decision: AgentDecision): Promise<{ messageId: string; text: string; delivered: boolean } | null> {
     const { store } = this.deps;
     switch (decision.type) {
-      case "reply":
-        await this.#deliver(ticket, "reply", decision.text);
+      case "reply": {
+        const sent = await this.#deliver(ticket, "reply", decision.text);
         store.logEvent("reply", ticket.channelId, { resolved: decision.resolved });
-        return;
+        return sent;
+      }
       case "ask_staff": {
-        const relay = store.createRelay(ticket.channelId, decision.question, this.#context(ticket));
+        // 已有尚未回答的問題：補充到原本的問題，不重複提問。
+        const open = store.openRelays(ticket.channelId).at(-1);
+        if (open) {
+          const supplemented = store.supplementRelay(open.id, decision.question, { urgent: decision.urgent === true }) ?? open;
+          await this.#deliver(ticket, "notice", decision.customerNotice, `已補充到管理頻道的提問：${decision.question}`);
+          store.logEvent("ask_staff", ticket.channelId, { relayId: open.id, supplement: true });
+          await this.deps.staff.supplementQuestion?.(store.getTicket(ticket.channelId)!, supplemented, decision.question).catch(() => undefined);
+          return null;
+        }
+        const relay = store.createRelay(ticket.channelId, decision.question, this.#context(ticket), { urgent: decision.urgent === true });
         await this.#deliver(ticket, "notice", decision.customerNotice, `已向管理頻道提問：${decision.question}`);
         store.updateTicket(ticket.channelId, { state: "WAITING_STAFF" }, ticket.revision);
-        store.logEvent("ask_staff", ticket.channelId, { relayId: relay.id });
+        store.logEvent("ask_staff", ticket.channelId, { relayId: relay.id, urgent: decision.urgent === true });
         const messageId = await this.deps.staff.askStaff(store.getTicket(ticket.channelId)!, relay);
         if (messageId) store.setRelayMessage(relay.id, messageId);
-        return;
+        return null;
       }
-      case "handoff":
-        await this.#deliver(ticket, "handoff", decision.customerNotice, `轉人工摘要：${decision.summary}`);
-        store.updateTicket(ticket.channelId, { state: "HUMAN" }, ticket.revision);
-        store.logEvent("handoff", ticket.channelId);
-        await this.deps.staff.notifyHandoff(store.getTicket(ticket.channelId)!, decision.summary);
-        return;
       case "action":
         await this.#requestAction(ticket, decision);
+        return null;
     }
   }
 

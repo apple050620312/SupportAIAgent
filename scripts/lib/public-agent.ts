@@ -90,11 +90,10 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
       for (const later of after?.values() ?? []) if (!later.author.bot && await deps.adapter.isStaff(later.author.id)) return;
       let text: string | null = null;
       if (decision.type === "reply") text = /^NO_REPLY\b/u.test(decision.text.trim()) ? null : decision.text;
-      else if (decision.type === "handoff") text = decision.customerNotice;
       else if (decision.type === "ask_staff") {
         text = decision.customerNotice;
         const relay = deps.store.createRelay(`public:${message.channelId}:${message.id}`, decision.question,
-          `公開頻道 <#${message.channelId}>，提問者：${content.slice(0, 600)}\nhttps://discord.com/channels/${message.guildId}/${message.channelId}/${message.id}`);
+          `公開頻道 <#${message.channelId}>，提問者：${content.slice(0, 600)}\nhttps://discord.com/channels/${message.guildId}/${message.channelId}/${message.id}`, { urgent: decision.urgent === true });
         const pseudo = { ...ticket, channelId: message.channelId, mode: "live" as const };
         const managementId = await deps.adapter.staffChannel().askStaff(pseudo, relay).catch(() => undefined);
         if (managementId) deps.store.setRelayMessage(relay.id, managementId);
@@ -117,9 +116,9 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
     const ticket: TicketRecord = { channelId: relay.channelId, guildId: channel.guildId, customerId: source?.author.id ?? "0", categoryId: null,
       categoryLabel: `公開頻道 #${channel.name}`, state: "AI_ACTIVE", revision: 0, mode: "live", serviceRef: null, reviewThreadId: null,
       createdAt: Date.now(), updatedAt: Date.now() };
-    void deps.learner?.fromStaffAnswer(ticket, relay).catch(() => undefined);
+    if (relay.scope !== "once") void deps.learner?.fromStaffAnswer(ticket, relay).catch(() => undefined);
     const result = await agent.run({ ticket, transcript: source ? await transcriptFor(source) : [], tools: null,
-      knowledge: deps.knowledge, channelGuidance: PUBLIC_GUIDANCE, staffAnswer: { question: relay.question, answer } });
+      knowledge: deps.knowledge, channelGuidance: PUBLIC_GUIDANCE, staffAnswer: { question: relay.question, answer, scope: relay.scope ?? "general" } });
     const text = result.decision.type === "reply" ? result.decision.text : "customerNotice" in result.decision ? result.decision.customerNotice : null;
     if (!text || /^NO_REPLY\b/u.test(text)) return;
     const payload = { components: plainTexts(text.slice(0, 3_600))[0]!, flags: V2, allowedMentions: { parse: [] as [], repliedUser: false } } as const;
