@@ -162,14 +162,6 @@ export class WhmcsAccountReader {
           productId: text(p.pid), group: text(p.groupname) ?? text(p.gid), name: text(p.name), payType: text(p.paytype), pricing: pricing(p.pricing)
         }));
       }
-      case "upgrade_options": {
-        const serviceId = positiveId(query.serviceRef.slice("whmcs-service:".length));
-        // 先確認服務屬於這位客戶。
-        const services = rows(await this.#api.read("GetClientsProducts", { clientid: clientId, serviceid: serviceId }), "products", "product");
-        if (services.length !== 1 || positiveId(services[0]!.clientid) !== clientId || positiveId(services[0]!.id) !== serviceId) throw new ProviderReadError("policy");
-        const response = await this.#api.read("GetUpgradeProducts", { serviceid: serviceId });
-        return rows(response, "products", "product").slice(0, 40).map(p => ({ productId: text(p.pid), name: text(p.name), pricing: pricing(p.pricing) }));
-      }
       case "payment_methods": {
         const response = await this.#api.read("GetPaymentMethods", {});
         return rows(response, "paymentmethods", "paymentmethod").map(m => text(m.displayname)).filter(Boolean);
@@ -209,7 +201,7 @@ export class WhmcsAccountReader {
       ["GetInvoice", { invoiceid: "999999999" }], ["GetOrders", { id: "999999999" }], ["GetTransactions", { clientid: "999999999" }],
       ["GetClientsDomains", { clientid: "999999999" }], ["GetClientsAddons", { clientid: "999999999" }], ["GetCredits", { clientid: "999999999" }],
       ["GetQuotes", { userid: "999999999" }], ["GetEmails", { clientid: "999999999", limitnum: "1" }], ["GetProducts", { pid: "999999999" }],
-      ["GetUpgradeProducts", { serviceid: "999999999" }], ["GetPaymentMethods", {}], ["AcceptOrder", { orderid: "999999999" }]
+      ["GetPaymentMethods", {}], ["AcceptOrder", { orderid: "999999999" }]
     ];
     const report: Record<string, "allowed" | "denied" | "error"> = {};
     for (const [action, params] of probes) {

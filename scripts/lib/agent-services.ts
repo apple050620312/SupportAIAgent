@@ -112,7 +112,7 @@ export function customerToolsFor(ticket: TicketRecord, support: HostingSupportSe
     }),
     queryAccount: (topic, params) => guard(async () => {
       const query = { topic, ...params } as AccountQuery;
-      if (!Value.Check(AccountQuerySchema, query)) throw new ToolFailure("查詢參數不正確：invoice 需要 invoiceId，upgrade_options 需要 serviceRef。");
+      if (!Value.Check(AccountQuerySchema, query)) throw new ToolFailure("查詢參數不正確：invoice 需要 invoiceId。");
       return support.queryMyAccount(actor(), query);
     }),
     setPermissionMode: (mode, quote) => guard(() => {

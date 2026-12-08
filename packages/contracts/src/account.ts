@@ -10,10 +10,8 @@ export const AccountQuerySchema = Type.Union([
       Type.Literal("transactions"), Type.Literal("domains"), Type.Literal("addons"), Type.Literal("credits"), Type.Literal("quotes"),
       Type.Literal("emails"), Type.Literal("catalog"), Type.Literal("payment_methods")])
   }, { additionalProperties: false }),
-  Type.Object({ topic: Type.Literal("invoice"), invoiceId: Type.String({ pattern: "^[1-9][0-9]{0,15}$" }) }, { additionalProperties: false }),
-  Type.Object({ topic: Type.Literal("upgrade_options"), serviceRef: Type.String({ pattern: "^whmcs-service:[1-9][0-9]{0,15}$" }) },
-    { additionalProperties: false })
+  Type.Object({ topic: Type.Literal("invoice"), invoiceId: Type.String({ pattern: "^[1-9][0-9]{0,15}$" }) }, { additionalProperties: false })
 ]);
 export type AccountQuery = Static<typeof AccountQuerySchema>;
 export const ACCOUNT_TOPICS = ["profile", "services", "invoices", "invoice", "orders", "transactions", "domains", "addons", "credits", "quotes",
-  "emails", "catalog", "payment_methods", "upgrade_options"] as const;
+  "emails", "catalog", "payment_methods"] as const;
