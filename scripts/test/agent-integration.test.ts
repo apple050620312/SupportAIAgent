@@ -91,6 +91,10 @@ describe("操作執行", () => {
       .toMatchObject({ operation: "restore_backup", truncate: false });
     expect(() => mutationFor({ ...base, kind: "delete_files", params: { root: "/", files: "../etc/passwd" } })).toThrow();
     expect(validateActionParams("send_command", { command: "whitelist add Steve" })).toBeNull();
+    // 參數不能偷換操作種類或服務；目錄外的操作（例如停權）一律拒絕。
+    expect(() => mutationFor({ ...base, kind: "send_command", params: { command: "x", operation: "suspend" } })).toThrow(/operation/u);
+    expect(() => mutationFor({ ...base, kind: "send_command", params: { command: "x", serviceRef: "whmcs-service:9" } })).toThrow(/serviceRef/u);
+    expect(() => mutationFor({ ...base, kind: "suspend", params: {} })).toThrow();
     expect(validateActionParams("pull_file", { url: "http://x.example/a.jar", directory: "/plugins" })).toMatch(/url/u);
     expect(validateActionParams("accept_order", { orderId: "abc" })).toMatch(/orderId/u);
     expect(mutationFor({ ...base, kind: "stop", params: {} })).toEqual({ operation: "power", serviceRef: "whmcs-service:1", action: "stop" });

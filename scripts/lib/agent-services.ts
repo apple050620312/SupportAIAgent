@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { ToolFailure, type ActionExecutor, type CustomerTools, type KnowledgePassage, type KnowledgeRetriever } from "@support-ai-agent/agent";
+import { ToolFailure, isActionKind, type ActionExecutor, type CustomerTools, type KnowledgePassage, type KnowledgeRetriever } from "@support-ai-agent/agent";
 import type { TSchema } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 import { AccountQuerySchema, BasicOperationSchemas, MutationOperationSchema, ServerOperationSchemas, ServerQuerySchema, type AccountQuery, type ActorContext, type MutationOperation, type ServerQuery } from "@support-ai-agent/contracts";
@@ -194,7 +194,10 @@ export function mutationFor(action: Pick<ActionRecord, "kind" | "serviceRef" | "
     case "update_startup_variable":
       return { operation: "update_startup_variable", serviceRef: action.serviceRef, key: params.key, value: params.value ?? "" } as MutationOperation;
     default: {
-      const operation = { operation: action.kind, serviceRef: action.serviceRef, ...params } as MutationOperation;
+      // 只接受代理操作目錄內的種類（不含停權／解除停權）；參數不得覆寫操作種類與服務。
+      if (!isActionKind(action.kind)) throw new ToolFailure(`沒有 ${action.kind} 這個操作`);
+      if ("operation" in params || "serviceRef" in params) throw new ToolFailure("參數不可包含 operation 或 serviceRef");
+      const operation = { ...params, operation: action.kind, serviceRef: action.serviceRef } as MutationOperation;
       const problem = operationProblem(operation);
       if (problem) throw new ToolFailure(problem);
       return operation;
