@@ -9,7 +9,7 @@
 import { writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { parseArgs } from "node:util";
-import { NEAR_SIMILARITY, createAgentModel, createKnowledgeJudge, isStaleSensitive, proposeRetire, similarity } from "@support-ai-agent/agent";
+import { NEAR_SIMILARITY, createAgentModel, createKnowledgeJudge, isStaleSensitive, proposeRetire, sameScope, scopeOf, similarity } from "@support-ai-agent/agent";
 import { AgentStore, type KnowledgeEntry } from "@support-ai-agent/store";
 import { agentPaths } from "./lib/agent-setup.js";
 
@@ -35,7 +35,7 @@ for (const older of withVectors) {
   for (const newer of withVectors) {
     if (newer.id === older.id || newer.createdAt < older.createdAt || (newer.createdAt === older.createdAt && newer.id < older.id)) continue;
     // 不同服務範圍的知識各自成立，不互相比較。
-    if (older.scopeKind !== newer.scopeKind || older.scopeLine !== newer.scopeLine) continue;
+    if (!sameScope(scopeOf(older), scopeOf(newer))) continue;
     const value = similarity(older, newer);
     if (value >= NEAR_SIMILARITY && (!best || value > best.similarity)) best = { newer, similarity: value };
   }

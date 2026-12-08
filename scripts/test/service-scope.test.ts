@@ -6,12 +6,12 @@ import { parseTranscriptHtml } from "../lib/transcript-html.js";
 describe("服務範圍", () => {
   it("由開單的服務名稱與升級分類的方案代號判斷產品線", () => {
     expect(scopeFromProduct("#4644 - 臺灣｜Minecraft 高效主機 - TW-S-12G")).toEqual({ kind: "Minecraft Java 版", line: null });
-    expect(scopeFromProduct("臺灣｜Minecraft 抗攻擊服務")).toEqual({ kind: "Minecraft Java 版", line: null });
+    expect(scopeFromProduct("臺灣｜Minecraft 抗攻擊服務")).toEqual({ kind: "Minecraft 抗攻擊服務", line: null });
     expect(scopeFromProduct("臺灣｜Minecraft 極致主機【缺貨】 - TW-X-7")).toEqual({ kind: "Minecraft Java 版", line: null });
-    expect(scopeFromProduct("臺灣｜Palworld 幻獸帕魯 - TW-PW-8G")).toEqual({ kind: "Palworld", line: "Palworld 幻獸帕魯" });
+    expect(scopeFromProduct("臺灣｜Palworld 幻獸帕魯 - TW-PW-8G")).toEqual({ kind: "Palworld", line: null });
     expect(scopeFromPlanCode("TW-VPS-E-4")).toEqual({ kind: "VPS 雲端主機", line: "EPYC VPS 雲端主機" });
     expect(scopeFromPlanCode("TW-P-2")).toEqual({ kind: "Minecraft Java 版", line: null });
-    expect(scopeOfTicket("帳務支援 - 升級產品 - TW-BR-8G", null)).toEqual({ kind: "Minecraft 基岩版", line: "Minecraft 基岩版主機" });
+    expect(scopeOfTicket("帳務支援 - 升級產品 - TW-BR-8G", null)).toEqual({ kind: "Minecraft 基岩版", line: null });
     expect(scopeOfTicket("一般客服 - 選購問題", null)).toEqual({ kind: null, line: null });
   });
 

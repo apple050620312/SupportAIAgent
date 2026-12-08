@@ -1,6 +1,6 @@
 import type { AgentStore, KnowledgeEntry } from "@support-ai-agent/store";
 import type { KnowledgePassage, KnowledgeRetriever } from "./types.js";
-import { sameScope, scopeCompatible, scopeLabel, type ServiceScope } from "./service-scope.js";
+import { normalizeScope, sameScope, scopeCompatible, scopeLabel, type ServiceScope } from "./service-scope.js";
 
 /** 文字嵌入向量；未設定官方 OpenAI 金鑰時不使用，改用詞彙檢索。 */
 export interface Embedder {
@@ -56,8 +56,9 @@ function trust(entry: KnowledgeEntry): number {
   return entry.source === "owner" || entry.sensitive ? 1 : 0;
 }
 
+/** 知識的服務範圍，依目前的產品線規則整理（舊資料標的通用產品線會視為整個服務種類）。 */
 export function scopeOf(entry: Pick<KnowledgeEntry, "scopeKind" | "scopeLine">): ServiceScope {
-  return { kind: entry.scopeKind, line: entry.scopeLine };
+  return normalizeScope(entry.scopeKind, entry.scopeLine);
 }
 
 function passageFrom(entry: KnowledgeEntry, score: number, now = Date.now()): KnowledgePassage {
@@ -90,7 +91,8 @@ export class LearnedKnowledgeRetriever implements KnowledgeRetriever {
       const semantic = queryVector && entry.embedding ? cosine(queryVector, entry.embedding) : undefined;
       const passes = semantic !== undefined ? semantic >= this.minimum.semantic || lexical >= this.minimum.lexical * 2 : lexical >= this.minimum.lexical;
       // 同分時較新的優先：新規定取代舊規定。同種服務但不同產品線的稍微降低，符合客戶產品線的優先。
-      const otherLine = Boolean(scope?.line && entry.scopeLine && entry.scopeLine !== scope.line);
+      const entryLine = scopeOf(entry).line;
+      const otherLine = Boolean(scope?.line && entryLine && entryLine !== scope.line);
       const score = (semantic ?? lexical) - (otherLine ? 0.05 : 0) + entry.createdAt / 1e15;
       return { entry, score, passes };
     }).filter(item => item.passes).sort((left, right) => right.score - left.score);
