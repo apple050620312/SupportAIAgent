@@ -97,7 +97,7 @@ const agent = new SupportAgent({ model: agentModel, grounding: createGroundingCh
   timeoutMs: 300_000,
   // 與正式環境一致：圖片先寫成文字說明（快取在資料庫），最新一批另附原圖。
   ...(args["no-images"] ? {} : { images: dataUrlImageLoader(),
-    describer: createImageDescriber(env.IMAGE_MODEL_ID || env.LEARNING_MODEL_ID ? createAgentModel(env, { modelId: (env.IMAGE_MODEL_ID || env.LEARNING_MODEL_ID)! }) : agentModel, store) }) });
+    describer: createImageDescriber(env.IMAGE_MODEL_ID || env.LEARNING_MODEL_ID ? createAgentModel(env, { modelId: (env.IMAGE_MODEL_ID || env.LEARNING_MODEL_ID)! }) : agentModel, store, "ticket") }) });
 // 評審預設用不同的模型，避免自己評自己。
 const judge = createAgentModel(env, { modelId: env.JUDGE_MODEL_ID || "gpt-6.1-sol" });
 const simulatorModel = env.SIMULATOR_MODEL_ID ? createAgentModel(env, { modelId: env.SIMULATOR_MODEL_ID }) : judge;

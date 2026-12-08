@@ -128,7 +128,7 @@ const learner = new KnowledgeLearner({ store, model, ...(embedder ? { embedder }
 const counts = { learned: 0, pending: 0, skipped: 0, failed: 0, images: 0 };
 // 看圖說明：IMAGE_MODEL_ID → LEARNING_MODEL_ID → 預設模型；同一張圖依內容雜湊只看一次。
 const imageModelId = process.env.IMAGE_MODEL_ID || process.env.LEARNING_MODEL_ID;
-const describer = createImageDescriber(imageModelId ? createAgentModel(process.env, { modelId: imageModelId }) : createAgentModel(process.env), store);
+const describer = createImageDescriber(imageModelId ? createAgentModel(process.env, { modelId: imageModelId }) : createAgentModel(process.env), store, "learning");
 const imageLoader = withDataUrls();
 let done = 0;
 let next = 0;

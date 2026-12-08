@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it } from "vitest";
 import { KnowledgeLearner, SupportAgent, TicketCoordinator, createImageDescriber, dataUrlPart, discordImageLoader, isAllowedImageUrl,
-  type ImageDescriber, type ImageLoader, type StaffChannel, type TicketDelivery } from "@support-ai-agent/agent";
+  scrubSecrets, type ImageDescriber, type ImageLoader, type StaffChannel, type TicketDelivery } from "@support-ai-agent/agent";
 import { AgentStore, type TicketRecord } from "@support-ai-agent/store";
 import { historyFromTranscript } from "../lib/history-ingest.js";
 import { parseTranscriptHtml } from "../lib/transcript-html.js";
@@ -98,16 +98,36 @@ describe("圖片先寫成文字說明", () => {
     expect(store.getMessage("s1")).toMatchObject({ role: "staff", imageNotes: ["說明 s.png"] });
   });
 
-  it("看圖說明去除個資並依圖片內容快取", async () => {
+  const noteCall = { content: [{ type: "text" as const, text: "**錯誤**：帳單 #7855 未付款，聯絡 user@example.com，MTR 第 3 跳 203.0.113.9 掉包 40%，卡號 4111 1111 1111 1111，金鑰 ptlc_abcdefghijklmnopqrstuvwx" }],
+    finishReason: { unified: "stop" as const, raw: "stop" }, usage, warnings: [] };
+  const image = { data: new Uint8Array([9, 9, 9]), mediaType: "image/png" };
+
+  it("學習用的說明去除所有個資，並依用途、圖片與附帶訊息快取", async () => {
     const store = new AgentStore(":memory:");
-    const call = { content: [{ type: "text" as const, text: "**錯誤**：帳單 #7855 未付款，聯絡 user@example.com" }], finishReason: { unified: "stop" as const, raw: "stop" }, usage, warnings: [] };
-    const model = new MockLanguageModelV4({ doGenerate: [call] });
+    const model = new MockLanguageModelV4({ doGenerate: [noteCall, noteCall] });
     const real = createImageDescriber(model, store);
-    const image = { data: new Uint8Array([9, 9, 9]), mediaType: "image/png" };
     const note = await real.describe(image, "付款問題");
-    expect(note).not.toMatch(/7855|user@example\.com|\*\*/u);
+    expect(note).not.toMatch(/7855|user@example\.com|203\.0\.113\.9|4111|ptlc_|\*\*/u);
     expect(await real.describe(image, "付款問題")).toBe(note);
     expect(model.doGenerateCalls).toHaveLength(1);
+    await real.describe(image, "另一則訊息");
+    expect(model.doGenerateCalls).toHaveLength(2);
+  });
+
+  it("即時客服單的說明保留帳單編號、email 與 IP，只隱藏卡號與金鑰", async () => {
+    const model = new MockLanguageModelV4({ doGenerate: [noteCall] });
+    const note = await createImageDescriber(model, new AgentStore(":memory:"), "ticket").describe(image, "付款問題");
+    expect(note).toContain("#7855");
+    expect(note).toContain("user@example.com");
+    expect(note).toContain("203.0.113.9");
+    expect(note).toContain("[已隱藏的卡號]");
+    expect(note).toContain("[已隱藏的金鑰]");
+    expect(note).not.toMatch(/4111|ptlc_/u);
+    expect(JSON.stringify(model.doGenerateCalls[0]?.prompt)).toContain("只隱藏機密");
+  });
+
+  it("卡號檢查碼不符的長數字（例如 Discord ID）不會被當成卡號", () => {
+    expect(scrubSecrets("服務 ID 123456789012345678")).toBe("服務 ID 123456789012345678");
   });
 });
 

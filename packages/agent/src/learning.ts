@@ -71,7 +71,25 @@ const PII_PATTERNS: readonly [RegExp, string][] = [
 
 /** 擷取後再次以規則去除個資，模型漏掉的也擋下。 */
 export function scrubPersonalData(text: string): string {
-  return PII_PATTERNS.reduce((value, [pattern, replacement]) => value.replace(pattern, replacement), text);
+  return scrubSecrets(PII_PATTERNS.reduce((value, [pattern, replacement]) => value.replace(pattern, replacement), text));
+}
+
+/** 只擋機密（即時客服單的看圖說明用；學習用的 scrubPersonalData 也會套用）：API 金鑰與通過卡號檢查碼（Luhn）的卡號。 */
+export function scrubSecrets(text: string): string {
+  return text
+    .replace(/\b(?:sk|ptlc|ptla|pk)_?[-_A-Za-z0-9]{16,}\b/gu, "[已隱藏的金鑰]")
+    .replace(/\b\d(?:[ -]?\d){12,18}\b/gu, match => luhn(match.replace(/\D/gu, "")) ? "[已隱藏的卡號]" : match);
+}
+
+function luhn(digits: string): boolean {
+  if (digits.length < 13 || digits.length > 19) return false;
+  let sum = 0;
+  for (let index = 0; index < digits.length; index++) {
+    let digit = Number(digits[digits.length - 1 - index]);
+    if (index % 2 === 1) { digit *= 2; if (digit > 9) digit -= 9; }
+    sum += digit;
+  }
+  return sum % 10 === 0;
 }
 
 /** 知識一律存純文字：去掉模型仍寫出的 Markdown 記號。 */

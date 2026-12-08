@@ -54,7 +54,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     return learner.save(userId === config.ownerUserId ? { ...extraction, sensitive: false } : extraction, "owner", null);
   });
   // 看圖說明：IMAGE_MODEL_ID → 學習用模型；同一張圖依內容雜湊只看一次。
-  const describer = createImageDescriber(env.IMAGE_MODEL_ID ? createAgentModel(env, { modelId: env.IMAGE_MODEL_ID }) : learningModel, store);
+  const describer = createImageDescriber(env.IMAGE_MODEL_ID ? createAgentModel(env, { modelId: env.IMAGE_MODEL_ID }) : learningModel, store, "ticket");
   const imageLoader = discordImageLoader();
   const coordinator = new TicketCoordinator({
     store, knowledge, learner, log,
