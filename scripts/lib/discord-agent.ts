@@ -427,7 +427,7 @@ export class DiscordAgentAdapter {
       return;
     }
     if (!await this.isStaff(message.author.id)) return;
-    this.#agent.staffMessage({ channelId: channel.id, messageId: message.id, authorId: message.author.id, content, createdAt: message.createdTimestamp });
+    this.#agent.staffMessage({ channelId: channel.id, messageId: message.id, authorId: message.author.id, content, createdAt: message.createdTimestamp, images });
   }
 
   // ── /ai 斜線指令 ──────────────────────────────────────────
@@ -545,7 +545,9 @@ export class DiscordAgentAdapter {
         }
         if (role) this.store.appendMessage({ id: message.id, channelId: channel.id, role, authorId: role === "agent" ? null : message.author.id,
           content: text.slice(0, 4_000) || "（傳了圖片）", createdAt: message.createdTimestamp, delivered: true,
-          ...(role === "customer" && attached.length ? { images: attached } : {}) });
+          ...(role !== "agent" && attached.length ? { images: attached } : {}) });
+        // 補登時的圖片網址是剛取得的，趁還沒過期寫成文字說明。
+        if (role && role !== "agent" && attached.length) void this.#agent.noteImages(channel.id, message.id);
       }
       // 歷史中真人客服已經回覆過：維持真人接手，避免 AI 插話。
       if (messages.some(message => staffCache.get(message.author.id))) this.store.updateTicket(channel.id, { state: "HUMAN" });

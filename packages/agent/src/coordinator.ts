@@ -70,6 +70,8 @@ export interface CoordinatorDependencies {
   readonly greeting?: (ticket: TicketRecord, displayName?: string) => Promise<string | null>;
   /** 客戶連續訊息的靜默合併時間。 */
   readonly quietMs?: number;
+  /** 把圖片寫成文字說明（看圖模型）；未提供時圖片只標示存在。 */
+  readonly describeImages?: (urls: readonly string[], context: string, signal?: AbortSignal) => Promise<(string | null)[]>;
   readonly log?: (event: Record<string, unknown>) => void;
 }
 
@@ -164,15 +166,32 @@ export class TicketCoordinator {
   customerMessage(message: { channelId: string; messageId: string; authorId: string; content: string; createdAt?: number; images?: readonly string[] }): boolean {
     const ticket = this.deps.store.getTicket(message.channelId);
     if (!ticket || ticket.customerId !== message.authorId || ticket.state === "CLOSED") return false;
-    const images = (message.images ?? []).slice(0, 8);
+    const images = message.images ?? [];
     const content = message.content.trim().slice(0, 4_000) || (images.length ? "（客戶傳了圖片）" : "");
     if (!content) return false;
     const added = this.deps.store.appendMessage({ id: message.messageId, channelId: message.channelId, role: "customer",
       authorId: message.authorId, content, delivered: true, ...(message.createdAt ? { createdAt: message.createdAt } : {}),
       ...(images.length ? { images } : {}) });
+    if (added && images.length) void this.noteImages(message.channelId, message.messageId);
     if (!added || !ACTIVE_STATES.has(ticket.state)) return added;
     this.#schedule(message.channelId);
     return true;
+  }
+
+  /**
+   * 訊息一進來就把圖片寫成文字說明並存下（Discord 圖片網址約一天後過期，之後就看不到了）。
+   * 排在同一張單的佇列裡，所以這張單接下來的回覆一定看得到說明。
+   */
+  noteImages(channelId: string, messageId: string): Promise<void> {
+    const describe = this.deps.describeImages;
+    if (!describe) return Promise.resolve();
+    return this.#enqueue(channelId, async () => {
+      const message = this.deps.store.getMessage(messageId);
+      if (!message?.images?.length || message.imageNotes) return;
+      const notes = await describe(message.images, message.content, AbortSignal.timeout(180_000));
+      this.deps.store.setImageNotes(messageId, notes);
+      this.#log({ event: "image_notes", channelId, images: notes.length, described: notes.filter(Boolean).length });
+    });
   }
 
   #schedule(channelId: string): void {
@@ -185,11 +204,14 @@ export class TicketCoordinator {
   }
 
   /** 真人客服在客服單發言：代理讓出，直到客服交還。 */
-  staffMessage(message: { channelId: string; messageId: string; authorId: string; content: string; createdAt?: number }): void {
+  staffMessage(message: { channelId: string; messageId: string; authorId: string; content: string; createdAt?: number; images?: readonly string[] }): void {
     const ticket = this.deps.store.getTicket(message.channelId);
     if (!ticket || ticket.state === "CLOSED") return;
-    this.deps.store.appendMessage({ id: message.messageId, channelId: message.channelId, role: "staff", authorId: message.authorId,
-      content: message.content.trim().slice(0, 4_000), delivered: true, ...(message.createdAt ? { createdAt: message.createdAt } : {}) });
+    const images = message.images ?? [];
+    const added = this.deps.store.appendMessage({ id: message.messageId, channelId: message.channelId, role: "staff", authorId: message.authorId,
+      content: message.content.trim().slice(0, 4_000) || (images.length ? "（客服傳了圖片）" : ""), delivered: true,
+      ...(message.createdAt ? { createdAt: message.createdAt } : {}), ...(images.length ? { images } : {}) });
+    if (added && images.length) void this.noteImages(message.channelId, message.messageId);
     clearTimeout(this.#timers.get(message.channelId));
     this.#timers.delete(message.channelId);
     if (ticket.state !== "HUMAN") {

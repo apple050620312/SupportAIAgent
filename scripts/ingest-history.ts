@@ -4,7 +4,7 @@
  * 用法：
  *   pnpm ingest:history --transcripts transcripts [--dry-run]       # Discord HTML 匯出資料夾
  *   pnpm ingest:history --history categorised.jsonl [--dry-run]     # JSONL 紀錄
- * 客服單附的圖片會一起交給模型（--no-images 關閉）；開單訊息的服務與分類會標成知識的適用範圍。
+ * 客服單附的圖片先由看圖模型寫成文字說明再交給學習模型（不限張數，依內容快取於資料庫；--no-images 關閉）；開單訊息的服務與分類會標成知識的適用範圍。
  * 選項：--holdout-only（只建立保留測試集，不學習）、--holdout N（預設 200）、--golden <golden_set.json>、--limit N、--staff-ids id,id、
  *       --min-staff-tickets N、--exclude-window 2026-08-01:2026-11-30
  *
@@ -16,7 +16,7 @@ import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { KnowledgeLearner, createAgentModel, scrubPersonalData, type Embedder } from "@support-ai-agent/agent";
+import { KnowledgeLearner, createAgentModel, createImageDescriber, describeImages, scrubPersonalData, withDataUrls, type Embedder } from "@support-ai-agent/agent";
 import { AgentStore } from "@support-ai-agent/store";
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
 import { goldenExclusion, grams, historyFromTranscript, matchGolden, parseHistoryLine, selectHoldout, type GoldenExclusion, type HistoryTicket } from "./lib/history-ingest.js";
@@ -125,7 +125,11 @@ if (process.env.EMBEDDING_PROVIDER === "openai" && process.env.OPENAI_API_KEY) {
 const model = createAgentModel(process.env, process.env.LEARNING_MODEL_ID ? { modelId: process.env.LEARNING_MODEL_ID } : {});
 const learner = new KnowledgeLearner({ store, model, ...(embedder ? { embedder } : {}) });
 
-const counts = { learned: 0, pending: 0, skipped: 0, failed: 0 };
+const counts = { learned: 0, pending: 0, skipped: 0, failed: 0, images: 0 };
+// 看圖說明：IMAGE_MODEL_ID → LEARNING_MODEL_ID → 預設模型；同一張圖依內容雜湊只看一次。
+const imageModelId = process.env.IMAGE_MODEL_ID || process.env.LEARNING_MODEL_ID;
+const describer = createImageDescriber(imageModelId ? createAgentModel(process.env, { modelId: imageModelId }) : createAgentModel(process.env), store);
+const imageLoader = withDataUrls();
 let done = 0;
 let next = 0;
 // 同時送出的請求數（--concurrency 或 AGENT_CONCURRENCY，預設 5）；每張客服單的來源不同，並行寫入不會衝突。
@@ -135,17 +139,24 @@ await Promise.all(Array.from({ length: concurrency }, async () => {
     const ticket = candidates[next++];
     if (!ticket) break;
     // 失敗時重試幾次：供應商偶爾會有暫時性錯誤。
-    // 處理到這張時才帶圖重新解析（全部一起帶圖解析太耗記憶體），讓模型看得到截圖。
+    if (store.hasKnowledgeSource("history", ticket.id)) { counts.skipped++; done++; continue; }
+    // 處理到這張時才帶圖重新解析（全部一起帶圖解析太耗記憶體），每張圖先由看圖模型寫成文字說明（不限張數，依內容快取）。
     let full: HistoryTicket = ticket;
-    if (args.transcripts && !args["no-images"]) {
+    if (args.transcripts && !args["no-images"] && staffIds) {
       const source = await readFile(join(resolve(args.transcripts), `${ticket.id}.html`), "utf8").catch(() => null);
       const parsed = source ? parseTranscriptHtml(ticket.id, source, { images: true }) : null;
-      full = (parsed && staffIds ? historyFromTranscript(parsed, staffIds) : null) ?? ticket;
+      const withImages = parsed ? historyFromTranscript(parsed, staffIds) : null;
+      if (parsed && withImages?.images?.length) {
+        const context = `客服單分類：${parsed.category ?? "未知"}；服務：${parsed.service ?? "未知"}`;
+        const notes = await describeImages(withImages.images, context, imageLoader, describer);
+        counts.images += notes.length;
+        full = historyFromTranscript(parsed, staffIds, notes) ?? ticket;
+      } else if (withImages) full = withImages;
     }
     let entry = undefined;
     for (let attempt = 0; attempt < 3 && entry === undefined; attempt++) {
       entry = await learner.fromHistoricalTicket(full.id, full.category, scrubPersonalData(full.text), AbortSignal.timeout(180_000), full.createdAt,
-        full.images ?? [], full.service ?? null).catch(() => undefined);
+        full.service ?? null).catch(() => undefined);
     }
     if (entry === undefined) counts.failed++;
     else if (entry === null) counts.skipped++;
@@ -153,7 +164,7 @@ await Promise.all(Array.from({ length: concurrency }, async () => {
     else counts.pending++;
     done++;
     if (done % 10 === 0 || done === candidates.length) {
-      console.log(`${done}/${candidates.length}：生效 ${counts.learned}、待擁有者批准 ${counts.pending}、略過 ${counts.skipped}、失敗 ${counts.failed}`);
+      console.log(`${done}/${candidates.length}：生效 ${counts.learned}、待擁有者批准 ${counts.pending}、略過 ${counts.skipped}、失敗 ${counts.failed}；看過圖片 ${counts.images} 張`);
     }
   }
 }));

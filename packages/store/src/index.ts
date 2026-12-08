@@ -47,6 +47,8 @@ export interface TranscriptMessage {
   readonly delivered: boolean;
   /** 訊息附的圖片網址（只接受 Discord CDN，由代理在處理時下載）。 */
   readonly images?: readonly string[];
+  /** 每張圖片由看圖模型寫成的文字說明（與 images 同順序；無法辨識的是 null）。 */
+  readonly imageNotes?: readonly (string | null)[];
 }
 
 export type RelayStatus = "open" | "answered" | "cancelled";
@@ -166,8 +168,9 @@ CREATE TABLE IF NOT EXISTS tickets (
 );
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, role TEXT NOT NULL, author_id TEXT,
-  content TEXT NOT NULL, created_at INTEGER NOT NULL, delivered INTEGER NOT NULL, images TEXT
+  content TEXT NOT NULL, created_at INTEGER NOT NULL, delivered INTEGER NOT NULL, images TEXT, image_notes TEXT
 );
+CREATE TABLE IF NOT EXISTS image_notes (hash TEXT PRIMARY KEY, note TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS messages_channel ON messages(channel_id, created_at);
 CREATE TABLE IF NOT EXISTS relays (
   id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, question TEXT NOT NULL, context TEXT NOT NULL,
@@ -226,7 +229,8 @@ function messageFrom(row: Row): TranscriptMessage {
     id: str(row, "id"), channelId: str(row, "channel_id"), role: str(row, "role") as TranscriptRole,
     authorId: optStr(row, "author_id"), content: str(row, "content"), createdAt: num(row, "created_at"),
     delivered: num(row, "delivered") === 1,
-    ...(typeof row.images === "string" ? { images: JSON.parse(row.images) as string[] } : {})
+    ...(typeof row.images === "string" ? { images: JSON.parse(row.images) as string[] } : {}),
+    ...(typeof row.image_notes === "string" ? { imageNotes: JSON.parse(row.image_notes) as (string | null)[] } : {})
   };
 }
 function relayFrom(row: Row): RelayRecord {
@@ -299,6 +303,7 @@ export class AgentStore {
     const ticketColumns = (this.#db.prepare("PRAGMA table_info(tickets)").all() as { name: string }[]).map(column => column.name);
     if (!ticketColumns.includes("permission_mode")) this.#db.exec("ALTER TABLE tickets ADD COLUMN permission_mode TEXT");
     if (!messageColumns.includes("images")) this.#db.exec("ALTER TABLE messages ADD COLUMN images TEXT");
+    if (!messageColumns.includes("image_notes")) this.#db.exec("ALTER TABLE messages ADD COLUMN image_notes TEXT");
     const knowledgeColumns = (this.#db.prepare("PRAGMA table_info(knowledge)").all() as { name: string }[]).map(column => column.name);
     const relayColumns = (this.#db.prepare("PRAGMA table_info(relays)").all() as { name: string }[]).map(column => column.name);
     if (!relayColumns.includes("urgent")) {
@@ -370,10 +375,31 @@ export class AgentStore {
 
   /** 依 Discord 訊息 ID 去重；重複加入回傳 false。 */
   appendMessage(message: Omit<TranscriptMessage, "createdAt"> & { createdAt?: number }): boolean {
-    const result = this.#db.prepare(`INSERT OR IGNORE INTO messages (id, channel_id, role, author_id, content, created_at, delivered, images)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(message.id, message.channelId, message.role, message.authorId, message.content,
-      message.createdAt ?? this.#now(), message.delivered ? 1 : 0, message.images?.length ? JSON.stringify(message.images) : null);
+    const result = this.#db.prepare(`INSERT OR IGNORE INTO messages (id, channel_id, role, author_id, content, created_at, delivered, images, image_notes)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(message.id, message.channelId, message.role, message.authorId, message.content,
+      message.createdAt ?? this.#now(), message.delivered ? 1 : 0, message.images?.length ? JSON.stringify(message.images) : null,
+      message.imageNotes?.length ? JSON.stringify(message.imageNotes) : null);
     return result.changes > 0;
+  }
+
+  /** 存下訊息圖片的文字說明。 */
+  setImageNotes(messageId: string, notes: readonly (string | null)[]): void {
+    this.#db.prepare("UPDATE messages SET image_notes = ? WHERE id = ?").run(JSON.stringify(notes), messageId);
+  }
+
+  getMessage(id: string): TranscriptMessage | null {
+    const row = this.#db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as Row | undefined;
+    return row ? messageFrom(row) : null;
+  }
+
+  /** 看圖說明快取（依圖片雜湊）。 */
+  getImageNote(hash: string): string | null {
+    const row = this.#db.prepare("SELECT note FROM image_notes WHERE hash = ?").get(hash) as { note: string } | undefined;
+    return row?.note ?? null;
+  }
+
+  putImageNote(hash: string, note: string): void {
+    this.#db.prepare("INSERT OR REPLACE INTO image_notes (hash, note, created_at) VALUES (?, ?, ?)").run(hash, note, this.#now());
   }
 
   hasMessage(id: string): boolean {

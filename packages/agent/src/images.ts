@@ -1,7 +1,5 @@
 import type { FilePart } from "ai";
 
-/** 一輪最多給模型看的圖片數（取最近的）。 */
-export const MAX_TURN_IMAGES = 4;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 /** 只下載 Discord 附件網址，避免模型或客戶讓伺服器去抓任意網址（SSRF）。 */

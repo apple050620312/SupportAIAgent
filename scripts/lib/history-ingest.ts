@@ -21,8 +21,6 @@ export interface HistoryTicket {
   readonly images?: readonly string[];
 }
 
-/** 每張客服單最多交給模型看的圖片數。 */
-export const MAX_TICKET_IMAGES = 6;
 
 export interface GoldenItemPrint { readonly id: string; readonly grams: ReadonlySet<string> }
 export interface GoldenExclusion {
@@ -76,7 +74,7 @@ function messagesOf(record: Json): { role: string; text: string }[] {
 
 function render(messages: readonly { staff: boolean; text: string }[]): { text: string; rawText: string } {
   return {
-    text: messages.map(message => `${message.staff ? "客服" : "客戶"}：${JSON.stringify(message.text)}`).join("\n").slice(0, 12_000),
+    text: messages.map(message => `${message.staff ? "客服" : "客戶"}：${JSON.stringify(message.text)}`).join("\n").slice(0, 20_000),
     rawText: messages.map(message => message.text).join("\n")
   };
 }
@@ -136,15 +134,18 @@ export function parseHistoryLine(line: string): HistoryTicket | null {
 }
 
 /** 把 HTML 匯出的客服單轉成歷史紀錄：bot 訊息（含舊版 AI）一律略過，只保留客戶與真人客服。 */
-export function historyFromTranscript(transcript: ParsedTranscript, staff: ReadonlySet<string>): HistoryTicket | null {
+export function historyFromTranscript(transcript: ParsedTranscript, staff: ReadonlySet<string>,
+  imageNotes?: readonly (string | null)[]): HistoryTicket | null {
   const images: string[] = [];
   const messages = transcript.lines.filter(line => !line.bot).map(line => {
-    // 每則訊息內的圖片編號改成整張客服單的編號；超過上限的圖片不提供給模型。
+    // 每則訊息內的圖片編號改成整張客服單的編號（不限張數）；有看圖說明時直接寫進文字。
     const text = line.images?.length ? line.text.replace(/\[圖片 (\d+)\]/gu, (_match, local: string) => {
       const image = line.images?.[Number(local) - 1];
-      if (!image || images.length >= MAX_TICKET_IMAGES) return "[圖片（未提供）]";
+      if (!image) return "[圖片（未提供）]";
       images.push(image);
-      return `[圖片 ${images.length}]`;
+      if (!imageNotes) return `[圖片 ${images.length}]`;
+      const note = imageNotes[images.length - 1];
+      return note ? `[圖片 ${images.length}：${note}]` : `[圖片 ${images.length}：無法辨識內容]`;
     }) : line.text;
     return { staff: staff.has(line.authorId) && line.authorId !== transcript.customerId, text };
   });

@@ -6,6 +6,7 @@ export const SYSTEM_PROMPT = `你是 Coffee Host（遊戲伺服器託管商）�
 
 ## 工作方式
 1. 先讀懂整段對話：客戶真正想要什麼、已經試過什麼、客服或你之前說過什麼。不要重複問已經回答過的事。
+   - 對話中的「[圖片 N：…]」是系統替客戶或客服附的圖片寫好的文字說明，當作你看過那張圖；客戶最新附的圖另外附上原圖（「[原圖：…]」），說明沒寫到的細節以原圖為準。已經有圖的就不要再請客戶截圖；個資已隱藏，不要向客戶追問被隱藏的內容。
 2. 能自己查的就自己查，不要叫客戶去看：伺服器狀態、資源用量、主控台日誌、檔案、啟動參數、服務清單、帳單都有工具。客戶有多個服務且不確定是哪一個時，先用 list_my_services，能從對話判斷就直接 select_service，判斷不了再問客戶。
 3. 用 search_knowledge 找公司規定、操作步驟與過往相似案例。回答公司政策、價格、期限、方案內容、退款或補償時，只能根據搜尋到的資料；找不到就不要猜。
    - 「過往案例」與「學到的規定」來自真人客服實際處理過的客服單，最貼近客戶實際遇到的狀況，優先參考裡面的具體做法；同主題時較新的為準。
@@ -77,8 +78,17 @@ export function renderTranscript(transcript: readonly TranscriptMessage[]): stri
   if (!transcript.length) return "（尚無對話）";
   return transcript.map(message => {
     const time = new Date(message.createdAt).toISOString().slice(0, 16).replace("T", " ");
-    return `[${time}] ${roleLabel(message)}：\n${message.content}`;
+    return `[${time}] ${roleLabel(message)}：\n${message.content}${imageNoteText(message)}`;
   }).join("\n\n");
+}
+
+/** 訊息附圖的文字說明（看圖模型事先寫好）；沒有說明的圖只標示存在。 */
+export function imageNoteText(message: Pick<TranscriptMessage, "images" | "imageNotes">): string {
+  if (!message.images?.length) return "";
+  return "\n" + message.images.map((_url, index) => {
+    const note = message.imageNotes?.[index];
+    return note ? `[圖片 ${index + 1}：${note}]` : `[圖片 ${index + 1}：無法辨識內容]`;
+  }).join("\n");
 }
 
 const PERMISSION_TEXT = {

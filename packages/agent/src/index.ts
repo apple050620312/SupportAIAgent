@@ -5,10 +5,11 @@ export { CombinedRetriever, LearnedKnowledgeRetriever, cosine, knowledgeText, le
 export { TicketCoordinator, permissionLabel, type ActionActor, type ActionExecutor, type CoordinatorDependencies, type Learner, type StaffChannel, type TicketDelivery } from "./coordinator.js";
 export { KnowledgeLearner, scrubPersonalData, type KnowledgeLearnerOptions } from "./learning.js";
 export { createGroundingChecker } from "./grounding.js";
-export { MAX_TURN_IMAGES, dataUrlPart, discordImageLoader, isAllowedImageUrl, type ImageLoader, type LoadedImage } from "./images.js";
+export { dataUrlPart, discordImageLoader, isAllowedImageUrl, type ImageLoader, type LoadedImage } from "./images.js";
 export { createAgentModel, liveProvider, reasoningMiddleware, resolveModelConfig } from "./model.js";
 export { ACTIONS, ACTION_KINDS, actionLabel, actionSpec, isActionKind, isStaffAction, type ActionSpec, type ServerActionKind } from "./actions.js";
 export { createActionReviewer, type ActionReviewer, type ActionReviewInput } from "./reviewer.js";
 export { NEAR_SIMILARITY, createKnowledgeJudge, isStaleSensitive, nearestKnowledge, proposeRetire, reconcileNewKnowledge, similarity,
   type HygieneOutcome, type KnowledgeJudge, type KnowledgeRelation, type KnowledgeVerdict } from "./hygiene.js";
 export * from "./service-scope.js";
+export * from "./image-notes.js";

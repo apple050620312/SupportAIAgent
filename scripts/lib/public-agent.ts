@@ -1,6 +1,6 @@
 import { ChannelType, Events, type Client, type Message, type TextChannel } from "discord.js";
 import type { LanguageModel } from "ai";
-import { SupportAgent, createGroundingChecker, discordImageLoader, type KnowledgeRetriever, type Learner } from "@support-ai-agent/agent";
+import { SupportAgent, createGroundingChecker, discordImageLoader, type KnowledgeRetriever, type Learner, type ImageDescriber } from "@support-ai-agent/agent";
 import { isCanonicalDiscordSnowflake } from "@support-ai-agent/contracts";
 import type { AgentStore, TicketRecord, TranscriptMessage } from "@support-ai-agent/store";
 import type { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
@@ -32,6 +32,8 @@ interface PublicDependencies {
   adapter: DiscordAgentAdapter;
   log: (event: Record<string, unknown>) => void;
   learner?: Learner;
+  /** 看圖說明（提問者附的圖片先寫成文字）。 */
+  describer?: ImageDescriber;
   random?: () => number;
 }
 
@@ -46,7 +48,8 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
     else deps.log({ event: "public_channel_unavailable", channelId: id });
   }
   if (!channels.size) return undefined;
-  const agent = new SupportAgent({ model: deps.model, grounding: createGroundingChecker(deps.model), maxSteps: 8, timeoutMs: 90_000, images: discordImageLoader() });
+  const agent = new SupportAgent({ model: deps.model, grounding: createGroundingChecker(deps.model), maxSteps: 8, timeoutMs: 90_000, images: discordImageLoader(),
+    ...(deps.describer ? { describer: deps.describer } : {}) });
   const lastCasual = new Map<string, number>();
   const busy = new Set<string>();
   const random = deps.random ?? Math.random;

@@ -1,6 +1,7 @@
 import { jsonSchema, stepCountIs, tool, ToolLoopAgent, type FilePart, type LanguageModel, type TextPart, type ToolSet } from "ai";
-import { MAX_TURN_IMAGES, type ImageLoader } from "./images.js";
-import { buildTurnPrompt, SYSTEM_PROMPT } from "./prompt.js";
+import type { ImageLoader } from "./images.js";
+import { describeImages, withDataUrls, type ImageDescriber } from "./image-notes.js";
+import { buildTurnPrompt, renderTranscript, SYSTEM_PROMPT } from "./prompt.js";
 import { scopeOfTicket } from "./service-scope.js";
 import { ACTION_KINDS, ACTIONS, isActionKind, type ServerActionKind } from "./actions.js";
 import type {
@@ -23,11 +24,13 @@ export interface AgentOptions {
   readonly maxSteps?: number;
   readonly timeoutMs?: number;
   readonly now?: () => Date;
-  /** 讀取客戶附的圖片；未提供時代理看不到圖片（只知道有附圖）。 */
+  /** 讀取附圖（data URL 一律可讀）；未提供時代理看不到原圖。 */
   readonly images?: ImageLoader;
+  /** 替還沒有文字說明的圖片補寫說明。 */
+  readonly describer?: ImageDescriber;
 }
 
-/** 交給模型的圖片與對應的逐字稿（附圖位置標上編號）。 */
+/** 補上圖片說明的逐字稿，以及要附給模型的原圖。 */
 interface TurnImages { readonly transcript: AgentTurnInput["transcript"]; readonly parts: readonly (TextPart | FilePart)[] }
 
 /** request_server_action 的操作清單說明。 */
@@ -62,7 +65,7 @@ export class SupportAgent {
     const images = await this.#loadImages(input, signal);
     let first = await this.#attempt(input, signal, passages, undefined, images);
     let rewrites = 0;
-    const transcriptText = input.transcript.map(message => `${message.role}: ${message.content}`).join("\n");
+    const transcriptText = renderTranscript(images.transcript);
     if (first.decision.type === "reply" && this.options.grounding && POLICY_CLAIM.test(first.decision.text)) {
       const check = await this.options.grounding({ reply: first.decision.text, passages: [...passages.values()], transcript: transcriptText, signal })
         .catch(() => ({ supported: false, issue: "無法驗證這段說法的依據" }));
@@ -82,24 +85,33 @@ export class SupportAgent {
     return { decision: first.decision, toolCalls: first.toolCalls, passages: [...passages.values()], rewrites };
   }
 
-  /** 下載最近幾則客戶訊息附的圖片，並在逐字稿標上「[附圖 N]」讓模型對得上。 */
+  /**
+   * 圖片一律用看圖模型事先寫好的文字說明（逐字稿裡的「[圖片 N：…]」），不限張數；還沒有說明的當場補寫。
+   * 另外附上客戶最新一批訊息的原圖，讓模型需要時能看細節。
+   */
   async #loadImages(input: AgentTurnInput, signal: AbortSignal): Promise<TurnImages> {
-    const wanted = input.transcript.flatMap(message => message.role === "customer" ? (message.images ?? []).map(url => ({ id: message.id, url })) : [])
-      .slice(-MAX_TURN_IMAGES);
-    const loader = this.options.images;
-    const loaded = loader ? await Promise.all(wanted.map(item => loader.load(item.url, signal))) : wanted.map(() => null);
-    const numbers = new Map<string, number>();
+    const loader = this.options.images || this.options.describer ? withDataUrls(this.options.images) : null;
+    const describer = this.options.describer;
+    const transcript = loader && describer
+      ? await Promise.all(input.transcript.map(async message => {
+        if (!message.images?.length || message.images.every((_url, index) => message.imageNotes?.[index])) return message;
+        const fresh = await describeImages(message.images, message.content, loader, describer, signal);
+        return { ...message, imageNotes: message.images.map((_url, index) => message.imageNotes?.[index] ?? fresh[index] ?? null) };
+      }))
+      : input.transcript;
+    // 最新一批：最後一則非客戶訊息之後的客戶訊息。
+    const lastOther = transcript.findLastIndex(message => message.role !== "customer");
+    const latest = transcript.slice(lastOther + 1).filter(message => message.images?.length);
     const parts: (TextPart | FilePart)[] = [];
-    wanted.forEach((item, index) => {
-      const image = loaded[index];
-      if (!image) return;
-      numbers.set(item.url, numbers.size + 1);
-      parts.push({ type: "text", text: `[附圖 ${numbers.size}]` }, { type: "file", mediaType: image.mediaType, data: image.data });
-    });
-    const transcript = input.transcript.map(message => message.images?.length
-      // 超過張數上限或下載失敗的圖片只標示存在。
-      ? { ...message, content: `${message.content}\n${message.images.map(url => numbers.has(url) ? `[附圖 ${numbers.get(url)}]` : "[附圖（未載入）]").join(" ")}` }
-      : message);
+    if (loader) {
+      for (const message of latest) {
+        const time = new Date(message.createdAt).toISOString().slice(0, 16).replace("T", " ");
+        const loaded = await Promise.all(message.images!.map(url => loader.load(url, signal).catch(() => null)));
+        loaded.forEach((image, index) => {
+          if (image) parts.push({ type: "text", text: `[原圖：${time} 客戶訊息的圖片 ${index + 1}]` }, { type: "file", mediaType: image.mediaType, data: image.data });
+        });
+      }
+    }
     return { transcript, parts };
   }
 

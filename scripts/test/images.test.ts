@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it } from "vitest";
-import { KnowledgeLearner, SupportAgent, dataUrlPart, discordImageLoader, isAllowedImageUrl, type ImageLoader } from "@support-ai-agent/agent";
+import { KnowledgeLearner, SupportAgent, TicketCoordinator, createImageDescriber, dataUrlPart, discordImageLoader, isAllowedImageUrl,
+  type ImageDescriber, type ImageLoader, type StaffChannel, type TicketDelivery } from "@support-ai-agent/agent";
 import { AgentStore, type TicketRecord } from "@support-ai-agent/store";
 import { historyFromTranscript } from "../lib/history-ingest.js";
 import { parseTranscriptHtml } from "../lib/transcript-html.js";
@@ -43,32 +44,70 @@ describe("圖片網址與下載", () => {
   });
 });
 
-describe("代理看得到客戶附的圖片", () => {
-  it("把最近的圖片交給模型，逐字稿標上附圖編號", async () => {
+describe("圖片先寫成文字說明", () => {
+  const ticket: TicketRecord = { channelId: "c", guildId: "g", customerId: "cust", categoryId: null, categoryLabel: null, state: "AI_ACTIVE",
+    revision: 0, mode: "test", serviceRef: null, serviceLabel: null, reviewThreadId: null, permissionMode: null, createdAt: 0, updatedAt: 0 };
+  const loader: ImageLoader = { load: url => Promise.resolve(url.endsWith("broken.png") ? null : { data: new Uint8Array([url.length % 250, 2, 3]), mediaType: "image/png" }) };
+  const describer: ImageDescriber = { describe: image => Promise.resolve(`主控台顯示 Port 被占用（${image.data[0]}）`) };
+
+  it("所有圖片都用文字說明（不限張數），只有客戶最新一批另附原圖", async () => {
     const model = new MockLanguageModelV4({ doGenerate: [replyCall] });
-    const loader: ImageLoader = { load: url => Promise.resolve(url.endsWith("broken.png") ? null : { data: new Uint8Array([1, 2, 3]), mediaType: "image/png" }) };
-    const agent = new SupportAgent({ model, images: loader });
-    const ticket: TicketRecord = { channelId: "c", guildId: "g", customerId: "cust", categoryId: null, categoryLabel: null, state: "AI_ACTIVE",
-      revision: 0, mode: "test", serviceRef: null, serviceLabel: null, reviewThreadId: null, permissionMode: null, createdAt: 0, updatedAt: 0 };
+    const agent = new SupportAgent({ model, images: loader, describer });
+    const older = Array.from({ length: 6 }, (_v, index) => `https://cdn.discordapp.com/old-${index}.png`);
     await agent.run({ ticket, tools: null, knowledge: { search: () => Promise.resolve([]) }, transcript: [
-      { id: "m1", channelId: "c", role: "customer", authorId: "cust", content: "開不起來", createdAt: 1, delivered: true,
-        images: ["https://cdn.discordapp.com/error.png", "https://cdn.discordapp.com/broken.png"] }
+      { id: "m1", channelId: "c", role: "customer", authorId: "cust", content: "開不起來", createdAt: 1, delivered: true, images: older,
+        imageNotes: older.map((_url, index) => `舊圖說明 ${index + 1}`) },
+      { id: "m2", channelId: "c", role: "staff", authorId: "staff", content: "照這樣設定", createdAt: 2, delivered: true, images: ["https://cdn.discordapp.com/staff.png"] },
+      { id: "m3", channelId: "c", role: "customer", authorId: "cust", content: "還是不行", createdAt: 3, delivered: true,
+        images: ["https://cdn.discordapp.com/new.png", "https://cdn.discordapp.com/broken.png"] }
     ] });
     const prompt = JSON.stringify(model.doGenerateCalls[0]?.prompt);
-    expect(prompt).toContain("[附圖 1]");
-    expect(prompt).toContain("[附圖（未載入）]");
+    expect(prompt).toContain("[圖片 6：舊圖說明 6]");
+    expect(prompt).toContain("照這樣設定\\n[圖片 1：主控台顯示 Port 被占用");
+    expect(prompt).toContain("[圖片 2：無法辨識內容]");
     expect(prompt.match(/"type":"file"/gu)).toHaveLength(1);
+    expect(prompt).toContain("[原圖：");
   });
 
-  it("沒有提供讀圖時，只標示有附圖", async () => {
+  it("沒有看圖工具時，只標示有圖片", async () => {
     const model = new MockLanguageModelV4({ doGenerate: [replyCall] });
-    const agent = new SupportAgent({ model });
-    const ticket = { channelId: "c", guildId: "g", customerId: "cust", categoryId: null, categoryLabel: null, state: "AI_ACTIVE" as const,
-      revision: 0, mode: "test" as const, serviceRef: null, serviceLabel: null, reviewThreadId: null, permissionMode: null, createdAt: 0, updatedAt: 0 };
-    await agent.run({ ticket, tools: null, knowledge: { search: () => Promise.resolve([]) }, transcript: [
+    await new SupportAgent({ model }).run({ ticket, tools: null, knowledge: { search: () => Promise.resolve([]) }, transcript: [
       { id: "m1", channelId: "c", role: "customer", authorId: "cust", content: "看圖", createdAt: 1, delivered: true, images: ["https://cdn.discordapp.com/a.png"] }
     ] });
-    expect(JSON.stringify(model.doGenerateCalls[0]?.prompt)).toContain("[附圖（未載入）]");
+    const prompt = JSON.stringify(model.doGenerateCalls[0]?.prompt);
+    expect(prompt).toContain("[圖片 1：無法辨識內容]");
+    expect(prompt).not.toContain('"type":"file"');
+  });
+
+  it("協調器收到客戶與客服的圖片就寫成說明並存下，回覆前一定已完成", async () => {
+    const store = new AgentStore(":memory:");
+    const model = new MockLanguageModelV4({ doGenerate: [replyCall] });
+    const described: string[] = [];
+    const coordinator = new TicketCoordinator({ store, agent: new SupportAgent({ model }), knowledge: { search: () => Promise.resolve([]) }, quietMs: 0,
+      delivery: { postPreview: () => Promise.resolve("p") } as unknown as TicketDelivery, staff: {} as StaffChannel,
+      tools: () => Promise.resolve({ tools: null }),
+      describeImages: async urls => { described.push(...urls); await new Promise(wake => setTimeout(wake, 20)); return urls.map(url => `說明 ${url.slice(-5)}`); } });
+    coordinator.openTicket({ channelId: "c", guildId: "g", customerId: "cust", categoryLabel: null, mode: "test", serviceRef: null });
+    coordinator.customerMessage({ channelId: "c", messageId: "m1", authorId: "cust", content: "", images: Array.from({ length: 10 }, (_v, i) => `https://cdn.discordapp.com/${i}.png`) });
+    await coordinator.idle();
+    expect(described).toHaveLength(10);
+    expect(store.getMessage("m1")?.imageNotes).toHaveLength(10);
+    expect(JSON.stringify(model.doGenerateCalls[0]?.prompt)).toContain("[圖片 10：說明 9.png]");
+    coordinator.staffMessage({ channelId: "c", messageId: "s1", authorId: "staff", content: "看這張", images: ["https://cdn.discordapp.com/s.png"] });
+    await coordinator.idle();
+    expect(store.getMessage("s1")).toMatchObject({ role: "staff", imageNotes: ["說明 s.png"] });
+  });
+
+  it("看圖說明去除個資並依圖片內容快取", async () => {
+    const store = new AgentStore(":memory:");
+    const call = { content: [{ type: "text" as const, text: "**錯誤**：帳單 #7855 未付款，聯絡 user@example.com" }], finishReason: { unified: "stop" as const, raw: "stop" }, usage, warnings: [] };
+    const model = new MockLanguageModelV4({ doGenerate: [call] });
+    const real = createImageDescriber(model, store);
+    const image = { data: new Uint8Array([9, 9, 9]), mediaType: "image/png" };
+    const note = await real.describe(image, "付款問題");
+    expect(note).not.toMatch(/7855|user@example\.com|\*\*/u);
+    expect(await real.describe(image, "付款問題")).toBe(note);
+    expect(model.doGenerateCalls).toHaveLength(1);
   });
 });
 
@@ -105,6 +144,9 @@ describe("歷史客服單的圖片", () => {
     expect(ticket.images).toHaveLength(2);
     expect(ticket.text).toContain("[圖片 1]");
     expect(ticket.text).toContain("設定改成這樣 [圖片 2]");
+    const noted = historyFromTranscript(parsed, new Set(["300000000000000003"]), ["錯誤畫面說明", null])!;
+    expect(noted.text).toContain("[圖片 1：錯誤畫面說明]");
+    expect(noted.text).toContain("[圖片 2：無法辨識內容]");
   });
 });
 
@@ -118,7 +160,7 @@ describe("看圖擷取：服務範圍與純文字", () => {
     let prompt = "";
     const model = new MockLanguageModelV4({ doGenerate: (options) => { prompt = JSON.stringify(options.prompt); return Promise.resolve(learnCall({})); } });
     const learner = new KnowledgeLearner({ store, model });
-    const entry = await learner.fromHistoricalTicket("transcript-1", "售後服務 - 伺服器問題", "客戶：…", undefined, null, [PNG], "臺灣｜Palworld 幻獸帕魯 - TW-PW-8G");
+    const entry = await learner.fromHistoricalTicket("transcript-1", "售後服務 - 伺服器問題", "客戶：… [圖片 1：設定檔畫面]", undefined, null, "臺灣｜Palworld 幻獸帕魯 - TW-PW-8G");
     expect(prompt).toContain("Palworld 幻獸帕魯");
     expect(entry).toMatchObject({ scopeKind: "Palworld", scopeLine: null });
     expect(entry!.body).not.toMatch(/##|\*\*|`/u);

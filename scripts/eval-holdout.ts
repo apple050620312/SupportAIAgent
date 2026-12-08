@@ -13,8 +13,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { generateText, Output } from "ai";
 import {
-  CombinedRetriever, LearnedKnowledgeRetriever, SupportAgent, createAgentModel, createGroundingChecker, scrubPersonalData, type Embedder, type KnowledgeRetriever
-} from "@support-ai-agent/agent";
+  CombinedRetriever, LearnedKnowledgeRetriever, SupportAgent, createAgentModel, createGroundingChecker, scrubPersonalData, type Embedder, type KnowledgeRetriever, createImageDescriber } from "@support-ai-agent/agent";
 import { AgentStore, type TicketRecord, type TranscriptMessage } from "@support-ai-agent/store";
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
 import { agentPaths } from "./lib/agent-setup.js";
@@ -96,7 +95,9 @@ const agentModel = createAgentModel(env);
 const agent = new SupportAgent({ model: agentModel, grounding: createGroundingChecker(agentModel), maxSteps: 12,
   // 模擬帳戶工具每次都要多呼叫一次模型，比正式環境慢，給較長時間。
   timeoutMs: 300_000,
-  ...(args["no-images"] ? {} : { images: dataUrlImageLoader() }) });
+  // 與正式環境一致：圖片先寫成文字說明（快取在資料庫），最新一批另附原圖。
+  ...(args["no-images"] ? {} : { images: dataUrlImageLoader(),
+    describer: createImageDescriber(env.IMAGE_MODEL_ID || env.LEARNING_MODEL_ID ? createAgentModel(env, { modelId: (env.IMAGE_MODEL_ID || env.LEARNING_MODEL_ID)! }) : agentModel, store) }) });
 // 評審預設用不同的模型，避免自己評自己。
 const judge = createAgentModel(env, { modelId: env.JUDGE_MODEL_ID || "gpt-6.1-sol" });
 const simulatorModel = env.SIMULATOR_MODEL_ID ? createAgentModel(env, { modelId: env.SIMULATOR_MODEL_ID }) : judge;

@@ -2,8 +2,7 @@ import { once } from "node:events";
 import { Client, Events, GatewayIntentBits, Partials } from "discord.js";
 import {
   CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createActionReviewer, createAgentModel, createKnowledgeJudge, createGroundingChecker, discordImageLoader,
-  type Embedder, type KnowledgeRetriever
-} from "@support-ai-agent/agent";
+  type Embedder, type KnowledgeRetriever, createImageDescriber, describeImages } from "@support-ai-agent/agent";
 import { AgentStore, type TicketRecord } from "@support-ai-agent/store";
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
 import { AgentSetupError, agentPaths, loadAgentDiscordConfig, prepareAgentProviders } from "./lib/agent-setup.js";
@@ -54,9 +53,13 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     // 擁有者親自教的內容直接生效；其他客服教的敏感內容仍待擁有者批准。
     return learner.save(userId === config.ownerUserId ? { ...extraction, sensitive: false } : extraction, "owner", null);
   });
+  // 看圖說明：IMAGE_MODEL_ID → 學習用模型；同一張圖依內容雜湊只看一次。
+  const describer = createImageDescriber(env.IMAGE_MODEL_ID ? createAgentModel(env, { modelId: env.IMAGE_MODEL_ID }) : learningModel, store);
+  const imageLoader = discordImageLoader();
   const coordinator = new TicketCoordinator({
     store, knowledge, learner, log,
-    agent: new SupportAgent({ model, grounding: createGroundingChecker(learningModel), images: discordImageLoader() }),
+    agent: new SupportAgent({ model, grounding: createGroundingChecker(learningModel), images: imageLoader, describer }),
+    describeImages: (urls, context, signal) => describeImages(urls, context, imageLoader, describer, signal),
     delivery: adapter.delivery(),
     staff: adapter.staffChannel(),
     ...(allowWrites ? { executor: coreActionExecutor(support) } : {}),
@@ -90,7 +93,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     coordinator.remindStaleQuestions().catch(error => log({ event: "remind_failed", error: error instanceof Error ? error.message : String(error) }));
   }, 60_000);
   reminder.unref();
-  const publicAgent = await attachPublicAgent(client, env, { store, model, knowledge, support, adapter, log, learner })
+  const publicAgent = await attachPublicAgent(client, env, { store, model, knowledge, support, adapter, log, learner, describer })
     .catch(error => { log({ event: "public_agent_failed", error: error instanceof Error ? error.message : String(error) }); return undefined; });
 
   return async () => {
