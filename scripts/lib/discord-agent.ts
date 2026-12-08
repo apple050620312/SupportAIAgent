@@ -620,7 +620,10 @@ export class DiscordAgentAdapter {
     };
     const transition = transitions[verb];
     if (!transition) return;
-    const entry = this.store.decideKnowledge(id, transition[0], transition[1], interaction.user.id);
+    // 批准與拒絕走審核流程：新版本批准時會一併下架舊版。
+    const entry = verb === "approve" || verb === "reject"
+      ? this.store.reviewKnowledge(id, verb, interaction.user.id)
+      : this.store.decideKnowledge(id, transition[0], transition[1], interaction.user.id);
     if (!entry) return this.#ephemeral(interaction, "這筆知識的狀態已經改變。");
     if (transition[1] === "revoked") this.store.logEvent("knowledge_revoked", null, { knowledgeId: id });
     // 只改這筆知識的按鈕（清單訊息裡其他條目不動），換成新狀態對應的按鈕。

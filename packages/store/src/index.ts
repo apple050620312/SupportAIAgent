@@ -89,6 +89,10 @@ export interface KnowledgeEntry {
   readonly createdAt: number;
   readonly decidedAt: number | null;
   readonly decidedBy: string | null;
+  /** 這筆是另一筆知識的新版本（例如看圖重新擷取）；批准時舊版下架。 */
+  readonly replaces: string | null;
+  /** 這筆只是「建議下架 replaces 指的舊知識」，本身沒有可學內容。 */
+  readonly retire: boolean;
 }
 
 export type FeedbackRating = "good" | "bad";
@@ -149,7 +153,8 @@ CREATE TABLE IF NOT EXISTS actions (
 CREATE TABLE IF NOT EXISTS knowledge (
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, tags TEXT NOT NULL,
   source TEXT NOT NULL, source_ref TEXT, sensitive INTEGER NOT NULL, status TEXT NOT NULL,
-  embedding TEXT, notify_message_id TEXT, created_at INTEGER NOT NULL, decided_at INTEGER, decided_by TEXT
+  embedding TEXT, notify_message_id TEXT, created_at INTEGER NOT NULL, decided_at INTEGER, decided_by TEXT,
+  replaces TEXT, retire INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS knowledge_status ON knowledge(status);
 CREATE UNIQUE INDEX IF NOT EXISTS knowledge_source_ref ON knowledge(source, source_ref) WHERE source_ref IS NOT NULL;
@@ -213,7 +218,8 @@ function knowledgeFrom(row: Row): KnowledgeEntry {
     tags: JSON.parse(str(row, "tags")) as string[], source: str(row, "source") as KnowledgeSource, sourceRef: optStr(row, "source_ref"),
     sensitive: num(row, "sensitive") === 1, status: str(row, "status") as KnowledgeStatus,
     embedding: embedding ? JSON.parse(embedding) as number[] : null, notifyMessageId: optStr(row, "notify_message_id"),
-    createdAt: num(row, "created_at"), decidedAt: optNum(row, "decided_at"), decidedBy: optStr(row, "decided_by")
+    createdAt: num(row, "created_at"), decidedAt: optNum(row, "decided_at"), decidedBy: optStr(row, "decided_by"),
+    replaces: optStr(row, "replaces"), retire: num(row, "retire") === 1
   };
 }
 function feedbackFrom(row: Row): FeedbackRecord {
@@ -233,6 +239,10 @@ export interface NewKnowledge {
   sourceRef?: string | null; sensitive: boolean; embedding?: readonly number[] | null;
   /** 知識實際發生的時間（例如歷史客服單的日期）；預設為寫入時間。 */
   createdAt?: number;
+  /** 一律交給擁有者審核，不論是否敏感。 */
+  review?: boolean;
+  replaces?: string | null;
+  retire?: boolean;
 }
 
 /** 代理的持久狀態（ADR 0009）。所有方法同步執行，單一程序內天然序列化。 */
@@ -248,6 +258,8 @@ export class AgentStore {
     // 既有資料庫補上後來新增的欄位。
     const messageColumns = (this.#db.prepare("PRAGMA table_info(messages)").all() as { name: string }[]).map(column => column.name);
     if (!messageColumns.includes("images")) this.#db.exec("ALTER TABLE messages ADD COLUMN images TEXT");
+    const knowledgeColumns = (this.#db.prepare("PRAGMA table_info(knowledge)").all() as { name: string }[]).map(column => column.name);
+    if (!knowledgeColumns.includes("replaces")) this.#db.exec("ALTER TABLE knowledge ADD COLUMN replaces TEXT; ALTER TABLE knowledge ADD COLUMN retire INTEGER NOT NULL DEFAULT 0");
     this.#now = options.now ?? Date.now;
   }
 
@@ -401,16 +413,21 @@ export class AgentStore {
   /** 同一來源參考只會學一次；重複時回傳 null。 */
   addKnowledge(entry: NewKnowledge): KnowledgeEntry | null {
     const id = randomUUID();
-    const status: KnowledgeStatus = entry.sensitive ? "pending_owner" : "active";
-    const result = this.#db.prepare(`INSERT OR IGNORE INTO knowledge (id, kind, title, body, tags, source, source_ref, sensitive, status, embedding, notify_message_id, created_at, decided_at, decided_by)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL)`).run(id, entry.kind, entry.title, entry.body,
+    const status: KnowledgeStatus = entry.sensitive || entry.review || entry.retire ? "pending_owner" : "active";
+    const result = this.#db.prepare(`INSERT OR IGNORE INTO knowledge (id, kind, title, body, tags, source, source_ref, sensitive, status, embedding, notify_message_id, created_at, decided_at, decided_by, replaces, retire)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?)`).run(id, entry.kind, entry.title, entry.body,
       JSON.stringify(entry.tags ?? []), entry.source, entry.sourceRef ?? null, entry.sensitive ? 1 : 0, status,
-      entry.embedding ? JSON.stringify(entry.embedding) : null, entry.createdAt ?? this.#now());
+      entry.embedding ? JSON.stringify(entry.embedding) : null, entry.createdAt ?? this.#now(), entry.replaces ?? null, entry.retire ? 1 : 0);
     return result.changes ? this.getKnowledge(id) : null;
   }
 
   getKnowledge(id: string): KnowledgeEntry | null {
     const row = this.#db.prepare("SELECT * FROM knowledge WHERE id = ?").get(id) as Row | undefined;
+    return row ? knowledgeFrom(row) : null;
+  }
+
+  knowledgeBySource(source: KnowledgeSource, sourceRef: string): KnowledgeEntry | null {
+    const row = this.#db.prepare("SELECT * FROM knowledge WHERE source = ? AND source_ref = ?").get(source, sourceRef) as Row | undefined;
     return row ? knowledgeFrom(row) : null;
   }
 
@@ -455,6 +472,25 @@ export class AgentStore {
     const result = this.#db.prepare("UPDATE knowledge SET status = ?, decided_at = ?, decided_by = ? WHERE id = ? AND status = ?")
       .run(to, this.#now(), by, id, current.status);
     return result.changes ? this.getKnowledge(id) : null;
+  }
+
+  /**
+   * 擁有者審核待批准知識。批准一般條目即生效；批准新版本時舊版下架（生效中→撤銷、待批准→拒絕）；
+   * 批准「建議下架」只下架舊版，本身不生效。拒絕則舊版維持原狀。
+   */
+  reviewKnowledge(id: string, decision: "approve" | "reject", by: string): KnowledgeEntry | null {
+    return this.transaction(() => {
+      const entry = this.getKnowledge(id);
+      if (entry?.status !== "pending_owner") return null;
+      if (decision === "reject") return this.decideKnowledge(id, ["pending_owner"], "rejected", by);
+      const result = this.decideKnowledge(id, ["pending_owner"], entry.retire ? "revoked" : "active", by);
+      if (result && entry.replaces) {
+        const old = this.getKnowledge(entry.replaces);
+        if (old?.status === "active") this.decideKnowledge(old.id, ["active"], "revoked", by);
+        else if (old?.status === "pending_owner") this.decideKnowledge(old.id, ["pending_owner"], "rejected", by);
+      }
+      return result;
+    });
   }
 
   // ── 回饋與指標 ────────────────────────────────────────────

@@ -23,6 +23,9 @@ export const REVIEW_PAGE = String.raw`<!DOCTYPE html>
   .actions { display: flex; gap: 8px; margin-top: 6px; }
   textarea, input.title { width: 100%; box-sizing: border-box; font: inherit; }
   textarea { min-height: 140px; }
+  .old { border-left: 3px solid var(--line); padding: 2px 10px; margin: 6px 0; color: var(--muted); }
+  .old .body { margin: 0; }
+  .badge { display: inline-block; font-size: 12px; border: 1px solid currentColor; border-radius: 4px; padding: 0 5px; margin-right: 6px; }
   #toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: CanvasText; color: Canvas; padding: 8px 16px; border-radius: 6px; display: none; }
 </style>
 </head>
@@ -31,6 +34,7 @@ export const REVIEW_PAGE = String.raw`<!DOCTYPE html>
   <h1>待批准知識</h1>
   <input type="search" id="q" placeholder="搜尋標題或內容">
   <select id="kind"><option value="">全部類型</option><option value="fact">規定</option><option value="case">案例</option></select>
+  <select id="group"><option value="">全部項目</option><option value="new">全新</option><option value="replace">取代舊版</option><option value="retire">建議下架</option></select>
   <label><input type="checkbox" id="all"> 全選目前顯示的</label>
   <button class="ok" id="approveSel">批准選取</button>
   <button class="bad" id="rejectSel">拒絕選取</button>
@@ -54,8 +58,10 @@ async function api(path, body) {
 function toast(text) { const t = $("toast"); t.textContent = text; t.style.display = "block"; clearTimeout(toast.timer); toast.timer = setTimeout(() => t.style.display = "none", 2500); }
 
 function visible() {
-  const q = $("q").value.trim().toLowerCase(); const kind = $("kind").value;
-  return items.filter(item => (!kind || item.kind === kind) && (!q || (item.title + "\n" + item.body + "\n" + item.tags.join(" ")).toLowerCase().includes(q)));
+  const q = $("q").value.trim().toLowerCase(); const kind = $("kind").value; const group = $("group").value;
+  const groupOf = item => item.retire ? "retire" : item.replaces ? "replace" : "new";
+  return items.filter(item => (!kind || item.kind === kind) && (!group || groupOf(item) === group)
+    && (!q || (item.title + "\n" + item.body + "\n" + item.tags.join(" ") + "\n" + (item.replaces ? item.replaces.title + "\n" + item.replaces.body : "")).toLowerCase().includes(q)));
 }
 
 function render() {
@@ -70,16 +76,19 @@ function card(item) {
   const state = decided.get(item.id);
   const box = el("input", { type: "checkbox", disabled: !!state });
   box.dataset.id = item.id;
-  const body = el("div", { className: "body", textContent: item.body });
-  const title = el("h2", { textContent: item.title });
+  const body = el("div", { className: "body", textContent: item.retire ? "看圖重新判斷後，這張客服單沒有值得學的內容。批准＝下架下面的舊知識；拒絕＝保留舊知識。" : item.body });
+  const title = el("h2", {}, ...(item.retire ? [el("span", { className: "badge bad", textContent: "建議下架" })] : item.replaces ? [el("span", { className: "badge", textContent: "看圖新版" })] : []),
+    item.retire && item.replaces ? item.replaces.title : item.title);
+  const old = item.replaces ? el("div", { className: "old" }, el("div", { className: "meta", textContent: "舊版（" + item.replaces.status + "）" + (item.retire ? "" : "：批准新版後舊版下架，拒絕則保留舊版") }),
+    el("strong", { textContent: item.replaces.title }), el("div", { className: "body", textContent: item.replaces.body })) : null;
   const meta = el("div", { className: "meta", textContent: (item.kind === "fact" ? "規定" : "案例") + " · " + item.date + " · 來源 " + item.source + (item.tags.length ? " · " + item.tags.join("、") : "") + (state ? " · " + state : "") });
   const actions = el("div", { className: "actions" });
-  const content = el("div", {}, title, meta, body, actions);
+  const content = el("div", {}, title, meta, body, ...(old ? [old] : []), actions);
   if (!state) {
     actions.append(
       el("button", { className: "ok", textContent: "批准", onclick: () => decide([item.id], "approve") }),
       el("button", { className: "bad", textContent: "拒絕", onclick: () => decide([item.id], "reject") }),
-      el("button", { textContent: "修改", onclick: () => edit(item, content) }));
+      ...(item.retire ? [] : [el("button", { textContent: "修改", onclick: () => edit(item, content) })]));
   }
   return el("article", { className: state ? "done" : "" }, box, content);
 }
@@ -109,7 +118,7 @@ const selected = () => [...document.querySelectorAll("article input[type=checkbo
 $("approveSel").onclick = () => decide(selected(), "approve");
 $("rejectSel").onclick = () => decide(selected(), "reject");
 $("all").onchange = event => document.querySelectorAll("article input[type=checkbox]:not(:disabled)").forEach(box => box.checked = event.target.checked);
-$("q").oninput = render; $("kind").onchange = render;
+$("q").oninput = render; $("kind").onchange = render; $("group").onchange = render;
 api("/api/pending").then(data => { items = data; render(); }).catch(() => { $("list").textContent = "無法載入，請確認網址中的存取碼。"; });
 </script>
 </body>

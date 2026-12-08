@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it } from "vitest";
-import { SupportAgent, dataUrlPart, discordImageLoader, isAllowedImageUrl, type ImageLoader } from "@support-ai-agent/agent";
+import { KnowledgeLearner, SupportAgent, dataUrlPart, discordImageLoader, isAllowedImageUrl, type ImageLoader } from "@support-ai-agent/agent";
 import { AgentStore, type TicketRecord } from "@support-ai-agent/store";
 import { historyFromTranscript } from "../lib/history-ingest.js";
 import { parseTranscriptHtml } from "../lib/transcript-html.js";
@@ -105,5 +105,44 @@ describe("歷史客服單的圖片", () => {
     expect(ticket.images).toHaveLength(2);
     expect(ticket.text).toContain("[圖片 1]");
     expect(ticket.text).toContain("設定改成這樣 [圖片 2]");
+  });
+});
+
+describe("看圖重新擷取與重新審核", () => {
+  const learnCall = (learn: boolean) => ({ content: [{ type: "text" as const, text: JSON.stringify({ learn, kind: "case", title: "看圖新版", body: "依截圖更新 Java 版本。", tags: [], sensitive: false }) }],
+    finishReason: { unified: "stop" as const, raw: "stop" }, usage, warnings: [] });
+
+  it("新版本待審；批准才下架舊版，拒絕則保留舊版", async () => {
+    const store = new AgentStore(":memory:");
+    const old = store.addKnowledge({ kind: "case", title: "舊版", body: "舊內容", source: "history", sourceRef: "transcript-1", sensitive: false })!;
+    const learner = new KnowledgeLearner({ store, model: new MockLanguageModelV4({ doGenerate: [learnCall(true)] }) });
+    const fresh = await learner.reextractHistoricalTicket("transcript-1", null, "客戶：…", [PNG]);
+    expect(fresh).toMatchObject({ status: "pending_owner", replaces: old.id, retire: false });
+    expect(await learner.reextractHistoricalTicket("transcript-1", null, "客戶：…", [PNG])).toBe("done");
+    expect(store.getKnowledge(old.id)?.status).toBe("active");
+    store.reviewKnowledge((fresh as { id: string }).id, "approve", "owner");
+    expect(store.getKnowledge(old.id)?.status).toBe("revoked");
+    expect(store.activeKnowledge().map(entry => entry.title)).toEqual(["看圖新版"]);
+  });
+
+  it("看圖後不該學：提出建議下架；拒絕時舊版照常生效", async () => {
+    const store = new AgentStore(":memory:");
+    const old = store.addKnowledge({ kind: "case", title: "舊版", body: "舊內容", source: "history", sourceRef: "transcript-2", sensitive: false })!;
+    const learner = new KnowledgeLearner({ store, model: new MockLanguageModelV4({ doGenerate: [learnCall(false)] }) });
+    const retire = await learner.reextractHistoricalTicket("transcript-2", null, "客戶：…", [PNG]);
+    expect(retire).toMatchObject({ status: "pending_owner", retire: true, replaces: old.id });
+    store.reviewKnowledge((retire as { id: string }).id, "reject", "owner");
+    expect(store.getKnowledge(old.id)?.status).toBe("active");
+    expect(store.reviewKnowledge((retire as { id: string }).id, "approve", "owner")).toBeNull();
+  });
+
+  it("批准建議下架：舊版撤銷，建議本身不生效", () => {
+    const store = new AgentStore(":memory:");
+    const old = store.addKnowledge({ kind: "fact", title: "舊規定", body: "舊內容", source: "history", sourceRef: "t-3", sensitive: true })!;
+    const retire = store.addKnowledge({ kind: "fact", title: "舊規定", body: "", source: "history", sourceRef: "t-3#img", sensitive: true, replaces: old.id, retire: true })!;
+    store.reviewKnowledge(retire.id, "approve", "owner");
+    expect(store.getKnowledge(old.id)?.status).toBe("rejected");
+    expect(store.getKnowledge(retire.id)?.status).toBe("revoked");
+    expect(store.activeKnowledge()).toHaveLength(0);
   });
 });

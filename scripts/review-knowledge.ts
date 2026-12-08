@@ -23,9 +23,20 @@ const reviewer = env.AGENT_OWNER_USER_ID || env.TEACHING_OWNER_USER_ID || "owner
 const embeddings = env.EMBEDDING_PROVIDER === "openai" && env.OPENAI_API_KEY ? new OpenAIEmbeddings(env) : undefined;
 const token = randomBytes(24).toString("base64url");
 
+const STATUS_TEXT: Readonly<Record<KnowledgeEntry["status"], string>> = { active: "生效中", pending_owner: "待批准", revoked: "已撤銷", rejected: "已拒絕" };
+
 function view(entry: KnowledgeEntry) {
+  const old = entry.replaces ? store.getKnowledge(entry.replaces) : null;
   return { id: entry.id, kind: entry.kind, title: entry.title, body: entry.body, tags: entry.tags, source: entry.source,
-    date: new Date(entry.createdAt).toISOString().slice(0, 10) };
+    date: new Date(entry.createdAt).toISOString().slice(0, 10), retire: entry.retire,
+    replaces: old ? { id: old.id, title: old.title, body: old.body, status: STATUS_TEXT[old.status] } : null };
+}
+
+/** 待批准清單；已有待批准新版本的舊條目不另外列出（由新版本一起決定）。 */
+function pendingViews() {
+  const pending = store.listKnowledge("pending_owner", 100_000);
+  const superseded = new Set(pending.map(entry => entry.replaces).filter(Boolean));
+  return pending.filter(entry => !superseded.has(entry.id)).map(view);
 }
 
 function send(response: ServerResponse, status: number, body: string, type = "application/json; charset=utf-8") {
@@ -67,18 +78,20 @@ const server = createServer((request, response) => {
     if (!authorized(request, url)) return send(response, 403, JSON.stringify({ error: "forbidden" }));
     if (request.method === "GET" && url.pathname === "/") return send(response, 200, REVIEW_PAGE, "text/html; charset=utf-8");
     if (request.method === "GET" && url.pathname === "/api/pending") {
-      return send(response, 200, JSON.stringify(store.listKnowledge("pending_owner", 10_000).map(view)));
+      return send(response, 200, JSON.stringify(pendingViews()));
     }
     if (request.method === "POST" && url.pathname === "/api/decide") {
       const body = await readJson(request) as { ids?: unknown; decision?: unknown };
       if (!Array.isArray(body.ids) || (body.decision !== "approve" && body.decision !== "reject")) return send(response, 400, JSON.stringify({ error: "bad request" }));
-      const to = body.decision === "approve" ? "active" : "rejected";
+      const decision = body.decision;
       let changed = 0;
-      for (const id of body.ids.filter((value): value is string => typeof value === "string").slice(0, 1_000)) {
-        const entry = store.decideKnowledge(id, ["pending_owner"], to, reviewer);
+      for (const id of body.ids.filter((value): value is string => typeof value === "string").slice(0, 5_000)) {
+        const entry = store.reviewKnowledge(id, decision, reviewer);
         if (!entry) continue;
         changed++;
-        store.logEvent(to === "active" ? "knowledge_approved" : "knowledge_rejected", null, { knowledgeId: id, via: "review_page" });
+        store.logEvent(decision === "approve" ? "knowledge_approved" : "knowledge_rejected", null,
+          { knowledgeId: id, via: "review_page", ...(entry.replaces ? { replaces: entry.replaces } : {}) });
+        if (decision === "approve" && entry.status === "active" && !entry.embedding) await reembed(entry);
       }
       return send(response, 200, JSON.stringify({ changed }));
     }
@@ -97,7 +110,7 @@ const server = createServer((request, response) => {
 });
 
 server.listen(port, "127.0.0.1", () => {
-  console.log(`待批准知識 ${store.listKnowledge("pending_owner", 10_000).length} 筆。開啟：http://127.0.0.1:${port}/?t=${token}`);
+  console.log(`待批准知識 ${pendingViews().length} 筆。開啟：http://127.0.0.1:${port}/?t=${token}`);
   console.log("審核完按 Ctrl+C 結束。網址含一次性存取碼，請勿分享。");
 });
 process.on("SIGINT", () => { server.close(); store.close(); process.exit(0); });
