@@ -21,7 +21,7 @@ interface ProductLine {
 
 /**
  * Coffee Host 的產品線（依歷史客服單的服務名稱整理）。代號比對時取最長的前綴。
- * 2026-12-09 擁有者確認：Minecraft Java 版各方案的知識全部通用，不分產品線；基岩版與抗攻擊服務各自獨立。
+ * 2026-12-09 擁有者確認：Minecraft Java 版各方案的知識全部通用，不分產品線；VPS 的 EPYC 與 Xeon 也通用；基岩版與抗攻擊服務各自獨立。
  * 只有一種產品的服務也不分產品線（trackLine: false），避免同一服務的知識因有無標產品線被拆成兩群。
  */
 export const PRODUCT_LINES: readonly ProductLine[] = [
@@ -34,8 +34,8 @@ export const PRODUCT_LINES: readonly ProductLine[] = [
   { line: "Minecraft 抗攻擊服務", kind: "Minecraft 抗攻擊服務", codes: [], match: /抗攻擊服務/u, trackLine: false },
   { line: "Palworld 幻獸帕魯", kind: "Palworld", codes: ["TW-PW"], match: /Palworld|幻獸帕魯/iu, trackLine: false },
   { line: "Hytale 雲端主機", kind: "Hytale", codes: ["TW-HT"], match: /Hytale/iu, trackLine: false },
-  { line: "EPYC VPS 雲端主機", kind: "VPS 雲端主機", codes: ["TW-VPS-E"], match: /EPYC\s*VPS/iu },
-  { line: "Xeon VPS 雲端主機", kind: "VPS 雲端主機", codes: ["TW-VPS-X"], match: /Xeon\s*VPS/iu },
+  { line: "EPYC VPS 雲端主機", kind: "VPS 雲端主機", codes: ["TW-VPS-E"], match: /EPYC\s*VPS/iu, trackLine: false },
+  { line: "Xeon VPS 雲端主機", kind: "VPS 雲端主機", codes: ["TW-VPS-X"], match: /Xeon\s*VPS/iu, trackLine: false },
   { line: "Discord 機器人主機", kind: "Discord 機器人主機", codes: ["US-Bot"], match: /Discord\s*機器人/iu, trackLine: false },
   { line: "DirectAdmin 網頁主機", kind: "DirectAdmin 網頁主機", codes: ["SG-DA"], match: /DirectAdmin|網頁主機/iu, trackLine: false }
 ];
