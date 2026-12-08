@@ -109,11 +109,12 @@ export class CombinedRetriever implements KnowledgeRetriever {
   }
 
   async search(query: string, limit: number, signal?: AbortSignal): Promise<KnowledgePassage[]> {
+    const docLimit = Math.max(3, Math.ceil(limit / 2));
     const [docs, learned] = await Promise.all([
-      this.docs ? this.docs.search(query, Math.max(2, Math.ceil(limit / 2)), signal).catch(() => []) : [],
+      this.docs ? this.docs.search(query, docLimit, signal).catch(() => []) : [],
       this.learned.search(query, limit, signal).catch(() => [])
     ]);
-    // 學到的知識來自真人實際處理過的客服單，是主要依據；文件只當輔助，保留少量。
-    return [...learned.slice(0, limit), ...docs.slice(0, 2)];
+    // 官方說明文件正確率最高，排在最前面；學到的知識補充實際處理經驗。
+    return [...docs.slice(0, docLimit), ...learned.slice(0, limit)];
   }
 }

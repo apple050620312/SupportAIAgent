@@ -267,15 +267,24 @@ export function stripDocImages(text: string): string {
   return text.replace(/!\[[^\]]*\]\([^)]*\)/gu, "").replace(/<img\b[^>]*>/giu, "").replace(/\n{3,}/gu, "\n\n").trim();
 }
 
-/** 已發佈的文件知識庫（Markdown／語意索引），只當輔助參考。 */
+/** 官方說明文件的網址（知識庫由 scripts/import-docs.ts 依官方文件路徑產生）。 */
+export function officialDocUrl(source: string): string | null {
+  if (!/^[\w/-]+\.md$/u.test(source)) return null;
+  const path = source.replace(/\.md$/u, "").replace(/(^|\/)index$/u, "");
+  return `https://docs.coffeehost.net/docs${path ? `/${path}` : ""}`;
+}
+
+/** 官方說明文件知識庫（Markdown／語意索引），正確率最高的依據。 */
 export function docsRetriever(knowledge: SupportKnowledgeService): KnowledgeRetriever {
   return {
     async search(query, limit, signal) {
       const result = await knowledge.search({ query: query.slice(0, 300), limit: Math.min(8, Math.max(1, limit)) }, signal);
-      return result.matches.map((match, index): KnowledgePassage => ({
-        id: "", origin: "docs", title: match.heading && match.heading !== match.title ? `${match.title} › ${match.heading}` : match.title,
-        text: stripDocImages(match.excerpt), ref: match.articleRef, score: 1 - index * 0.05, ...(match.teachingDate ? { date: match.teachingDate } : {})
-      }));
+      return result.matches.map((match, index): KnowledgePassage => {
+        const url = officialDocUrl(match.source);
+        return { id: "", origin: "docs", title: match.heading && match.heading !== match.title ? `${match.title} › ${match.heading}` : match.title,
+          text: `${url ? `網址：${url}\n` : ""}${stripDocImages(match.excerpt)}`, ref: match.articleRef, score: 1 - index * 0.05,
+          ...(match.teachingDate ? { date: match.teachingDate } : {}) };
+      });
     },
     async read(ref, signal) {
       if (!/^kb:[0-9a-f]{64}$/u.test(ref)) return null;

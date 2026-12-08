@@ -131,7 +131,7 @@ export class SupportAgent {
             const existing = [...passages.values()].find(item => item.ref === passage.ref && item.text === passage.text);
             const id = existing?.id ?? `K${passages.size + 1}`;
             if (!existing) passages.set(id, { ...passage, id });
-            const origin = passage.origin === "docs" ? "文件" : passage.origin === "case" ? "過往案例" : "學到的規定";
+            const origin = passage.origin === "docs" ? "官方文件" : passage.origin === "case" ? "過往案例" : "學到的規定";
             return `[${id}]（${origin}${passage.date ? `，${passage.date}` : ""}${passage.origin === "docs" ? `，ref=${passage.ref}` : ""}）${passage.title}\n${passage.text}`;
           }).join("\n\n");
         })()
