@@ -12,7 +12,7 @@ export class WhmcsInvoicePermissionError extends Error {
 
 /** 客服用到的其他 WHMCS API 動作（一般讀取查詢與審核訂單）。 */
 export const WHMCS_ACCOUNT_ACTIONS = ["GetOrders", "GetTransactions", "GetClientsDomains", "GetClientsAddons", "GetCredits", "GetQuotes",
-  "GetEmails", "GetProducts", "GetPaymentMethods", "AcceptOrder"] as const;
+  "GetEmails", "GetProducts", "GetPaymentMethods", "GetAnnouncements", "GetContacts", "GetCancelledPackages", "AcceptOrder"] as const;
 export type WhmcsAccountAction = typeof WHMCS_ACCOUNT_ACTIONS[number];
 
 /** WHMCS API 角色沒有開放這個動作。 */

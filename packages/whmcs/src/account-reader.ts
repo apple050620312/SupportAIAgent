@@ -37,6 +37,11 @@ function owned(items: Record<string, unknown>[], clientId: string, ...fields: st
   return items;
 }
 
+/** 不合法的編號回傳 null（用在含其他客戶資料的全站清單，不能因為別人的資料格式錯誤而整個失敗）。 */
+function idOrNull(value: unknown): string | null {
+  try { return positiveId(value); } catch { return null; }
+}
+
 function newestFirst(items: Record<string, unknown>[], field = "id"): Record<string, unknown>[] {
   return [...items].sort((a, b) => Number(b[field] ?? 0) - Number(a[field] ?? 0));
 }
@@ -162,6 +167,25 @@ export class WhmcsAccountReader {
           productId: text(p.pid), group: text(p.groupname) ?? text(p.gid), name: text(p.name), payType: text(p.paytype), pricing: pricing(p.pricing)
         }));
       }
+      case "announcements": {
+        // 公開公告，不含客戶資料；只取已發佈的最新幾則，去掉 HTML。
+        const response = await this.#api.read("GetAnnouncements", { limitstart: "0", limitnum: "10" });
+        return newestFirst(rows(response, "announcements", "announcement")).filter(a => a.published === undefined || a.published === true || a.published === 1 || a.published === "1")
+          .slice(0, 5).map(a => ({ date: text(a.date), title: text(a.title), summary: text((typeof a.announcement === "string" ? a.announcement : "").replace(/<[^>]*>/gu, " ").replace(/&nbsp;/gu, " "), 400) }));
+      }
+      case "contacts": {
+        const response = await this.#api.read("GetContacts", { userid: clientId, limitstart: "0", limitnum: "25" });
+        return owned(rows(response, "contacts", "contact"), clientId, "userid").map(c => ({
+          name: [text(c.firstname), text(c.lastname)].filter(Boolean).join(" ") || null, email: text(c.email) }));
+      }
+      case "cancellations": {
+        // GetCancelledPackages 沒有客戶篩選：只保留這位客戶自己服務的申請。
+        const services = owned(rows(await this.#api.read("GetClientsProducts", { clientid: clientId, limitnum: "100" }), "products", "product"), clientId, "clientid");
+        const mine = new Set(services.map(service => positiveId(service.id)));
+        const response = await this.#api.read("GetCancelledPackages", { limitstart: "0", limitnum: "500" });
+        return newestFirst(rows(response, "packages", "package").filter(p => mine.has(idOrNull(p.relid) ?? ""))).slice(0, LIMIT).map(p => ({
+          serviceRef: `whmcs-service:${positiveId(p.relid)}`, date: text(p.date), type: text(p.type), reason: text(p.reason, 400) }));
+      }
       case "payment_methods": {
         const response = await this.#api.read("GetPaymentMethods", {});
         return rows(response, "paymentmethods", "paymentmethod").map(m => text(m.displayname)).filter(Boolean);
@@ -201,7 +225,8 @@ export class WhmcsAccountReader {
       ["GetInvoice", { invoiceid: "999999999" }], ["GetOrders", { id: "999999999" }], ["GetTransactions", { clientid: "999999999" }],
       ["GetClientsDomains", { clientid: "999999999" }], ["GetClientsAddons", { clientid: "999999999" }], ["GetCredits", { clientid: "999999999" }],
       ["GetQuotes", { userid: "999999999" }], ["GetEmails", { clientid: "999999999", limitnum: "1" }], ["GetProducts", { pid: "999999999" }],
-      ["GetPaymentMethods", {}], ["AcceptOrder", { orderid: "999999999" }]
+      ["GetPaymentMethods", {}], ["GetAnnouncements", { limitnum: "1" }], ["GetContacts", { userid: "999999999", limitnum: "1" }],
+      ["GetCancelledPackages", { limitnum: "1" }], ["AcceptOrder", { orderid: "999999999" }]
     ];
     const report: Record<string, "allowed" | "denied" | "error"> = {};
     for (const [action, params] of probes) {

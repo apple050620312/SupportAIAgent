@@ -32,7 +32,7 @@ interface TurnImages { readonly transcript: AgentTurnInput["transcript"]; readon
 /** request_server_action 的操作清單說明。 */
 const ACTION_CATALOG = ACTION_KINDS.map(kind => `- ${kind}：${ACTIONS[kind].label}${ACTIONS[kind].params ? `（${ACTIONS[kind].params}）` : ""}${"staff" in ACTIONS[kind] ? "【客服核准】" : ""}`).join("\n");
 const SERVER_TOPICS = ["details", "backups", "databases", "schedules", "schedule", "allocations", "subusers", "activity", "console", "file_download_link", "backup_download_link"] as const;
-const ACCOUNT_TOPICS = ["profile", "services", "invoices", "invoice", "orders", "transactions", "domains", "addons", "credits", "quotes", "emails", "catalog", "payment_methods"] as const;
+const ACCOUNT_TOPICS = ["profile", "services", "invoices", "invoice", "orders", "transactions", "domains", "addons", "credits", "quotes", "emails", "catalog", "payment_methods", "announcements", "contacts", "cancellations"] as const;
 /** 回覆中出現這些內容時，才需要檢查是否有知識庫依據。 */
 const POLICY_CLAIM = /退款|退費|補償|賠償|價格|費用|收費|折扣|優惠|方案|保證|承諾|期限|天內|小時內|工作天|NT\$|\$\s?\d|\d+\s?(?:元|塊|%|％)|政策|規定|條款|終止|刪除|停用|暫停|到期|續費|自動扣款|自動升級|自動開通|補繳|差額|升級|降級|轉移|轉讓|保留|refund|price|guarantee|policy/iu;
 const MAX_TOOL_TEXT = 6_000;
@@ -279,7 +279,7 @@ export class SupportAgent {
         execute: ({ topic, serviceRef, ...params }) => record("server_info", () => tools.queryServer(topic, params, serviceRef))()
       }),
       account_info: tool({
-        description: "查詢客戶的帳戶資料（不需伺服器授權）：profile（帳戶狀態、餘額、未付款摘要）、services（服務清單含到期日、週期、金額）、invoices（最近帳單）、invoice（需 invoiceId，含明細與付款紀錄）、orders（訂單與付款狀態，審核訂單前先查）、transactions（付款紀錄）、domains、addons（加購項目）、credits（餘額異動）、quotes（報價單）、emails（寄給客戶的郵件主旨）、catalog（商品與價格，升級方案也看這裡）、payment_methods。",
+        description: "查詢客戶的帳戶資料（不需伺服器授權）：profile（帳戶狀態、餘額、未付款摘要）、services（服務清單含到期日、週期、金額）、invoices（最近帳單）、invoice（需 invoiceId，含明細與付款紀錄）、orders（訂單與付款狀態，審核訂單前先查）、transactions（付款紀錄）、domains、addons（加購項目）、credits（餘額異動）、quotes（報價單）、emails（寄給客戶的郵件主旨）、catalog（商品與價格，升級方案也看這裡）、payment_methods、announcements（官方公告，查維護或異常）、contacts（帳戶聯絡人）、cancellations（客戶服務的取消申請紀錄）。",
         inputSchema: jsonSchema<{ topic: typeof ACCOUNT_TOPICS[number]; invoiceId?: string; serviceRef?: string }>({
           type: "object", properties: {
             topic: { type: "string", enum: [...ACCOUNT_TOPICS] },

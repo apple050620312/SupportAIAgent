@@ -60,6 +60,34 @@ describe("WHMCS 帳戶查詢", () => {
     await expect(reader.query(customer, { topic: "orders" }, actor)).rejects.toBeInstanceOf(WhmcsPermissionError);
   });
 
+  it("取消申請只回傳自己服務的紀錄，別人的格式錯誤也不影響", async () => {
+    const { reader, bodies } = whmcs(
+      Response.json({ result: "success", products: { product: [{ id: 5, clientid: 91 }] } }),
+      Response.json({ result: "success", packages: { package: [
+        { id: 3, relid: 5, date: "2026-12-01", type: "End of Billing Period", reason: "不玩了" },
+        { id: 2, relid: 6, date: "2026-11-01", type: "Immediate", reason: "別人的原因" },
+        { id: 1, relid: "壞掉", reason: "格式錯誤" }
+      ] } }));
+    const result = await reader.query(customer, { topic: "cancellations" }, actor);
+    expect(bodies().map(body => body.action)).toEqual(["GetClientsProducts", "GetCancelledPackages"]);
+    expect(result).toEqual([{ serviceRef: "whmcs-service:5", date: "2026-12-01", type: "End of Billing Period", reason: "不玩了" }]);
+  });
+
+  it("聯絡人以客戶查詢且要屬於客戶；公告去掉 HTML 且略過未發佈", async () => {
+    const contacts = whmcs(Response.json({ result: "success", contacts: { contact: [{ id: 1, userid: 91, firstname: "小", lastname: "明", email: "a@example.invalid" }] } }));
+    await expect(contacts.reader.query(customer, { topic: "contacts" }, actor)).resolves.toEqual([{ name: "小 明", email: "a@example.invalid" }]);
+    expect(contacts.bodies()[0]).toMatchObject({ action: "GetContacts", userid: "91" });
+    const other = whmcs(Response.json({ result: "success", contacts: { contact: [{ id: 2, userid: 92 }] } }));
+    await expect(other.reader.query(customer, { topic: "contacts" }, actor)).rejects.toThrow();
+    const news = whmcs(Response.json({ result: "success", announcements: { announcement: [
+      { id: 2, date: "2026-12-07", title: "維護", announcement: "<p>今晚&nbsp;維護</p>", published: true },
+      { id: 3, date: "2026-12-08", title: "草稿", announcement: "x", published: false }
+    ] } }));
+    const items = await news.reader.query(customer, { topic: "announcements" }, actor) as { title: string; summary: string }[];
+    expect(items.map(item => item.title)).toEqual(["維護"]);
+    expect(items[0]!.summary).not.toMatch(/<p>|&nbsp;/u);
+  });
+
   it("只審核屬於客戶且待處理的訂單", async () => {
     const order = (status: string) => Response.json({ result: "success", orders: { order: [{ id: 7, userid: 91, status }] } });
     const done = whmcs(order("Active"));
