@@ -59,11 +59,14 @@ describe("Components V2 卡片", () => {
 });
 
 describe("/ai 斜線指令", () => {
-  it("定義有效，含繁中名稱與全部子指令", () => {
+  it("定義有效，繁中名稱清楚（不只一個字）、說明為繁中", () => {
     const json = AI_COMMAND.toJSON();
     expect(json.name).toBe("ai");
-    const subs = (json.options ?? []).map(option => [option.name, option.name_localizations?.["zh-TW"]]);
-    expect(subs).toEqual([["stats", "狀態"], ["pending", "待批准"], ["knowledge", "知識"], ["revoke", "撤銷"], ["teach", "教"], ["return", "交還"]]);
+    const subs = json.options ?? [];
+    expect(subs.map(option => option.name)).toEqual(["stats", "pending", "knowledge", "revoke", "teach", "return"]);
+    const names = subs.map(option => option.name_localizations?.["zh-TW"] ?? "");
+    expect(names).toEqual(["客服指標", "待批准知識", "查看知識", "撤銷知識", "教ai新規則", "交還給ai"]);
+    expect(subs.every(option => /[一-鿿]/u.test(option.description))).toBe(true);
   });
 });
 

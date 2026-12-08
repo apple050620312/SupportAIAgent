@@ -287,7 +287,7 @@ export class DiscordAgentAdapter {
       askStaff: async (ticket, relay) => this.#post({ accent: relay.urgent ? ACCENT.handoff : ACCENT.ask,
         header: `${relay.urgent ? "🚨 **緊急：AI 需要協助**" : "❓ **AI 需要協助**"}${where(ticket)}`,
         body: `**問題：**${relay.question}\n**對話摘錄：**\n${quote(relay.context)}`,
-        note: "按「回答」由 AI 整理後回覆客戶；需要親自和客戶談就按「直接接手」，處理完用 /ai 交還。", rows: [relayRow(relay)] }),
+        note: "按「回答」由 AI 整理後回覆客戶；需要親自和客戶談就按「直接接手」，處理完用 /ai 交還給ai。", rows: [relayRow(relay)] }),
       supplementQuestion: async (ticket, relay, supplement) => {
         await this.#post({ accent: relay.urgent ? ACCENT.handoff : ACCENT.ask, header: `📎 **提問有補充資料**${where(ticket)}`,
           body: quote(supplement), note: "補充內容已併入原本的問題，回答任一則即可。", rows: [relayRow(relay)] }, relay.urgent);
@@ -667,7 +667,7 @@ export class DiscordAgentAdapter {
     const taken = await this.#agent.takeOver(channelId, interaction.user.id);
     if (!taken) return this.#ephemeral(interaction, "這張客服單已經由真人接手或已關閉。");
     await this.#disable(interaction, `🙋 ${interaction.user.username} 已直接接手`);
-    await this.#ephemeral(interaction, `已接手，AI 會停止回覆。請到 <#${channelId}> 和客戶對話，處理完用 /ai 交還。`);
+    await this.#ephemeral(interaction, `已接手，AI 會停止回覆。請到 <#${channelId}> 和客戶對話，處理完用 /ai 交還給ai。`);
   }
 
   async #fixButton(interaction: ButtonInteraction, channelId: string, messageId: string): Promise<void> {

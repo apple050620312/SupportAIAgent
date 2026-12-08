@@ -148,4 +148,4 @@ await Promise.all(Array.from({ length: concurrency }, async () => {
 }));
 store.close();
 // 匯入的知識沒有逐筆發通知；請在管理頻道檢視並撤銷不正確的條目。
-console.log("完成。請用 `/ai 知識 來源:歷史客服單` 檢視匯入的知識並撤銷不正確的條目；待批准的用 `pnpm review:knowledge` 批次審核。");
+console.log("完成。請用 `/ai 查看知識 知識來源:歷史客服單` 檢視匯入的知識並撤銷不正確的條目；待批准的用 `pnpm review:knowledge` 批次審核。");

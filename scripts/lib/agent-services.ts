@@ -119,7 +119,9 @@ export function customerToolsFor(ticket: TicketRecord, support: HostingSupportSe
       const current = store.getTicket(ticket.channelId);
       if (!current?.permissionMode) throw new ToolFailure("客戶還沒看過免責聲明，請先用 request_server_access 讓他選擇。");
       if (!(PERMISSION_MODES as readonly string[]).includes(mode)) throw new ToolFailure("沒有這個授權方式。");
-      if (!quoteFromCustomer(store, ticket.channelId, quote)) throw new ToolFailure("找不到客戶說過這句話。只有客戶在最近的訊息中明確表示時才能調整授權，請逐字引用。");
+      // 放寬授權（例如改成交給 AI 審核）需要客戶一整則訊息明確表示；收緊只要引用出自客戶即可。
+      const loosening = PERMISSION_RANK[mode]! > PERMISSION_RANK[current.permissionMode]!;
+      if (!quoteFromCustomer(store, ticket.channelId, quote, loosening)) throw new ToolFailure("找不到客戶說過這句話。只有客戶在最近的訊息中明確表示時才能調整授權，請逐字引用。");
       store.updateTicket(ticket.channelId, { permissionMode: mode });
       store.logEvent("permission_set", ticket.channelId, { mode, by: "customer", via: "conversation" });
       return Promise.resolve({ permissionMode: mode, note: "已依客戶的明確授權調整" });
@@ -131,13 +133,15 @@ export function customerToolsFor(ticket: TicketRecord, support: HostingSupportSe
 function normalizeQuote(text: string): string { return text.replace(/[\s\p{P}\p{S}]+/gu, "").toLowerCase(); }
 
 /** 引用必須出自客戶最近幾則訊息（AI 最後一次發言之後，或最近 3 則）。 */
-export function quoteFromCustomer(store: AgentStore, channelId: string, quote: string): boolean {
+export function quoteFromCustomer(store: AgentStore, channelId: string, quote: string, wholeMessage = false): boolean {
   const wanted = normalizeQuote(quote);
   if (wanted.length < 2) return false;
   const transcript = store.transcript(channelId, 30);
   const customer = transcript.filter(message => message.role === "customer").slice(-3).map(message => normalizeQuote(message.content));
-  return customer.some(text => text.includes(wanted));
+  return customer.some(text => wholeMessage ? text === wanted : text.includes(wanted));
 }
+
+const PERMISSION_RANK: Readonly<Record<string, number>> = { declined: 0, read_only: 1, ask: 2, auto: 3 };
 
 /**
  * 開單問候摘要：經 Support Core 唯讀查詢開單者的服務、伺服器與最近帳單。

@@ -65,10 +65,10 @@ pnpm start:agent
 - **測試模式**（`AGENT_DELIVERY_MODE=test`，預設）：AI 照正式流程處理，但回覆只貼到客服單內的私人「AI 測試模式預覽」討論串，客服可按 👍／👎 並填寫正確回覆，AI 會從中學習。客戶看不到任何東西。
 - **正式模式**（`live`）：直接回覆客戶，可用 `AGENT_LIVE_CATEGORY_IDS` 逐分類開放。
 - **問真人**：AI 不確定時告知客戶「正在確認」，在管理頻道提問；客服按「回答」後，AI 用答案續答客戶並記住通用的部分。
-- **接手**：客服在客服單發言時 AI 自動讓出；用 `/ai 交還` 或按「交還 AI」恢復。
+- **接手**：客服在客服單發言時 AI 自動讓出；用 `/ai 交還給ai` 或按「交還 AI」恢復。
 - **操作**：重啟、開關機由客戶本人按確認；重灌、改設定、寫檔由客服在管理頻道核准。
 - **學習**：自動生效並在管理頻道通知，可一鍵撤銷；價格、退款、政策類需擁有者批准。
-- **斜線指令**：`/ai 狀態 [天數]`、`/ai 待批准`、`/ai 知識 [來源]`、`/ai 撤銷`、`/ai 教`、`/ai 交還`（只限客服，回覆只有自己看得到）。介面一律使用 Components V2。
+- **斜線指令**：`/ai 客服指標 [統計天數]`、`/ai 待批准知識`、`/ai 查看知識 [知識來源]`、`/ai 撤銷知識`、`/ai 教ai新規則`、`/ai 交還給ai`（只限客服，回覆只有自己看得到）。介面一律使用 Components V2。
 - **歷史學習**：`pnpm ingest:history --history <categorised.jsonl>`，自動排除黃金測試集。
 
 設計與決策：[自主代理設計](docs/superpowers/specs/2026-12-07-autonomous-agent-design.md) · [ADR 0009](docs/decisions/0009-sqlite-agent-store.md) · [ADR 0010](docs/decisions/0010-autonomous-replies-and-test-mode.md) · [ADR 0011](docs/decisions/0011-automatic-learning.md)

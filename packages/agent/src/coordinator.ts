@@ -536,9 +536,10 @@ export class TicketCoordinator {
       case "confirm_action": {
         const action = store.getAction(decision.actionId);
         const quote = normalizeQuote(decision.quote);
-        // 引用必須真的出自客戶最近的訊息，避免代理自己假設客戶同意。
-        const recent = this.#recentCustomerText(ticket.channelId);
-        if (!action || action.channelId !== ticket.channelId || action.status !== "pending_customer" || quote.length < 1 || !recent.includes(quote)) {
+        // 同意必須是客戶在 AI 詢問之後的一整則訊息（不接受片段），避免代理自己假設客戶同意；拒絕只要引用出自客戶即可。
+        const recent = this.#recentCustomerMessages(ticket.channelId);
+        const genuine = decision.approve ? recent.includes(quote) : recent.some(text => text.includes(quote));
+        if (!action || action.channelId !== ticket.channelId || action.status !== "pending_customer" || quote.length < 1 || !genuine) {
           this.#log({ event: "confirm_rejected", channelId: ticket.channelId, actionId: decision.actionId });
           return this.#deliver(ticket, "reply", `想確認一下：要我執行「${action ? actionLabel(action.kind) : "這個操作"}」嗎？可以直接按上方的按鈕，或回覆「同意」或「取消」。`);
         }
@@ -548,11 +549,11 @@ export class TicketCoordinator {
     }
   }
 
-  /** 客戶在 AI 上一次發言之後說的話（正規化空白），用來核對引用。 */
-  #recentCustomerText(channelId: string): string {
+  /** 客戶在 AI 上一次發言之後的每一則訊息（已正規化），用來核對引用。 */
+  #recentCustomerMessages(channelId: string): string[] {
     const transcript = this.deps.store.transcript(channelId, 30);
     const lastAgent = transcript.map(message => message.role).lastIndexOf("agent");
-    return normalizeQuote(transcript.slice(lastAgent + 1).filter(message => message.role === "customer").map(message => message.content).join("\n"));
+    return transcript.slice(lastAgent + 1).filter(message => message.role === "customer").map(message => normalizeQuote(message.content));
   }
 
   async #requestAction(ticket: TicketRecord, decision: Extract<AgentDecision, { type: "action" }>, depth: number): Promise<void> {

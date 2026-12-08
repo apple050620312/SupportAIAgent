@@ -43,11 +43,11 @@ Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and comm
 - 分支：直接在 `main` 開發（2026-12-08 擁有者要求不保留多餘分支；舊功能分支已合併或封存為 tag）。
 - 進入點：`scripts/run-agent.ts`（`pnpm start:agent`）。它組合 Discord 介接（`scripts/lib/discord-agent.ts`）、帳戶工具與操作執行器（`scripts/lib/agent-services.ts`）、公開頻道（`scripts/lib/public-agent.ts`）。
 - 投遞模式 `AGENT_DELIVERY_MODE`：預設 `test`，AI 照正式流程處理，但回覆只貼到客服單內的私人預覽討論串，附 👍／👎（👎 可填正確回覆供學習）；`live` 直接回覆客戶。可用 `AGENT_LIVE_CATEGORY_IDS` 逐分類開放。
-- 代理每輪以一個結束動作收尾：回覆客戶、問真人、請求伺服器操作。2026-12-08 擁有者決定移除 AI 主動轉人工：AI 一律當客戶與真人之間的橋樑，問真人前先向客戶問齊資料（可多次追問）；客服在管理頻道回答後由 AI 理解、整理並回覆客戶，回答可標「只適用這次」不學習；AI 轉述後管理頻道會顯示實際內容並可「修正」；客服也可按「直接接手」或在客服單發言接手，用 `/ai 交還` 交還。提問久未回答會自動提醒（一般 15／60／180 分鐘，緊急 5／15／30 分鐘），第二次提醒時告知客戶仍在確認。
+- 代理每輪以一個結束動作收尾：回覆客戶、問真人、請求伺服器操作。2026-12-08 擁有者決定移除 AI 主動轉人工：AI 一律當客戶與真人之間的橋樑，問真人前先向客戶問齊資料（可多次追問）；客服在管理頻道回答後由 AI 理解、整理並回覆客戶，回答可標「只適用這次」不學習；AI 轉述後管理頻道會顯示實際內容並可「修正」；客服也可按「直接接手」或在客服單發言接手，用 `/ai 交還給ai` 交還。提問久未回答會自動提醒（一般 15／60／180 分鐘，緊急 5／15／30 分鐘），第二次提醒時告知客戶仍在確認。
 - 操作授權：每張單第一次要查看或操作伺服器前，貼出免責聲明（沿用 PteroAI 文字）讓客戶選 Read Only／Ask for approval／Approve for me／不同意（`ag:perm` 按鈕，存於 `tickets.permission_mode`）。唯讀只查；每次詢問由 AI 用白話問客戶（可按鈕或文字同意，文字需引用客戶原話）；交給 AI 審核由審核模型（`REVIEW_MODEL_ID`→`JUDGE_MODEL_ID`→學習模型）決定。客戶可在對話中明確改授權（`set_permission_mode` 需引用原話）。重灌、審核訂單（WHMCS AcceptOrder）一律需客服在管理頻道核准。工具涵蓋 Pterodactyl client API 幾乎所有操作（指令、檔案、備份、資料庫、排程、網路、子使用者、修復卡住安裝）與 WHMCS 一般讀取（`queryAccount`），每筆都在 Support Core 核對歸屬。測試模式只模擬；實際寫入還需 `AGENT_ALLOW_SERVER_ACTIONS=true` 且為 live。啟動時記錄 `whmcs_permissions` 列出 API 角色缺哪些動作。帳務寫入尚未實作。
-- 學習：問真人的回答、👎 修正、有真人參與的結案客服單、`/ai 教`、歷史客服單都會擷取成知識，自動生效並在管理頻道通知（可撤銷）。涉及價格、退款、政策的進入 `pending_owner`，只有擁有者可批准、拒絕或恢復。
-- 介面：一律用斜線指令（`/ai 狀態｜待批准｜知識｜撤銷｜教｜交還`）與 Discord Components V2，不使用文字指令、content 或 embeds（`scripts/lib/discord-ui.ts`）。bot 邀請需含 `applications.commands` 範圍。
-- 指標：`/ai 狀態 [天數]` 顯示 AI 獨立結案率（目標 80%）、評分好評率、學習與撤銷數。
+- 學習：問真人的回答、👎 修正、有真人參與的結案客服單、`/ai 教ai新規則`、歷史客服單都會擷取成知識，自動生效並在管理頻道通知（可撤銷）。涉及價格、退款、政策的進入 `pending_owner`，只有擁有者可批准、拒絕或恢復。
+- 介面：一律用斜線指令（`/ai 客服指標｜待批准知識｜查看知識｜撤銷知識｜教ai新規則｜交還給ai`；基本名稱為英文 stats／pending／knowledge／revoke／teach／return，繁中用戶端顯示中文名稱，名稱不可只有一個字）與 Discord Components V2，不使用文字指令、content 或 embeds（`scripts/lib/discord-ui.ts`）。bot 邀請需含 `applications.commands` 範圍。
+- 指標：`/ai 客服指標 [統計天數]` 顯示 AI 獨立結案率（目標 80%）、評分好評率、學習與撤銷數。
 
 ### 規則
 
