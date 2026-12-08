@@ -40,6 +40,8 @@ const ACCOUNT_TOPICS = ["profile", "services", "invoices", "invoice", "orders", 
 /** 回覆中出現這些內容時，才需要檢查是否有知識庫依據。 */
 const POLICY_CLAIM = /退款|退費|補償|賠償|價格|費用|收費|折扣|優惠|方案|保證|承諾|期限|天內|小時內|工作天|NT\$|\$\s?\d|\d+\s?(?:元|塊|%|％)|政策|規定|條款|終止|刪除|停用|暫停|到期|續費|自動扣款|自動升級|自動開通|補繳|差額|升級|降級|轉移|轉讓|保留|refund|price|guarantee|policy/iu;
 const MAX_TOOL_TEXT = 6_000;
+/** 每輪附給模型的原圖上限（文字說明不限）。 */
+const MAX_RAW_IMAGES = 8;
 
 function truncate(text: string, limit: number): string {
   return text.length <= limit ? text : `${text.slice(0, limit)}\n…（已截斷）`;
@@ -104,13 +106,14 @@ export class SupportAgent {
     const latest = transcript.slice(lastOther + 1).filter(message => message.images?.length);
     const parts: (TextPart | FilePart)[] = [];
     if (loader) {
-      for (const message of latest) {
-        const time = new Date(message.createdAt).toISOString().slice(0, 16).replace("T", " ");
-        const loaded = await Promise.all(message.images!.map(url => loader.load(url, signal).catch(() => null)));
-        loaded.forEach((image, index) => {
-          if (image) parts.push({ type: "text", text: `[原圖：${time} 客戶訊息的圖片 ${index + 1}]` }, { type: "file", mediaType: image.mediaType, data: image.data });
-        });
-      }
+      // 原圖只是補充（每張圖都已有文字說明），每輪最多附最新的 MAX_RAW_IMAGES 張，避免大量貼圖拖垮回覆與費用。
+      const wanted = latest.flatMap(message => message.images!.map((url, index) => ({ url, index,
+        time: new Date(message.createdAt).toISOString().slice(0, 16).replace("T", " ") }))).slice(-MAX_RAW_IMAGES);
+      const loaded = await Promise.all(wanted.map(item => loader.load(item.url, signal).catch(() => null)));
+      loaded.forEach((image, position) => {
+        const item = wanted[position]!;
+        if (image) parts.push({ type: "text", text: `[原圖：${item.time} 客戶訊息的圖片 ${item.index + 1}]` }, { type: "file", mediaType: image.mediaType, data: image.data });
+      });
     }
     return { transcript, parts };
   }

@@ -86,6 +86,8 @@ const PERMISSION_LABELS: Readonly<Record<PermissionMode, string>> = {
 export function permissionLabel(mode: PermissionMode | null): string { return mode ? PERMISSION_LABELS[mode] : "尚未選擇"; }
 
 const ACTIVE_STATES = new Set(["AI_ACTIVE", "WAITING_STAFF", "WAITING_APPROVAL"]);
+/** 每張客服單最多寫幾張看圖說明（防止大量貼圖造成費用暴增；一般使用遠低於此）。 */
+const MAX_TICKET_IMAGE_NOTES = 200;
 /** 比對引用時忽略空白、標點與大小寫。 */
 function normalizeQuote(text: string): string { return text.replace(/[\s\p{P}\p{S}]+/gu, "").toLowerCase(); }
 const FALLBACK_NOTICE = "我這邊處理時遇到一點狀況，已經請同事接手，會盡快回覆你。";
@@ -188,7 +190,12 @@ export class TicketCoordinator {
     return this.#enqueue(channelId, async () => {
       const message = this.deps.store.getMessage(messageId);
       if (!message?.images?.length || message.imageNotes) return;
-      const notes = await describe(message.images, message.content, AbortSignal.timeout(180_000));
+      // 防止大量貼圖造成看圖費用暴增：每張客服單最多寫 MAX_TICKET_IMAGE_NOTES 張說明，超過的只標示存在。
+      const used = this.deps.store.transcript(channelId, 2_000).reduce((sum, item) => sum + (item.imageNotes?.filter(Boolean).length ?? 0), 0);
+      const budget = Math.max(0, MAX_TICKET_IMAGE_NOTES - used);
+      const described = budget ? await describe(message.images.slice(0, budget), message.content, AbortSignal.timeout(180_000)) : [];
+      const notes = message.images.map((_url, index) => described[index] ?? null);
+      if (!budget) this.#log({ event: "image_notes_limit", channelId });
       this.deps.store.setImageNotes(messageId, notes);
       this.#log({ event: "image_notes", channelId, images: notes.length, described: notes.filter(Boolean).length });
     });
