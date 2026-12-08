@@ -13,17 +13,24 @@ export interface ServiceScope {
 
 export const ALL_SERVICES: ServiceScope = { kind: null, line: null };
 
-interface ProductLine { readonly line: string; readonly kind: string; readonly codes: readonly string[]; readonly match: RegExp }
+interface ProductLine {
+  readonly line: string; readonly kind: string; readonly codes: readonly string[]; readonly match: RegExp;
+  /** false：同一服務種類的知識通用，不分產品線。 */
+  readonly trackLine?: false;
+}
 
-/** Coffee Host 的產品線（依歷史客服單的服務名稱整理）。代號比對時取最長的前綴。 */
+/**
+ * Coffee Host 的產品線（依歷史客服單的服務名稱整理）。代號比對時取最長的前綴。
+ * 2026-12-09 擁有者確認：Minecraft 除了基岩版以外的知識全部通用（各 Java 方案與抗攻擊服務），不分產品線。
+ */
 export const PRODUCT_LINES: readonly ProductLine[] = [
-  { line: "Minecraft 超值主機", kind: "Minecraft Java 版", codes: ["TW-E"], match: /Minecraft\s*超值/u },
-  { line: "Minecraft 輕量主機", kind: "Minecraft Java 版", codes: ["TW-L"], match: /Minecraft\s*輕量/u },
-  { line: "Minecraft 高效主機", kind: "Minecraft Java 版", codes: ["TW-S"], match: /Minecraft\s*高效/u },
-  { line: "Minecraft 性能主機", kind: "Minecraft Java 版", codes: ["TW-P"], match: /Minecraft\s*性能/u },
-  { line: "Minecraft 極致主機", kind: "Minecraft Java 版", codes: ["TW-X"], match: /Minecraft\s*極致/u },
+  { line: "Minecraft 超值主機", kind: "Minecraft Java 版", codes: ["TW-E"], match: /Minecraft\s*超值/u, trackLine: false },
+  { line: "Minecraft 輕量主機", kind: "Minecraft Java 版", codes: ["TW-L"], match: /Minecraft\s*輕量/u, trackLine: false },
+  { line: "Minecraft 高效主機", kind: "Minecraft Java 版", codes: ["TW-S"], match: /Minecraft\s*高效/u, trackLine: false },
+  { line: "Minecraft 性能主機", kind: "Minecraft Java 版", codes: ["TW-P"], match: /Minecraft\s*性能/u, trackLine: false },
+  { line: "Minecraft 極致主機", kind: "Minecraft Java 版", codes: ["TW-X"], match: /Minecraft\s*極致/u, trackLine: false },
   { line: "Minecraft 基岩版主機", kind: "Minecraft 基岩版", codes: ["TW-BR"], match: /基岩/u },
-  { line: "Minecraft 抗攻擊服務", kind: "Minecraft 抗攻擊服務", codes: [], match: /抗攻擊服務/u },
+  { line: "Minecraft 抗攻擊服務", kind: "Minecraft Java 版", codes: [], match: /抗攻擊服務/u, trackLine: false },
   { line: "Palworld 幻獸帕魯", kind: "Palworld", codes: ["TW-PW"], match: /Palworld|幻獸帕魯/iu },
   { line: "Hytale 雲端主機", kind: "Hytale", codes: ["TW-HT"], match: /Hytale/iu },
   { line: "EPYC VPS 雲端主機", kind: "VPS 雲端主機", codes: ["TW-VPS-E"], match: /EPYC\s*VPS/iu },
@@ -33,7 +40,12 @@ export const PRODUCT_LINES: readonly ProductLine[] = [
 ];
 
 export const SERVICE_KINDS: readonly string[] = [...new Set(PRODUCT_LINES.map(product => product.kind))];
-export const SERVICE_LINES: readonly string[] = PRODUCT_LINES.map(product => product.line);
+/** 需要區分的產品線（通用的不列，模型也不能選）。 */
+export const SERVICE_LINES: readonly string[] = PRODUCT_LINES.filter(product => product.trackLine !== false).map(product => product.line);
+
+function scopeOfProduct(product: ProductLine): ServiceScope {
+  return { kind: product.kind, line: product.trackLine === false ? null : product.line };
+}
 
 const byLine = new Map(PRODUCT_LINES.map(product => [product.line, product]));
 
@@ -48,7 +60,7 @@ export function scopeFromPlanCode(code: string): ServiceScope | null {
       if ((upper === candidate || upper.startsWith(`${candidate}-`)) && candidate.length > length) { best = product; length = candidate.length; }
     }
   }
-  return best ? { kind: best.kind, line: best.line } : null;
+  return best ? scopeOfProduct(best) : null;
 }
 
 /** 服務名稱（可含「#編號 - 」前綴與「 - 方案代號」後綴）對應的產品線。 */
@@ -58,7 +70,7 @@ export function scopeFromProduct(title: string): ServiceScope | null {
   const byCode = code ? scopeFromPlanCode(code) : null;
   if (byCode) return byCode;
   const product = PRODUCT_LINES.find(item => item.match.test(name));
-  return product ? { kind: product.kind, line: product.line } : null;
+  return product ? scopeOfProduct(product) : null;
 }
 
 /** 客服單的服務範圍：先看開單帶的服務名稱，再看分類裡的方案代號。 */
@@ -72,7 +84,7 @@ export function scopeOfTicket(category: string | null | undefined, product: stri
 /** 整理模型給的範圍：只接受已知的種類與產品線，產品線一定要屬於該種類。 */
 export function normalizeScope(kind: string | null | undefined, line: string | null | undefined): ServiceScope {
   const product = line ? byLine.get(line) : undefined;
-  if (product) return { kind: product.kind, line: product.line };
+  if (product) return scopeOfProduct(product);
   return kind && SERVICE_KINDS.includes(kind) ? { kind, line: null } : ALL_SERVICES;
 }
 
