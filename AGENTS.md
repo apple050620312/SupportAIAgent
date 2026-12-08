@@ -28,7 +28,7 @@ Business logic must depend on domain ports, never directly on provider HTTP clie
 - `pnpm ingest:history --history <categorised.jsonl>`（歷史客服單學習，自動排除黃金測試集）
 - `pnpm embed:knowledge`（替沒有嵌入向量的知識補建向量）；文件索引用 `node --env-file=.env.agent --import tsx scripts/build-kb-index.ts` 重建
 - `pnpm review:knowledge`（擁有者在本機網頁批次審核待批准知識；只聽 127.0.0.1，遠端請用 SSH 通道）
-- `pnpm hygiene:knowledge [--dry-run] [--limit N]`（整理生效知識：相似知識交給模型判斷重複或矛盾，以較新的為準；一般知識直接下架並把名單寫到 `.agent-data/hygiene-revoked-*.json`，敏感或擁有者教的改成建議下架待審核。新學到的知識也會即時做同樣檢查；檢索時同一件事只回傳最新一筆，超過一年的價格／政策附上「可能已變動」提醒）
+- `pnpm hygiene:knowledge [--dry-run] [--limit N]`（整理生效知識：相似知識交給模型判斷重複或矛盾，以較新的為準；一般知識直接下架並把名單寫到 `.agent-data/hygiene-revoked-*.json`，敏感或擁有者教的改成建議下架待審核。新學到的知識也會即時檢查，但只能讓自己不生效，矛盾的既有知識一律建議下架待審核；檢索時同一件事只回傳一筆（擁有者教的或批准的敏感知識優先，其餘取最新），超過一年的價格／政策附上「可能已變動」提醒）
 - `pnpm reextract:images --transcripts transcripts`（看圖重新擷取含圖片的歷史客服單，結果全部待擁有者審核；批准新版才取代舊版）
 
 Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and commits. After every change, run tests and typecheck; run lint for source or configuration changes.
@@ -61,7 +61,7 @@ Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and comm
 
 1. ⏳ 在擁有者伺服器以測試模式試行，看好評率與學習品質。
 2. ✅ 2026-12-08 已在本機匯入 4937 張歷史客服單（生效 2744、待擁有者批准 563、略過 1630），知識日期為原客服單日期。保留測試集好結果：基準 35% → 學習後 38–42%（三輪之間的差異主要是轉真人的多寡與評審誤差；答對題數穩定約 40/173）。客服帳號名單仍待擁有者確認；嵌入金鑰未提供，目前用詞彙檢索。
-3. ✅ `pnpm eval:holdout`：以保留測試集評估新代理（評審模型 `JUDGE_MODEL_ID`，預設 gpt-6.1-sol），分「文件可回答／需要帳戶狀態」。`pnpm ingest:history --transcripts transcripts --holdout-only` 可只建立名單，先取得匯入前的基準分數。
+3. ✅ `pnpm eval:holdout`：以保留測試集評估新代理（2026-12-08 起附客戶圖片，並由模擬器依真人處理推測帳戶工具結果；`--no-account`、`--no-images` 可關閉，模擬模型 `SIMULATOR_MODEL_ID` 預設同評審）（評審模型 `JUDGE_MODEL_ID`，預設 gpt-6.1-sol），分「文件可回答／需要帳戶狀態」。`pnpm ingest:history --transcripts transcripts --holdout-only` 可只建立名單，先取得匯入前的基準分數。
 4. ✅ 2026-12-08 已移除舊草稿路徑（`agent-loop`、`learning`、`ticket-observer`、`discord-shadow`、`draft-verdict`、`discord-management`、舊公開頻道代理、`eval:golden` 與黃金測試集腳本）。
 5. ⏳ 帳務寫入（需擁有者確認 WHMCS API 與權限）。
 

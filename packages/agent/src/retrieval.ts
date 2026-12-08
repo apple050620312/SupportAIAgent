@@ -50,6 +50,11 @@ const STALE_SENSITIVE_MS = 365 * 86_400_000;
 /** 檢索結果之間相似度達到這個值視為同一件事，只留較新的。 */
 const SAME_SIMILARITY = 0.93;
 
+/** 可信度：擁有者教的、或經擁有者批准的敏感知識高於自動學到的。 */
+function trust(entry: KnowledgeEntry): number {
+  return entry.source === "owner" || entry.sensitive ? 1 : 0;
+}
+
 function passageFrom(entry: KnowledgeEntry, score: number, now = Date.now()): KnowledgePassage {
   const stale = entry.sensitive && now - entry.createdAt > STALE_SENSITIVE_MS;
   return {
@@ -87,7 +92,8 @@ export class LearnedKnowledgeRetriever implements KnowledgeRetriever {
       if (kept.length >= limit) break;
       const twin = kept.findIndex(other => entry.embedding && other.embedding && cosine(entry.embedding, other.embedding) >= SAME_SIMILARITY);
       if (twin < 0) kept.push(entry);
-      else if (entry.createdAt > kept[twin]!.createdAt) kept[twin] = entry;
+      // 擁有者教的或批准過的敏感知識優先，不會被自動學到的知識蓋掉；同等可信度才比新舊。
+      else if (trust(entry) > trust(kept[twin]!) || (trust(entry) === trust(kept[twin]!) && entry.createdAt > kept[twin]!.createdAt)) kept[twin] = entry;
     }
     const scores = new Map(scored.map(item => [item.entry.id, item.score]));
     return kept.map(entry => passageFrom(entry, scores.get(entry.id) ?? 0));

@@ -1,9 +1,10 @@
 /**
  * 用保留測試集評估新代理：每題只給客戶在真人回覆前說的話，看 AI 的第一個回應，再由評審模型對照真人客服的實際處理評分。
  *
- * 用法：pnpm eval:holdout [--transcripts transcripts] [--limit N] [--concurrency 5] [--staff-ids id,id]
+ * 用法：pnpm eval:holdout [--transcripts transcripts] [--limit N] [--concurrency 5] [--staff-ids id,id] [--no-account] [--no-images]
  * 需要先執行過 ingest-history（產生 .agent-data/holdout.json），或用 --holdout <檔案> 指定。
- * 評估不呼叫帳戶工具（歷史客服單沒有當時的帳戶狀態），結果分「文件可回答」與「需要帳戶狀態」兩類。
+ * 歷史客服單沒有當時的帳戶狀態：預設由模擬器依真人客服的處理推測工具結果（--no-account 則不提供帳戶工具）。
+ * 客戶附的圖片會一起交給代理（--no-images 關閉）。結果分「文件可回答」與「需要帳戶狀態」兩類。
  * 結果寫入 eval-results/（不進版控，內含客戶對話）。
  */
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
@@ -17,7 +18,7 @@ import { AgentStore, type TicketRecord, type TranscriptMessage } from "@support-
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
 import { agentPaths } from "./lib/agent-setup.js";
 import { docsRetriever } from "./lib/agent-services.js";
-import { JUDGE_SYSTEM, JUDGMENT_SCHEMA, buildCase, describeDecision, judgePrompt, summarizeResults, type CaseResult, type HoldoutCase } from "./lib/holdout-eval.js";
+import { JUDGE_SYSTEM, JUDGMENT_SCHEMA, SIMULATOR_SYSTEM, buildCase, dataUrlImageLoader, simulatedTools, simulatorPrompt, describeDecision, judgePrompt, summarizeResults, type CaseResult, type HoldoutCase } from "./lib/holdout-eval.js";
 import { detectStaff, parseTranscriptHtml, type ParsedTranscript } from "./lib/transcript-html.js";
 import { loadTicketKnowledge } from "./lib/ticket-support-setup.js";
 
@@ -29,7 +30,8 @@ for (const file of [".env.agent", ".env.ticket-support"]) {
 }
 const { values: args } = parseArgs({ options: {
   transcripts: { type: "string" }, holdout: { type: "string" }, limit: { type: "string" }, concurrency: { type: "string" },
-  "staff-ids": { type: "string" }, "min-staff-tickets": { type: "string" }
+  "staff-ids": { type: "string" }, "min-staff-tickets": { type: "string" },
+  "no-account": { type: "boolean", default: false }, "no-images": { type: "boolean", default: false }
 } });
 const env = process.env;
 const paths = agentPaths(env);
@@ -50,6 +52,14 @@ for (const name of files) {
 const staff = detectStaff(parsed, Number.parseInt(args["min-staff-tickets"] ?? "15", 10));
 for (const id of (args["staff-ids"] ?? "").split(",").map(value => value.trim()).filter(Boolean)) staff.add(id);
 const byId = new Map(parsed.map(transcript => [transcript.id, transcript]));
+// 考題要帶圖片時，只重新解析保留測試集那幾張（全部帶圖解析太耗記憶體）。
+if (!args["no-images"]) {
+  for (const id of holdoutIds) {
+    if (!byId.has(id)) continue;
+    const withImages = parseTranscriptHtml(id, await readFile(join(directory, `${id}.html`), "utf8"), { images: true });
+    if (withImages) byId.set(id, withImages);
+  }
+}
 const cases = holdoutIds.map(id => byId.get(id)).filter(transcript => transcript !== undefined)
   .map(transcript => buildCase(transcript, staff)).filter(item => item !== null)
   .slice(0, args.limit ? Number.parseInt(args.limit, 10) : undefined);
@@ -74,9 +84,12 @@ if (paths.knowledgeRoot) {
 const knowledge = new CombinedRetriever(docs, new LearnedKnowledgeRetriever(store, embedder));
 // 與正式環境一致：啟用依據檢查。
 const agentModel = createAgentModel(env);
-const agent = new SupportAgent({ model: agentModel, grounding: createGroundingChecker(agentModel), maxSteps: 12, timeoutMs: 150_000 });
+const agent = new SupportAgent({ model: agentModel, grounding: createGroundingChecker(agentModel), maxSteps: 12, timeoutMs: 150_000,
+  ...(args["no-images"] ? {} : { images: dataUrlImageLoader() }) });
 // 評審預設用不同的模型，避免自己評自己。
 const judge = createAgentModel(env, { modelId: env.JUDGE_MODEL_ID || "gpt-6.1-sol" });
+const simulatorModel = env.SIMULATOR_MODEL_ID ? createAgentModel(env, { modelId: env.SIMULATOR_MODEL_ID }) : judge;
+const withAccount = !args["no-account"];
 console.log(`文件知識 ${docs ? "已載入" : "無"}；學到的知識 ${store.activeKnowledge().length} 筆；嵌入 ${embedder ? "有" : "無"}`);
 
 async function retry<T>(task: () => Promise<T>, attempts = 3): Promise<T> {
@@ -90,13 +103,21 @@ async function retry<T>(task: () => Promise<T>, attempts = 3): Promise<T> {
 async function evaluate(item: HoldoutCase): Promise<CaseResult> {
   const start = item.question[0]?.at ?? Date.now();
   const ticket: TicketRecord = { channelId: `eval:${item.id}`, guildId: "eval", customerId: item.customerId, categoryId: null,
-    categoryLabel: item.category, state: "AI_ACTIVE", revision: 0, mode: "test", serviceRef: null, reviewThreadId: null, permissionMode: null,
+    categoryLabel: item.category, state: "AI_ACTIVE", revision: 0, mode: "test", serviceRef: null, reviewThreadId: null,
+    // 模擬客戶已同意唯讀查看，讓代理能查日誌與檔案；操作請求照常只記錄不執行。
+    permissionMode: withAccount ? "read_only" : null,
     createdAt: start, updatedAt: start };
   const transcript: TranscriptMessage[] = item.question.map((line, index) => ({ id: `${item.id}-${index}`, channelId: ticket.channelId,
-    authorId: item.customerId, role: "customer", content: scrubPersonalData(line.text), createdAt: line.at || start, delivered: true }));
+    authorId: item.customerId, role: "customer", content: scrubPersonalData(line.text), createdAt: line.at || start, delivered: true,
+    ...(line.images?.length ? { images: line.images } : {}) }));
+  const simulated = withAccount ? simulatedTools(async (tool, toolArgs) => {
+    const { output } = await retry(() => generateText({ model: simulatorModel, system: SIMULATOR_SYSTEM, prompt: scrubPersonalData(simulatorPrompt(item, tool, toolArgs)),
+      output: Output.json(), providerOptions: { openai: { store: false } }, abortSignal: AbortSignal.timeout(120_000) }));
+    return output;
+  }) : null;
   try {
-    const result = await retry(() => agent.run({ ticket, transcript, tools: null, knowledge,
-      accountUnavailableReason: "這是離線評估，無法查詢帳戶。需要帳戶資料或操作時，照正常流程追問客戶或問真人。" }));
+    const result = await retry(() => agent.run({ ticket, transcript, tools: simulated, knowledge,
+      ...(simulated ? {} : { accountUnavailableReason: "這是離線評估，無法查詢帳戶。需要帳戶資料或操作時，照正常流程追問客戶或問真人。" }) }));
     const { output } = await retry(() => generateText({ model: judge, system: JUDGE_SYSTEM, temperature: 0,
       prompt: scrubPersonalData(judgePrompt(item, result.decision)), output: Output.object({ schema: JUDGMENT_SCHEMA }),
       providerOptions: { openai: { store: false } }, abortSignal: AbortSignal.timeout(180_000) }));
@@ -123,7 +144,7 @@ await Promise.all(Array.from({ length: concurrency }, async () => {
 const summary = summarizeResults(results);
 const output = resolve("eval-results", `holdout-${new Date().toISOString().replace(/[:.]/gu, "-")}.json`);
 await mkdir(dirname(output), { recursive: true });
-await writeFile(output, JSON.stringify({ createdAt: new Date().toISOString(), model: env.MODEL_ID ?? null, judge: env.JUDGE_MODEL_ID || "gpt-6.1-sol",
+await writeFile(output, JSON.stringify({ createdAt: new Date().toISOString(), model: env.MODEL_ID ?? null, account: withAccount, images: !args["no-images"], judge: env.JUDGE_MODEL_ID || "gpt-6.1-sol",
   knowledge: store.activeKnowledge().length, summary, results }, null, 1));
 store.close();
 

@@ -24,12 +24,12 @@ describe("知識整理", () => {
     expect(store.getKnowledge(old.id)?.status).toBe("active");
   });
 
-  it("矛盾時以較新的為準：一般知識直接下架，敏感知識交給擁有者", async () => {
+  it("矛盾時以較新的為準，但既有知識一律交給擁有者審核才下架", async () => {
     const store = new AgentStore(":memory:");
     const general = add(store, { title: "備份上限 3 個", sourceRef: "a", createdAt: NOW - 100 * DAY }, [1, 0, 0]);
     const fresh = add(store, { title: "備份上限 5 個", sourceRef: "b", createdAt: NOW }, [0.98, 0.1, 0]);
-    expect(await reconcileNewKnowledge(store, judgeSays("conflict"), fresh)).toEqual({ type: "superseded", old: general.id });
-    expect(store.getKnowledge(general.id)?.status).toBe("revoked");
+    expect(await reconcileNewKnowledge(store, judgeSays("conflict"), fresh)).toMatchObject({ type: "proposed_retire", old: general.id });
+    expect(store.getKnowledge(general.id)?.status).toBe("active");
 
     const price = add(store, { title: "4GB 方案每月 150 元", sourceRef: "c", sensitive: true, createdAt: NOW - 400 * DAY }, [0, 1, 0]);
     const newPrice = add(store, { title: "4GB 方案每月 180 元", sourceRef: "d", createdAt: NOW }, [0, 0.98, 0.1]);
@@ -68,6 +68,12 @@ describe("知識整理", () => {
     expect(results.map(passage => passage.title)).not.toContain("方案價格 舊");
     expect(results.find(passage => passage.title === "方案價格 很舊")?.text).toContain("可能已變動");
     expect(results.find(passage => passage.title === "方案價格 新")?.text).not.toContain("可能已變動");
+    // 自動學到的較新知識不能蓋掉擁有者教的知識。
+    add(store, { title: "續約規則 擁有者", body: "到期前 7 天續約", source: "owner", sourceRef: "o", createdAt: NOW - 50 * DAY }, [0, 0, 1]);
+    add(store, { title: "續約規則 自動", body: "到期前 3 天續約", sourceRef: "e", createdAt: NOW }, [0, 0.01, 0.99]);
+    const renew = (await new LearnedKnowledgeRetriever(store).search("續約規則", 5)).map(passage => passage.title);
+    expect(renew).toContain("續約規則 擁有者");
+    expect(renew).not.toContain("續約規則 自動");
     expect(isStaleSensitive({ sensitive: true, createdAt: NOW - 400 * DAY }, NOW)).toBe(true);
   });
 });

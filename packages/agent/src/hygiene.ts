@@ -79,11 +79,6 @@ export type HygieneOutcome =
   | { readonly type: "superseded"; readonly old: string }
   | { readonly type: "proposed_retire"; readonly old: string; readonly proposal: string; readonly relation: KnowledgeRelation };
 
-/** 舊知識能否由系統自動下架：只限一般、非擁有者教的知識。 */
-function autoRetirable(entry: KnowledgeEntry): boolean {
-  return !entry.sensitive && entry.source !== "owner";
-}
-
 /** 建立「建議下架」：擁有者批准才會把舊知識下架。同一筆舊知識只提一次。 */
 export function proposeRetire(store: AgentStore, old: KnowledgeEntry, newer: KnowledgeEntry, relation: KnowledgeRelation, reason: string): KnowledgeEntry | null {
   const label = relation === "conflict" ? "與較新的知識矛盾" : "與較新的知識重複";
@@ -97,7 +92,8 @@ export function proposeRetire(store: AgentStore, old: KnowledgeEntry, newer: Kno
 /**
  * 新知識生效後與相似的舊知識比較：
  * - 完全重複：新的不再生效（保留較早那筆，避免同一件事重複出現）。
- * - 矛盾：較新的為準；舊的若是一般知識直接下架，否則交給擁有者審核。
+ * - 矛盾：新學到的知識不能自己下架既有知識，一律提出「建議下架」交給擁有者審核；
+ *   若新學到的反而是較舊的說法，只讓這筆新知識不生效。
  */
 export async function reconcileNewKnowledge(store: AgentStore, judge: KnowledgeJudge, entry: KnowledgeEntry, signal?: AbortSignal): Promise<HygieneOutcome> {
   if (entry.status !== "active" || entry.retire) return { type: "kept" };
@@ -115,11 +111,6 @@ export async function reconcileNewKnowledge(store: AgentStore, judge: KnowledgeJ
       store.decideKnowledge(entry.id, ["active"], "revoked", "auto:outdated");
       store.logEvent("knowledge_revoked", null, { knowledgeId: entry.id, reason: "outdated", by: other.id, detail: verdict.reason });
       return { type: "superseded", old: entry.id };
-    }
-    if (autoRetirable(older)) {
-      store.decideKnowledge(older.id, ["active"], "revoked", "auto:superseded");
-      store.logEvent("knowledge_revoked", null, { knowledgeId: older.id, reason: "superseded", by: entry.id, detail: verdict.reason });
-      return { type: "superseded", old: older.id };
     }
     const proposal = proposeRetire(store, older, newer, "conflict", verdict.reason);
     if (proposal) return { type: "proposed_retire", old: older.id, proposal: proposal.id, relation: "conflict" };
