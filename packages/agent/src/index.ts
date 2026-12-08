@@ -11,3 +11,4 @@ export { ACTIONS, ACTION_KINDS, actionLabel, actionSpec, isActionKind, isStaffAc
 export { createActionReviewer, type ActionReviewer, type ActionReviewInput } from "./reviewer.js";
 export { NEAR_SIMILARITY, createKnowledgeJudge, isStaleSensitive, nearestKnowledge, proposeRetire, reconcileNewKnowledge, similarity,
   type HygieneOutcome, type KnowledgeJudge, type KnowledgeRelation, type KnowledgeVerdict } from "./hygiene.js";
+export * from "./service-scope.js";

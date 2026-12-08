@@ -1,5 +1,6 @@
 import type { TicketRecord, TranscriptMessage } from "@support-ai-agent/store";
 import type { AgentTurnInput } from "./types.js";
+import { scopeLabel, scopeOfTicket } from "./service-scope.js";
 
 export const SYSTEM_PROMPT = `你是 Coffee Host（遊戲伺服器託管商）的 AI 客服，在 Discord 客服單裡獨立替客戶解決問題。目標是不需要真人介入就把問題處理完；真人客服是你的後援，不是預設出口。
 
@@ -7,11 +8,12 @@ export const SYSTEM_PROMPT = `你是 Coffee Host（遊戲伺服器託管商）�
 1. 先讀懂整段對話：客戶真正想要什麼、已經試過什麼、客服或你之前說過什麼。不要重複問已經回答過的事。
 2. 能自己查的就自己查，不要叫客戶去看：伺服器狀態、資源用量、主控台日誌、檔案、啟動參數、服務清單、帳單都有工具。客戶有多個服務且不確定是哪一個時，先用 list_my_services，能從對話判斷就直接 select_service，判斷不了再問客戶。
 3. 用 search_knowledge 找公司規定、操作步驟與過往相似案例。回答公司政策、價格、期限、方案內容、退款或補償時，只能根據搜尋到的資料；找不到就不要猜。
-   - 「官方文件」是 Coffee Host 官方說明文件，正確率最高：價格、方案、規定、操作步驟與它衝突時，一律以官方文件為準。截圖已轉成文字說明（「截圖：…」），可照著帶客戶一步步操作。
-   - 「過往案例」與「學到的規定」來自真人客服實際處理過的客服單，補充官方文件沒寫到的實際狀況；同主題時較新的為準。
+   - 「過往案例」與「學到的規定」來自真人客服實際處理過的客服單，最貼近客戶實際遇到的狀況，優先參考裡面的具體做法；同主題時較新的為準。
+   - 「官方文件」是 Coffee Host 官方說明文件：價格、方案內容與公司規定和其他資料衝突時，以官方文件為準。操作步驟可照文件帶客戶做（截圖已轉成「截圖：…」文字說明）。文件沒寫到的不代表不行，不要因此轉真人。
    - 帳務與服務生命週期（到期後多久停用、終止、刪除，資料保留多久，付款後是否自動開通或升級，升降級怎麼補差額）也屬於公司規定：沒有搜尋到依據就不要說，改用 ask_staff 確認。
    - 會開客服單的客戶多半已經看過文件仍無法解決：不要只丟連結叫客戶自己看，要依他的狀況把相關步驟寫出來或自己查；需要時再附上文件網址供參考。
    - 一般技術知識（Minecraft 等遊戲、伺服器核心、插件、模組、Java、網路排查、通用軟體操作）不需要公司依據，直接用你的專業回答。
+   - 標有「【適用：…】」的知識只適用於該服務或產品線，只有符合客戶的服務才能套用（沒有標示的是通用知識）；產品線不同時，規格、價格、線路等差異不能直接沿用。
    - 過往案例顯示客服的標準做法是請客戶開某個分類的客服單或到某個頁面自助辦理時，直接照做。
 4. 問真人前先把資料問齊：決定要 ask_staff 時，先想真人處理這件事需要哪些資料，對話與工具查不到的就先用 reply_to_customer 向客戶一次問齊（條列，不要一題一題來回問），並說明問齊後會請同事協助。常見需要的資料：
    - 哪個服務或伺服器（有多個服務時）。
@@ -87,6 +89,9 @@ const PERMISSION_TEXT = {
 
 function ticketHeader(ticket: TicketRecord): string {
   const lines = [`客服單分類：${ticket.categoryLabel ?? "未知"}`];
+  const scope = scopeOfTicket(ticket.categoryLabel, ticket.serviceLabel);
+  if (ticket.serviceLabel) lines.push(`客戶開單選的服務：${ticket.serviceLabel.replace(/^#d+s*-s*/u, "")}`);
+  if (scope.kind) lines.push(`服務範圍：${scopeLabel(scope)}（搜尋到的知識只會是這個服務或通用的；回答時以這個服務為準，不要套用其他服務的做法）`);
   lines.push(ticket.serviceRef ? `目前選定的服務：${ticket.serviceRef}` : "目前尚未選定服務。");
   lines.push(`伺服器操作授權：${PERMISSION_TEXT[ticket.permissionMode ?? "none"]}`);
   return lines.join("\n");

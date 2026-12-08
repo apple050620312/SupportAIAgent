@@ -18,7 +18,6 @@
     "eval:holdout": "corepack pnpm build && node --import tsx scripts/eval-holdout.ts",
     "embed:knowledge": "corepack pnpm build && node --import tsx scripts/embed-knowledge.ts",
     "review:knowledge": "corepack pnpm build && node --import tsx scripts/review-knowledge.ts",
-    "reextract:images": "corepack pnpm build && node --import tsx scripts/reextract-history-images.ts",
     "import:docs": "corepack pnpm build && node --import tsx scripts/import-docs.ts",
     "ingest:history": "corepack pnpm build && node --import tsx scripts/ingest-history.ts",
     "eval:mock": "corepack pnpm build && vitest run scripts/test/support-flow.test.ts scripts/test/support-security.test.ts scripts/test/read-only-providers.test.ts scripts/test/support-knowledge-flow.test.ts",

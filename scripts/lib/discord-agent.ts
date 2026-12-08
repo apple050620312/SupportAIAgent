@@ -48,6 +48,8 @@ export interface OpeningInfo {
   readonly customerId: string;
   readonly categoryLabel: string | null;
   readonly serviceRef: string | null;
+  /** 開單訊息帶的服務名稱（去掉服務編號），用來判斷知識適用的服務範圍。 */
+  readonly serviceLabel: string | null;
 }
 
 interface EmbedLike { readonly title: string | null; readonly url: string | null }
@@ -74,7 +76,8 @@ export function parseOpening(message: OpenerMessage, ticketBotId: string, servic
       if (url.origin === servicePage.origin && url.pathname === servicePage.pathname && url.searchParams.get("id") === id) serviceRef = `whmcs-service:${id}`;
     } catch { serviceRef = null; }
   }
-  return { customerId: users[0]!, categoryLabel: title.replace(/^[^\s．]+．\s*/u, ""), serviceRef };
+  const serviceLabel = id ? (product?.title ?? "").replace(/^#\d+\s*-\s*/u, "").trim().slice(0, 200) || null : null;
+  return { customerId: users[0]!, categoryLabel: title.replace(/^[^\s．]+．\s*/u, ""), serviceRef, serviceLabel };
 }
 
 export function isClosedNotice(message: OpenerMessage, ticketBotId: string): boolean {
@@ -235,6 +238,24 @@ export class DiscordAgentAdapter {
     };
   }
 
+  /**
+   * 把客服加進私人討論串而不通知任何人：先發一則暫時訊息，再把它編輯成逐一提及每位客服。
+   * 編輯訊息加入的提及不會發送通知，但被提及的人會加入討論串。身分組提及在私人討論串會漏人，所以逐一提及成員。
+   */
+  async #inviteStaff(thread: ThreadChannel): Promise<void> {
+    const staff = [...await this.#staffMemberIds().catch(() => new Set<string>())];
+    // 每則訊息最多 2000 字、提及上限 100 人；分批處理。
+    for (let index = 0; index < staff.length; index += 50) {
+      const batch = staff.slice(index, index + 50);
+      try {
+        const placeholder = await thread.send({ content: "正在初始化討論串…", allowedMentions: noMentions });
+        await placeholder.edit({ content: batch.map(id => `<@${id}>`).join(" "), allowedMentions: { users: batch } });
+      } catch (error) {
+        console.error(JSON.stringify({ event: "preview_thread_invite_failed", threadId: thread.id, error: error instanceof Error ? error.message : String(error) }));
+      }
+    }
+  }
+
   /** 每張客服單一個私人預覽討論串；客戶看不到。 */
   #previewThread(ticket: TicketRecord): Promise<ThreadChannel> {
     const existing = this.#threadLocks.get(ticket.channelId);
@@ -256,8 +277,7 @@ export class DiscordAgentAdapter {
       }
       const thread = await channel.threads.create({ name: PREVIEW_THREAD_NAME, type: ChannelType.PrivateThread, invitable: false });
       this.store.updateTicket(ticket.channelId, { reviewThreadId: thread.id });
-      const staff = await this.#staffMemberIds().catch(() => new Set<string>());
-      for (const id of [...staff].slice(0, 50)) await thread.members.add(id).catch(() => undefined);
+      await this.#inviteStaff(thread);
       return thread;
     })();
     this.#threadLocks.set(ticket.channelId, work);
@@ -479,7 +499,8 @@ export class DiscordAgentAdapter {
 
   #admit(channel: TextChannel, opening: OpeningInfo, options: { greet?: { displayName?: string } } = {}): TicketRecord {
     const ticket = this.#agent.openTicket({ channelId: channel.id, guildId: channel.guildId, customerId: opening.customerId,
-      categoryId: channel.parentId, categoryLabel: opening.categoryLabel, mode: this.modeFor(channel.parentId), serviceRef: opening.serviceRef }, options);
+      categoryId: channel.parentId, categoryLabel: opening.categoryLabel, mode: this.modeFor(channel.parentId), serviceRef: opening.serviceRef,
+        serviceLabel: opening.serviceLabel }, options);
     this.log({ event: "ticket_admitted", channelId: channel.id, mode: ticket.mode });
     return ticket;
   }
@@ -503,7 +524,7 @@ export class DiscordAgentAdapter {
           if (message.author.bot || message.webhookId) continue;
           const allow = channel.permissionOverwrites.cache.get(message.author.id)?.allow;
           if (!allow?.has(PermissionFlagsBits.SendMessages) || await this.isStaff(message.author.id)) continue;
-          opening = { customerId: message.author.id, categoryLabel: null, serviceRef: null };
+          opening = { customerId: message.author.id, categoryLabel: null, serviceRef: null, serviceLabel: null };
           break;
         }
       }

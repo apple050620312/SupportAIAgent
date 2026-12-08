@@ -9,6 +9,8 @@ import type { ParsedTranscript } from "./transcript-html.js";
 export interface HoldoutCase {
   readonly id: string;
   readonly category: string | null;
+  /** 開單訊息帶的服務名稱。 */
+  readonly service?: string | null;
   readonly customerId: string;
   /** 客服第一次回覆前，客戶的訊息。 */
   readonly question: readonly { readonly at: number; readonly text: string; readonly images?: readonly string[] }[];
@@ -27,7 +29,7 @@ export function buildCase(transcript: ParsedTranscript, staff: ReadonlySet<strin
   if (!question.length) return null;
   const reference = lines.slice(firstStaff).filter(line => isStaff(line.authorId) || line.authorId === customerId)
     .map(line => `${isStaff(line.authorId) ? "客服" : "客戶"}：${JSON.stringify(line.text)}`).join("\n").slice(0, 6_000);
-  return { id: transcript.id, category: transcript.category, customerId, question, reference };
+  return { id: transcript.id, category: transcript.category, service: transcript.service, customerId, question, reference };
 }
 
 export type Verdict = "correct" | "partial" | "wrong" | "appropriate_escalation" | "unnecessary_escalation";

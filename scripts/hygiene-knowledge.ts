@@ -34,6 +34,8 @@ for (const older of withVectors) {
   let best: { newer: KnowledgeEntry; similarity: number } | undefined;
   for (const newer of withVectors) {
     if (newer.id === older.id || newer.createdAt < older.createdAt || (newer.createdAt === older.createdAt && newer.id < older.id)) continue;
+    // 不同服務範圍的知識各自成立，不互相比較。
+    if (older.scopeKind !== newer.scopeKind || older.scopeLine !== newer.scopeLine) continue;
     const value = similarity(older, newer);
     if (value >= NEAR_SIMILARITY && (!best || value > best.similarity)) best = { newer, similarity: value };
   }

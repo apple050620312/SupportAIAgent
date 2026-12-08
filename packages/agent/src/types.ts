@@ -1,5 +1,6 @@
 import type { PermissionMode, TicketRecord, TranscriptMessage } from "@support-ai-agent/store";
 import type { ServerActionKind } from "./actions.js";
+import type { ServiceScope } from "./service-scope.js";
 
 /**
  * 綁定在已驗證客服單客戶身上的帳戶工具。由可信任的主程式建立；
@@ -42,7 +43,8 @@ export interface KnowledgePassage {
 }
 
 export interface KnowledgeRetriever {
-  search(query: string, limit: number, signal?: AbortSignal): Promise<KnowledgePassage[]>;
+  /** scope 是這張客服單的服務範圍：其他服務種類的知識不會回傳。 */
+  search(query: string, limit: number, signal?: AbortSignal, scope?: ServiceScope): Promise<KnowledgePassage[]>;
   /** 讀取文件全文（只適用於 docs）。 */
   read?(ref: string, signal?: AbortSignal): Promise<string | null>;
 }

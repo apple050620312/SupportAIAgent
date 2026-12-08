@@ -1,6 +1,7 @@
 import { jsonSchema, stepCountIs, tool, ToolLoopAgent, type FilePart, type LanguageModel, type TextPart, type ToolSet } from "ai";
 import { MAX_TURN_IMAGES, type ImageLoader } from "./images.js";
 import { buildTurnPrompt, SYSTEM_PROMPT } from "./prompt.js";
+import { scopeOfTicket } from "./service-scope.js";
 import { ACTION_KINDS, ACTIONS, isActionKind, type ServerActionKind } from "./actions.js";
 import type {
   AgentDecision, AgentToolCall, AgentTurnInput, AgentTurnResult, KnowledgePassage
@@ -125,7 +126,7 @@ export class SupportAgent {
         inputSchema: jsonSchema<{ query: string }>({ type: "object", properties: { query: { type: "string", minLength: 1, maxLength: 300 } },
           required: ["query"], additionalProperties: false }),
         execute: ({ query }) => record("search_knowledge", async () => {
-          const results = await input.knowledge.search(query, 6, signal);
+          const results = await input.knowledge.search(query, 6, signal, scopeOfTicket(input.ticket.categoryLabel, input.ticket.serviceLabel));
           if (!results.length) return "沒有找到相關資料。";
           return results.map(passage => {
             const existing = [...passages.values()].find(item => item.ref === passage.ref && item.text === passage.text);

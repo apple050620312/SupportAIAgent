@@ -5,7 +5,7 @@ const PNG = `data:image/png;base64,${Buffer.from("png-bytes").toString("base64")
 
 describe("保留測試集評估", () => {
   it("考題保留客戶在客服回覆前附的圖片", () => {
-    const item = buildCase({ id: "transcript-1", category: "伺服器問題", customerId: "c", lines: [
+    const item = buildCase({ id: "transcript-1", category: "伺服器問題", service: null, customerId: "c", lines: [
       { authorId: "c", bot: false, at: 1, text: "開不起來 [圖片 1]", images: [PNG] },
       { authorId: "s", bot: false, at: 2, text: "請換 Java 21" }
     ] } as never, new Set(["s"]));

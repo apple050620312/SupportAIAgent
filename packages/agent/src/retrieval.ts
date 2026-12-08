@@ -1,5 +1,6 @@
 import type { AgentStore, KnowledgeEntry } from "@support-ai-agent/store";
 import type { KnowledgePassage, KnowledgeRetriever } from "./types.js";
+import { sameScope, scopeCompatible, scopeLabel, type ServiceScope } from "./service-scope.js";
 
 /** 文字嵌入向量；未設定官方 OpenAI 金鑰時不使用，改用詞彙檢索。 */
 export interface Embedder {
@@ -55,10 +56,15 @@ function trust(entry: KnowledgeEntry): number {
   return entry.source === "owner" || entry.sensitive ? 1 : 0;
 }
 
+export function scopeOf(entry: Pick<KnowledgeEntry, "scopeKind" | "scopeLine">): ServiceScope {
+  return { kind: entry.scopeKind, line: entry.scopeLine };
+}
+
 function passageFrom(entry: KnowledgeEntry, score: number, now = Date.now()): KnowledgePassage {
   const stale = entry.sensitive && now - entry.createdAt > STALE_SENSITIVE_MS;
+  const scope = scopeOf(entry);
   return {
-    id: "", origin: entry.kind === "case" ? "case" : "learned", title: entry.title, ref: `learned:${entry.id}`,
+    id: "", origin: entry.kind === "case" ? "case" : "learned", title: scope.kind ? `【適用：${scopeLabel(scope)}】${entry.title}` : entry.title, ref: `learned:${entry.id}`,
     text: stale ? `（注意：這是超過一年前的價格或政策，可能已變動；回答前先查官網或問真人確認，不要直接報價）
 ${entry.body}` : entry.body,
     // 以知識成立的時間為準（歷史客服單為原日期）；批准時間不代表規定是新的。
@@ -71,8 +77,9 @@ export class LearnedKnowledgeRetriever implements KnowledgeRetriever {
   constructor(private readonly store: AgentStore, private readonly embedder?: Embedder,
     private readonly minimum = { semantic: 0.35, lexical: 0.08 }) {}
 
-  async search(query: string, limit: number, signal?: AbortSignal): Promise<KnowledgePassage[]> {
-    const entries = this.store.activeKnowledge();
+  async search(query: string, limit: number, signal?: AbortSignal, scope?: ServiceScope): Promise<KnowledgePassage[]> {
+    // 其他服務種類的知識不給（例如 Minecraft 客服單看不到 Palworld 的做法）。
+    const entries = this.store.activeKnowledge().filter(entry => scopeCompatible(scopeOf(entry), scope));
     if (!entries.length) return [];
     let queryVector: number[] | undefined;
     if (this.embedder && entries.some(entry => entry.embedding)) {
@@ -82,15 +89,18 @@ export class LearnedKnowledgeRetriever implements KnowledgeRetriever {
       const lexical = lexicalScore(query, knowledgeText(entry));
       const semantic = queryVector && entry.embedding ? cosine(queryVector, entry.embedding) : undefined;
       const passes = semantic !== undefined ? semantic >= this.minimum.semantic || lexical >= this.minimum.lexical * 2 : lexical >= this.minimum.lexical;
-      // 同分時較新的優先：新規定取代舊規定。
-      const score = (semantic ?? lexical) + entry.createdAt / 1e15;
+      // 同分時較新的優先：新規定取代舊規定。同種服務但不同產品線的稍微降低，符合客戶產品線的優先。
+      const otherLine = Boolean(scope?.line && entry.scopeLine && entry.scopeLine !== scope.line);
+      const score = (semantic ?? lexical) - (otherLine ? 0.05 : 0) + entry.createdAt / 1e15;
       return { entry, score, passes };
     }).filter(item => item.passes).sort((left, right) => right.score - left.score);
     // 同一件事的多筆知識只留最新的一筆，避免舊說法和新說法同時出現。
     const kept: KnowledgeEntry[] = [];
     for (const { entry } of scored) {
       if (kept.length >= limit) break;
-      const twin = kept.findIndex(other => entry.embedding && other.embedding && cosine(entry.embedding, other.embedding) >= SAME_SIMILARITY);
+      // 只有適用範圍相同才算同一件事：不同服務的相似說法各自成立。
+      const twin = kept.findIndex(other => sameScope(scopeOf(entry), scopeOf(other)) && entry.embedding && other.embedding
+        && cosine(entry.embedding, other.embedding) >= SAME_SIMILARITY);
       if (twin < 0) kept.push(entry);
       // 擁有者教的或批准過的敏感知識優先，不會被自動學到的知識蓋掉；同等可信度才比新舊。
       else if (trust(entry) > trust(kept[twin]!) || (trust(entry) === trust(kept[twin]!) && entry.createdAt > kept[twin]!.createdAt)) kept[twin] = entry;
@@ -108,13 +118,14 @@ export class CombinedRetriever implements KnowledgeRetriever {
     return this.docs?.read ? this.docs.read(ref, signal) : null;
   }
 
-  async search(query: string, limit: number, signal?: AbortSignal): Promise<KnowledgePassage[]> {
-    const docLimit = Math.max(3, Math.ceil(limit / 2));
+  async search(query: string, limit: number, signal?: AbortSignal, scope?: ServiceScope): Promise<KnowledgePassage[]> {
+    const docLimit = 3;
     const [docs, learned] = await Promise.all([
       this.docs ? this.docs.search(query, docLimit, signal).catch(() => []) : [],
-      this.learned.search(query, limit, signal).catch(() => [])
+      this.learned.search(query, limit, signal, scope).catch(() => [])
     ]);
-    // 官方說明文件正確率最高，排在最前面；學到的知識補充實際處理經驗。
-    return [...docs.slice(0, docLimit), ...learned.slice(0, limit)];
+    // 過往案例最貼近客戶實際遇到的狀況，排前面；官方文件固定附上最相關的幾段，價格與規定以文件為準。
+    // （2026-12-08 評估：文件排最前面會擠掉案例裡的具體解法，並讓 AI 更常不必要地轉真人。）
+    return [...learned.slice(0, limit), ...docs.slice(0, docLimit)];
   }
 }

@@ -25,12 +25,11 @@ Business logic must depend on domain ports, never directly on provider HTTP clie
 - `pnpm lint`
 - `pnpm dev`
 - `pnpm start:agent`（自主客服代理，設定見 `.env.agent.example`）
-- `pnpm ingest:history --history <categorised.jsonl>`（歷史客服單學習，自動排除黃金測試集）
+- `pnpm ingest:history --history <categorised.jsonl>`（歷史客服單學習，自動排除黃金測試集）；`--transcripts transcripts` 會帶客服單圖片（`--no-images` 關閉），並依開單訊息的服務與分類標記知識的適用範圍（服務種類／產品線，見 `packages/agent/src/service-scope.ts`）。檢索時其他服務種類的知識不會給 AI，知識整理也只比較同範圍的知識。知識一律存純文字，不用 Markdown
 - `pnpm embed:knowledge`（替沒有嵌入向量的知識補建向量）；文件索引用 `node --env-file=.env.agent --import tsx scripts/build-kb-index.ts` 重建
 - `pnpm review:knowledge`（擁有者在本機網頁批次審核待批准知識；只聽 127.0.0.1，遠端請用 SSH 通道）
 - `pnpm hygiene:knowledge [--dry-run] [--limit N]`（整理生效知識：相似知識交給模型判斷重複或矛盾，以較新的為準；一般知識直接下架並把名單寫到 `.agent-data/hygiene-revoked-*.json`，敏感或擁有者教的改成建議下架待審核。新學到的知識也會即時檢查，但只能讓自己不生效，矛盾的既有知識一律建議下架待審核；檢索時同一件事只回傳一筆（擁有者教的或批准的敏感知識優先，其餘取最新），超過一年的價格／政策附上「可能已變動」提醒）
-- `pnpm import:docs --source <Coffee-Host/docs 路徑>`（把官方說明文件轉成知識庫 Markdown：截圖由看圖模型寫成文字說明並快取於 `.agent-data/doc-image-captions.json`，每頁附官方網址；轉完用 build-kb-index 重建向量。官方文件在檢索中排最前面，與其他知識衝突時以官方文件為準）
-- `pnpm reextract:images --transcripts transcripts`（看圖重新擷取含圖片的歷史客服單，結果全部待擁有者審核；批准新版才取代舊版）
+- `pnpm import:docs --source <Coffee-Host/docs 路徑>`（把官方說明文件轉成知識庫 Markdown：截圖由看圖模型寫成文字說明並快取於 `.agent-data/doc-image-captions.json`，每頁附官方網址；轉完用 build-kb-index 重建向量。檢索時附上最相關的 3 段，價格、方案與規定衝突時以官方文件為準；2026-12-08 評估顯示把文件排在案例前面會擠掉具體解法，所以案例仍排前面）
 
 Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and commits. After every change, run tests and typecheck; run lint for source or configuration changes.
 

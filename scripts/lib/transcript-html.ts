@@ -16,6 +16,8 @@ export interface TranscriptLine {
 export interface ParsedTranscript {
   readonly id: string;
   readonly category: string | null;
+  /** 開單訊息帶的服務名稱（例如「臺灣｜Minecraft 性能主機 - TW-P-8G」，已去掉服務編號）；沒有指定服務時為 null。 */
+  readonly service: string | null;
   /** 開單者（客戶）；由開單訊息提及的名稱對應，對應不到時取第一位非 bot 發言者。 */
   readonly customerId: string | null;
   readonly createdAt: number;
@@ -120,6 +122,7 @@ export function parseTranscriptHtml(id: string, source: string, options: { image
   const profiles = profilesOf(html);
   const lines: TranscriptLine[] = [];
   let category: string | null = null;
+  let service: string | null = null;
   let mentioned: string | null = null;
   for (const match of html.matchAll(/<discord-message ([^>]*)>([\s\S]*?)<\/discord-message>/gu)) {
     const attributes = match[1] ?? "";
@@ -131,6 +134,9 @@ export function parseTranscriptHtml(id: string, source: string, options: { image
     if (bot && category === null) {
       const title = /embed-title="([^"]+)"/u.exec(inner)?.[1];
       if (title) category = decodeEntities(title).replace(/^[^\p{L}\p{N}]+/u, "").trim() || null;
+      // 開單訊息的第二個嵌入是客戶選的服務：「#服務編號 - 產品名稱 - 方案代號」。
+      const product = /embed-title="#\d+ - ([^"]+)"/u.exec(inner)?.[1];
+      if (product) service = decodeEntities(product).trim() || null;
       const mention = /<discord-mention type="user">([^<]+)<\/discord-mention>/u.exec(inner)?.[1];
       if (mention) mentioned = decodeEntities(mention);
     }
@@ -142,7 +148,7 @@ export function parseTranscriptHtml(id: string, source: string, options: { image
   const byName = mentioned ? Object.entries(profiles).find(([, profile]) => !profile.bot && profile.author === mentioned)?.[0] : undefined;
   const customerId = byName ?? lines.find(line => !line.bot)?.authorId ?? null;
   const names = Object.fromEntries(Object.entries(profiles).filter(([, profile]) => profile.author).map(([key, profile]) => [key, profile.author ?? ""]));
-  return { id, category, customerId, createdAt: lines[0]?.at ?? 0, lines, names };
+  return { id, category, service, customerId, createdAt: lines[0]?.at ?? 0, lines, names };
 }
 
 /** 在至少 minTickets 張別人的客服單發言過的帳號視為客服（客戶通常只出現在自己的單）。 */

@@ -1,6 +1,7 @@
 import { generateText, jsonSchema, Output, type LanguageModel } from "ai";
 import type { AgentStore, KnowledgeEntry } from "@support-ai-agent/store";
-import { cosine, knowledgeText, lexicalScore } from "./retrieval.js";
+import { cosine, knowledgeText, lexicalScore, scopeOf } from "./retrieval.js";
+import { sameScope } from "./service-scope.js";
 
 /**
  * 知識整理：找出重複、互相矛盾的知識，以及可能過時的價格與政策。
@@ -29,7 +30,8 @@ export function similarity(left: KnowledgeEntry, right: KnowledgeEntry): number 
 
 /** 和 entry 最像的幾筆生效知識（不含自己）。 */
 export function nearestKnowledge(entry: KnowledgeEntry, pool: readonly KnowledgeEntry[], limit = 3, threshold = NEAR_SIMILARITY): { entry: KnowledgeEntry; similarity: number }[] {
-  return pool.filter(other => other.id !== entry.id)
+  // 只比較適用範圍相同的知識：不同服務的相似說法不算重複或矛盾。
+  return pool.filter(other => other.id !== entry.id && sameScope(scopeOf(entry), scopeOf(other)))
     .map(other => ({ entry: other, similarity: similarity(entry, other) }))
     .filter(item => item.similarity >= threshold)
     .sort((left, right) => right.similarity - left.similarity)

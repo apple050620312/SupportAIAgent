@@ -126,7 +126,7 @@ describe("Discord 介接", () => {
 
   it("解析開單訊息的客戶、分類與服務", () => {
     expect(parseOpening(opener(), bot, new URL("https://billing.example.com/admin/clientsservices.php")))
-      .toEqual({ customerId: CUSTOMER, categoryLabel: "售後服務 - 伺服器問題", serviceRef: "whmcs-service:42" });
+      .toEqual({ customerId: CUSTOMER, categoryLabel: "售後服務 - 伺服器問題", serviceRef: "whmcs-service:42", serviceLabel: "Minecraft 4GB" });
   });
 
   it("拒絕偽造或不明確的開單訊息", () => {

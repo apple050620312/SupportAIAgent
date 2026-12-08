@@ -4,6 +4,7 @@
  * 用法：
  *   pnpm ingest:history --transcripts transcripts [--dry-run]       # Discord HTML 匯出資料夾
  *   pnpm ingest:history --history categorised.jsonl [--dry-run]     # JSONL 紀錄
+ * 客服單附的圖片會一起交給模型（--no-images 關閉）；開單訊息的服務與分類會標成知識的適用範圍。
  * 選項：--holdout-only（只建立保留測試集，不學習）、--holdout N（預設 200）、--golden <golden_set.json>、--limit N、--staff-ids id,id、
  *       --min-staff-tickets N、--exclude-window 2026-08-01:2026-11-30
  *
@@ -30,7 +31,8 @@ for (const file of [".env.agent", ".env.ticket-support"]) {
 const { values: args } = parseArgs({ options: {
   history: { type: "string" }, transcripts: { type: "string" }, golden: { type: "string" }, limit: { type: "string" },
   "staff-ids": { type: "string" }, "min-staff-tickets": { type: "string" }, "exclude-window": { type: "string" },
-  holdout: { type: "string" }, concurrency: { type: "string" }, "holdout-only": { type: "boolean" }, "dry-run": { type: "boolean" }
+  holdout: { type: "string" }, concurrency: { type: "string" }, "holdout-only": { type: "boolean" }, "dry-run": { type: "boolean" },
+  "no-images": { type: "boolean" }
 } });
 if (!args.history === !args.transcripts) {
   throw new Error("用法：pnpm ingest:history (--transcripts <資料夾> | --history <categorised.jsonl>) [--dry-run] [--limit N]");
@@ -56,6 +58,7 @@ if (args["exclude-window"]) {
 
 // ── 讀取 ──────────────────────────────────────────────────
 let tickets: HistoryTicket[];
+let staffIds: ReadonlySet<string> | null = null;
 if (args.transcripts) {
   const directory = resolve(args.transcripts);
   const files = (await readdir(directory)).filter(name => /^transcript-\d+\.html$/u.test(name));
@@ -71,6 +74,7 @@ if (args.transcripts) {
   for (const transcript of parsed) for (const [id, name] of Object.entries(transcript.names)) names.set(id, name);
   console.log(`判定為客服的帳號（${staff.size}）：${[...staff].map(id => `${names.get(id) ?? "?"}（${id}）`).join("、")}`);
   console.log("若有誤，用 --staff-ids 補上漏掉的客服，或調整 --min-staff-tickets。");
+  staffIds = staff;
   tickets = parsed.map(transcript => historyFromTranscript(transcript, staff)).filter(ticket => ticket !== null);
 } else {
   const lines = (await readFile(resolve(args.history ?? ""), "utf8")).split(/\r?\n/u);
@@ -131,10 +135,17 @@ await Promise.all(Array.from({ length: concurrency }, async () => {
     const ticket = candidates[next++];
     if (!ticket) break;
     // 失敗時重試幾次：供應商偶爾會有暫時性錯誤。
+    // 處理到這張時才帶圖重新解析（全部一起帶圖解析太耗記憶體），讓模型看得到截圖。
+    let full: HistoryTicket = ticket;
+    if (args.transcripts && !args["no-images"]) {
+      const source = await readFile(join(resolve(args.transcripts), `${ticket.id}.html`), "utf8").catch(() => null);
+      const parsed = source ? parseTranscriptHtml(ticket.id, source, { images: true }) : null;
+      full = (parsed && staffIds ? historyFromTranscript(parsed, staffIds) : null) ?? ticket;
+    }
     let entry = undefined;
     for (let attempt = 0; attempt < 3 && entry === undefined; attempt++) {
-      entry = await learner.fromHistoricalTicket(ticket.id, ticket.category, scrubPersonalData(ticket.text), AbortSignal.timeout(120_000), ticket.createdAt)
-        .catch(() => undefined);
+      entry = await learner.fromHistoricalTicket(full.id, full.category, scrubPersonalData(full.text), AbortSignal.timeout(180_000), full.createdAt,
+        full.images ?? [], full.service ?? null).catch(() => undefined);
     }
     if (entry === undefined) counts.failed++;
     else if (entry === null) counts.skipped++;

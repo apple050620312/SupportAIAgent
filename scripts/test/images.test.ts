@@ -49,7 +49,7 @@ describe("代理看得到客戶附的圖片", () => {
     const loader: ImageLoader = { load: url => Promise.resolve(url.endsWith("broken.png") ? null : { data: new Uint8Array([1, 2, 3]), mediaType: "image/png" }) };
     const agent = new SupportAgent({ model, images: loader });
     const ticket: TicketRecord = { channelId: "c", guildId: "g", customerId: "cust", categoryId: null, categoryLabel: null, state: "AI_ACTIVE",
-      revision: 0, mode: "test", serviceRef: null, reviewThreadId: null, permissionMode: null, createdAt: 0, updatedAt: 0 };
+      revision: 0, mode: "test", serviceRef: null, serviceLabel: null, reviewThreadId: null, permissionMode: null, createdAt: 0, updatedAt: 0 };
     await agent.run({ ticket, tools: null, knowledge: { search: () => Promise.resolve([]) }, transcript: [
       { id: "m1", channelId: "c", role: "customer", authorId: "cust", content: "開不起來", createdAt: 1, delivered: true,
         images: ["https://cdn.discordapp.com/error.png", "https://cdn.discordapp.com/broken.png"] }
@@ -64,7 +64,7 @@ describe("代理看得到客戶附的圖片", () => {
     const model = new MockLanguageModelV4({ doGenerate: [replyCall] });
     const agent = new SupportAgent({ model });
     const ticket = { channelId: "c", guildId: "g", customerId: "cust", categoryId: null, categoryLabel: null, state: "AI_ACTIVE" as const,
-      revision: 0, mode: "test" as const, serviceRef: null, reviewThreadId: null, permissionMode: null, createdAt: 0, updatedAt: 0 };
+      revision: 0, mode: "test" as const, serviceRef: null, serviceLabel: null, reviewThreadId: null, permissionMode: null, createdAt: 0, updatedAt: 0 };
     await agent.run({ ticket, tools: null, knowledge: { search: () => Promise.resolve([]) }, transcript: [
       { id: "m1", channelId: "c", role: "customer", authorId: "cust", content: "看圖", createdAt: 1, delivered: true, images: ["https://cdn.discordapp.com/a.png"] }
     ] });
@@ -108,32 +108,29 @@ describe("歷史客服單的圖片", () => {
   });
 });
 
-describe("看圖重新擷取與重新審核", () => {
-  const learnCall = (learn: boolean) => ({ content: [{ type: "text" as const, text: JSON.stringify({ learn, kind: "case", title: "看圖新版", body: "依截圖更新 Java 版本。", tags: [], sensitive: false }) }],
+describe("看圖擷取：服務範圍與純文字", () => {
+  const learnCall = (fields: Record<string, unknown>) => ({ content: [{ type: "text" as const, text: JSON.stringify({ learn: true, kind: "case", title: "Palworld 調整玩家上限",
+    body: "## 步驟\n- **打開** `PalWorldSettings.ini`\n- 修改 ServerPlayerMaxNum", tags: [], sensitive: false, serviceKind: "Palworld", productLine: "不限產品線", ...fields }) }],
     finishReason: { unified: "stop" as const, raw: "stop" }, usage, warnings: [] });
 
-  it("新版本待審；批准才下架舊版，拒絕則保留舊版", async () => {
+  it("依開單服務標記適用範圍，模型給的 Markdown 存成純文字", async () => {
     const store = new AgentStore(":memory:");
-    const old = store.addKnowledge({ kind: "case", title: "舊版", body: "舊內容", source: "history", sourceRef: "transcript-1", sensitive: false })!;
-    const learner = new KnowledgeLearner({ store, model: new MockLanguageModelV4({ doGenerate: [learnCall(true)] }) });
-    const fresh = await learner.reextractHistoricalTicket("transcript-1", null, "客戶：…", [PNG]);
-    expect(fresh).toMatchObject({ status: "pending_owner", replaces: old.id, retire: false });
-    expect(await learner.reextractHistoricalTicket("transcript-1", null, "客戶：…", [PNG])).toBe("done");
-    expect(store.getKnowledge(old.id)?.status).toBe("active");
-    store.reviewKnowledge((fresh as { id: string }).id, "approve", "owner");
-    expect(store.getKnowledge(old.id)?.status).toBe("revoked");
-    expect(store.activeKnowledge().map(entry => entry.title)).toEqual(["看圖新版"]);
+    let prompt = "";
+    const model = new MockLanguageModelV4({ doGenerate: (options) => { prompt = JSON.stringify(options.prompt); return Promise.resolve(learnCall({})); } });
+    const learner = new KnowledgeLearner({ store, model });
+    const entry = await learner.fromHistoricalTicket("transcript-1", "售後服務 - 伺服器問題", "客戶：…", undefined, null, [PNG], "臺灣｜Palworld 幻獸帕魯 - TW-PW-8G");
+    expect(prompt).toContain("Palworld 幻獸帕魯");
+    expect(entry).toMatchObject({ scopeKind: "Palworld", scopeLine: null });
+    expect(entry!.body).not.toMatch(/##|\*\*|`/u);
+    expect(entry!.body).toContain("PalWorldSettings.ini");
   });
 
-  it("看圖後不該學：提出建議下架；拒絕時舊版照常生效", async () => {
+  it("模型給的產品線不屬於已知清單時只保留服務種類；全部服務不標範圍", async () => {
     const store = new AgentStore(":memory:");
-    const old = store.addKnowledge({ kind: "case", title: "舊版", body: "舊內容", source: "history", sourceRef: "transcript-2", sensitive: false })!;
-    const learner = new KnowledgeLearner({ store, model: new MockLanguageModelV4({ doGenerate: [learnCall(false)] }) });
-    const retire = await learner.reextractHistoricalTicket("transcript-2", null, "客戶：…", [PNG]);
-    expect(retire).toMatchObject({ status: "pending_owner", retire: true, replaces: old.id });
-    store.reviewKnowledge((retire as { id: string }).id, "reject", "owner");
-    expect(store.getKnowledge(old.id)?.status).toBe("active");
-    expect(store.reviewKnowledge((retire as { id: string }).id, "approve", "owner")).toBeNull();
+    const learner = new KnowledgeLearner({ store, model: new MockLanguageModelV4({ doGenerate: [
+      learnCall({ serviceKind: "Minecraft Java 版", productLine: "不存在的產品線" }), learnCall({ serviceKind: "全部服務", productLine: "不限產品線" })] }) });
+    expect(await learner.fromHistoricalTicket("t-a", null, "客戶：…")).toMatchObject({ scopeKind: "Minecraft Java 版", scopeLine: null });
+    expect(await learner.fromHistoricalTicket("t-b", null, "客戶：…")).toMatchObject({ scopeKind: null, scopeLine: null });
   });
 
   it("批准建議下架：舊版撤銷，建議本身不生效", () => {

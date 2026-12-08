@@ -111,7 +111,7 @@ describe("保留測試集", () => {
 
 describe("保留測試集評估", () => {
   const parsed = {
-    id: "transcript-7", category: "售後服務 - 伺服器問題", customerId: "2", createdAt: 1, names: {},
+    id: "transcript-7", category: "售後服務 - 伺服器問題", service: null, customerId: "2", createdAt: 1, names: {},
     lines: [
       { authorId: "9", bot: true, at: 1, text: "請耐心等待" },
       { authorId: "2", bot: false, at: 2, text: "伺服器開不起來" },

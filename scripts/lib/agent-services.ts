@@ -85,7 +85,10 @@ export function customerToolsFor(ticket: TicketRecord, support: HostingSupportSe
     }),
     selectService: serviceRef => guard(async () => {
       const service = await support.getMyService(actor(), serviceRef);
-      store.updateTicket(ticket.channelId, { serviceRef: service.serviceRef });
+      // 換了服務時，服務名稱也跟著換，知識的適用範圍才會正確。
+      const current = store.getTicket(ticket.channelId);
+      store.updateTicket(ticket.channelId, { serviceRef: service.serviceRef,
+        ...(current?.serviceRef !== service.serviceRef ? { serviceLabel: service.displayName.slice(0, 200) } : {}) });
       return { selected: service.serviceRef, name: service.displayName, status: service.status };
     }),
     getServerStatus: serviceRef => guard(async () => {

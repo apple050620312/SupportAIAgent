@@ -19,6 +19,8 @@ export interface TicketRecord {
   readonly mode: DeliveryMode;
   /** 客戶選定（或開單時帶入）的服務代號，例如 whmcs-service:123。 */
   readonly serviceRef: string | null;
+  /** 開單訊息帶的服務名稱（例如「臺灣｜Minecraft 性能主機 - TW-P-8G」），用來判斷知識適用的服務範圍。 */
+  readonly serviceLabel: string | null;
   readonly reviewThreadId: string | null;
   /** 客戶在免責聲明後選的 AI 操作授權；null 表示尚未選擇。 */
   readonly permissionMode: PermissionMode | null;
@@ -111,6 +113,10 @@ export interface KnowledgeEntry {
   readonly replaces: string | null;
   /** 這筆只是「建議下架 replaces 指的舊知識」，本身沒有可學內容。 */
   readonly retire: boolean;
+  /** 適用的服務種類（例如「Minecraft Java 版」）；null 表示全部服務。 */
+  readonly scopeKind: string | null;
+  /** 適用的產品線（例如「Minecraft 性能主機」）；null 表示整個服務種類。 */
+  readonly scopeLine: string | null;
 }
 
 export type FeedbackRating = "good" | "bad";
@@ -156,7 +162,7 @@ CREATE TABLE IF NOT EXISTS tickets (
   channel_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, customer_id TEXT NOT NULL,
   category_id TEXT, category_label TEXT, state TEXT NOT NULL, revision INTEGER NOT NULL,
   mode TEXT NOT NULL, service_ref TEXT, review_thread_id TEXT,
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, permission_mode TEXT
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, permission_mode TEXT, service_label TEXT
 );
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, role TEXT NOT NULL, author_id TEXT,
@@ -180,7 +186,7 @@ CREATE TABLE IF NOT EXISTS knowledge (
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, tags TEXT NOT NULL,
   source TEXT NOT NULL, source_ref TEXT, sensitive INTEGER NOT NULL, status TEXT NOT NULL,
   embedding TEXT, notify_message_id TEXT, created_at INTEGER NOT NULL, decided_at INTEGER, decided_by TEXT,
-  replaces TEXT, retire INTEGER NOT NULL DEFAULT 0
+  replaces TEXT, retire INTEGER NOT NULL DEFAULT 0, scope_kind TEXT, scope_line TEXT
 );
 CREATE INDEX IF NOT EXISTS knowledge_status ON knowledge(status);
 CREATE UNIQUE INDEX IF NOT EXISTS knowledge_source_ref ON knowledge(source, source_ref) WHERE source_ref IS NOT NULL;
@@ -210,7 +216,7 @@ function ticketFrom(row: Row): TicketRecord {
     channelId: str(row, "channel_id"), guildId: str(row, "guild_id"), customerId: str(row, "customer_id"),
     categoryId: optStr(row, "category_id"), categoryLabel: optStr(row, "category_label"),
     state: str(row, "state") as TicketState, revision: num(row, "revision"), mode: str(row, "mode") as DeliveryMode,
-    serviceRef: optStr(row, "service_ref"), reviewThreadId: optStr(row, "review_thread_id"),
+    serviceRef: optStr(row, "service_ref"), serviceLabel: optStr(row, "service_label"), reviewThreadId: optStr(row, "review_thread_id"),
     permissionMode: (optStr(row, "permission_mode") as PermissionMode | null),
     createdAt: num(row, "created_at"), updatedAt: num(row, "updated_at")
   };
@@ -249,7 +255,8 @@ function knowledgeFrom(row: Row): KnowledgeEntry {
     sensitive: num(row, "sensitive") === 1, status: str(row, "status") as KnowledgeStatus,
     embedding: embedding ? JSON.parse(embedding) as number[] : null, notifyMessageId: optStr(row, "notify_message_id"),
     createdAt: num(row, "created_at"), decidedAt: optNum(row, "decided_at"), decidedBy: optStr(row, "decided_by"),
-    replaces: optStr(row, "replaces"), retire: num(row, "retire") === 1
+    replaces: optStr(row, "replaces"), retire: num(row, "retire") === 1,
+    scopeKind: optStr(row, "scope_kind"), scopeLine: optStr(row, "scope_line")
   };
 }
 function feedbackFrom(row: Row): FeedbackRecord {
@@ -262,7 +269,7 @@ function feedbackFrom(row: Row): FeedbackRecord {
 
 export interface NewTicket {
   channelId: string; guildId: string; customerId: string;
-  categoryId?: string | null; categoryLabel?: string | null; mode: DeliveryMode; serviceRef?: string | null;
+  categoryId?: string | null; categoryLabel?: string | null; mode: DeliveryMode; serviceRef?: string | null; serviceLabel?: string | null;
 }
 export interface NewKnowledge {
   kind: KnowledgeKind; title: string; body: string; tags?: readonly string[]; source: KnowledgeSource;
@@ -273,6 +280,8 @@ export interface NewKnowledge {
   review?: boolean;
   replaces?: string | null;
   retire?: boolean;
+  scopeKind?: string | null;
+  scopeLine?: string | null;
 }
 
 /** 代理的持久狀態（ADR 0009）。所有方法同步執行，單一程序內天然序列化。 */
@@ -298,6 +307,8 @@ export class AgentStore {
     }
     if (!relayColumns.includes("supplements")) this.#db.exec("ALTER TABLE relays ADD COLUMN supplements TEXT");
     if (!knowledgeColumns.includes("replaces")) this.#db.exec("ALTER TABLE knowledge ADD COLUMN replaces TEXT; ALTER TABLE knowledge ADD COLUMN retire INTEGER NOT NULL DEFAULT 0");
+    if (!knowledgeColumns.includes("scope_kind")) this.#db.exec("ALTER TABLE knowledge ADD COLUMN scope_kind TEXT; ALTER TABLE knowledge ADD COLUMN scope_line TEXT");
+    if (!ticketColumns.includes("service_label")) this.#db.exec("ALTER TABLE tickets ADD COLUMN service_label TEXT");
     this.#now = options.now ?? Date.now;
   }
 
@@ -320,10 +331,10 @@ export class AgentStore {
   /** 新增客服單；已存在時不覆寫，回傳既有紀錄。 */
   openTicket(ticket: NewTicket): TicketRecord {
     const now = this.#now();
-    this.#db.prepare(`INSERT OR IGNORE INTO tickets (channel_id, guild_id, customer_id, category_id, category_label, state, revision, mode, service_ref, review_thread_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, 'AI_ACTIVE', 0, ?, ?, NULL, ?, ?)`).run(
+    this.#db.prepare(`INSERT OR IGNORE INTO tickets (channel_id, guild_id, customer_id, category_id, category_label, state, revision, mode, service_ref, service_label, review_thread_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'AI_ACTIVE', 0, ?, ?, ?, NULL, ?, ?)`).run(
       ticket.channelId, ticket.guildId, ticket.customerId, ticket.categoryId ?? null, ticket.categoryLabel ?? null,
-      ticket.mode, ticket.serviceRef ?? null, now, now);
+      ticket.mode, ticket.serviceRef ?? null, ticket.serviceLabel ?? null, now, now);
     return this.getTicket(ticket.channelId)!;
   }
 
@@ -343,14 +354,14 @@ export class AgentStore {
    * 以 revision 比對寫入狀態。expectedRevision 不符時回傳 null，呼叫端應放棄這次轉換。
    * 只有 state 改變時 revision 遞增；其他欄位（服務、討論串）不影響投遞資格。
    */
-  updateTicket(channelId: string, patch: Partial<Pick<TicketRecord, "state" | "serviceRef" | "reviewThreadId" | "mode" | "categoryLabel" | "permissionMode">>,
+  updateTicket(channelId: string, patch: Partial<Pick<TicketRecord, "state" | "serviceRef" | "serviceLabel" | "reviewThreadId" | "mode" | "categoryLabel" | "permissionMode">>,
     expectedRevision?: number): TicketRecord | null {
     const current = this.getTicket(channelId);
     if (!current || (expectedRevision !== undefined && current.revision !== expectedRevision)) return null;
     const next = { ...current, ...patch };
     const revision = patch.state !== undefined && patch.state !== current.state ? current.revision + 1 : current.revision;
-    const result = this.#db.prepare(`UPDATE tickets SET state = ?, service_ref = ?, review_thread_id = ?, mode = ?, category_label = ?, permission_mode = ?, revision = ?, updated_at = ?
-      WHERE channel_id = ? AND revision = ?`).run(next.state, next.serviceRef, next.reviewThreadId, next.mode, next.categoryLabel, next.permissionMode,
+    const result = this.#db.prepare(`UPDATE tickets SET state = ?, service_ref = ?, service_label = ?, review_thread_id = ?, mode = ?, category_label = ?, permission_mode = ?, revision = ?, updated_at = ?
+      WHERE channel_id = ? AND revision = ?`).run(next.state, next.serviceRef, next.serviceLabel, next.reviewThreadId, next.mode, next.categoryLabel, next.permissionMode,
       revision, this.#now(), channelId, current.revision);
     return result.changes ? this.getTicket(channelId) : null;
   }
@@ -473,10 +484,11 @@ export class AgentStore {
   addKnowledge(entry: NewKnowledge): KnowledgeEntry | null {
     const id = randomUUID();
     const status: KnowledgeStatus = entry.sensitive || entry.review || entry.retire ? "pending_owner" : "active";
-    const result = this.#db.prepare(`INSERT OR IGNORE INTO knowledge (id, kind, title, body, tags, source, source_ref, sensitive, status, embedding, notify_message_id, created_at, decided_at, decided_by, replaces, retire)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?)`).run(id, entry.kind, entry.title, entry.body,
+    const result = this.#db.prepare(`INSERT OR IGNORE INTO knowledge (id, kind, title, body, tags, source, source_ref, sensitive, status, embedding, notify_message_id, created_at, decided_at, decided_by, replaces, retire, scope_kind, scope_line)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, ?, ?)`).run(id, entry.kind, entry.title, entry.body,
       JSON.stringify(entry.tags ?? []), entry.source, entry.sourceRef ?? null, entry.sensitive ? 1 : 0, status,
-      entry.embedding ? JSON.stringify(entry.embedding) : null, entry.createdAt ?? this.#now(), entry.replaces ?? null, entry.retire ? 1 : 0);
+      entry.embedding ? JSON.stringify(entry.embedding) : null, entry.createdAt ?? this.#now(), entry.replaces ?? null, entry.retire ? 1 : 0,
+      entry.scopeKind ?? null, entry.scopeLine ?? null);
     return result.changes ? this.getKnowledge(id) : null;
   }
 

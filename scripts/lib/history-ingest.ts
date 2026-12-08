@@ -8,6 +8,8 @@ import type { ParsedTranscript } from "./transcript-html.js";
 export interface HistoryTicket {
   readonly id: string;
   readonly category: string | null;
+  /** 開單訊息帶的服務名稱；JSONL 紀錄或沒有指定服務時為 null。 */
+  readonly service?: string | null;
   /** 給學習模型的逐字稿：每行「客服：」「客戶：」加上 JSON 字串內容，客戶無法偽造角色。 */
   readonly text: string;
   /** 未經跳脫的原始文字，只用於比對黃金測試集。 */
@@ -147,7 +149,7 @@ export function historyFromTranscript(transcript: ParsedTranscript, staff: Reado
     return { staff: staff.has(line.authorId) && line.authorId !== transcript.customerId, text };
   });
   if (!messages.length) return null;
-  return { id: transcript.id, category: transcript.category, ...render(messages), createdAt: transcript.createdAt || null,
+  return { id: transcript.id, category: transcript.category, service: transcript.service, ...render(messages), createdAt: transcript.createdAt || null,
     hasStaff: messages.some(message => message.staff), ...(images.length ? { images } : {}) };
 }
 
