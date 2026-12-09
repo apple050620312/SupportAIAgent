@@ -104,13 +104,13 @@ const simulatorModel = env.SIMULATOR_MODEL_ID ? createAgentModel(env, { modelId:
 const withAccount = !args["no-account"];
 console.log(`文件知識 ${docs ? "已載入" : "無"}；學到的知識 ${store.activeKnowledge().length} 筆；嵌入 ${embedder ? "有" : "無"}`);
 
-async function retry<T>(task: () => Promise<T>, attempts = 3): Promise<T> {
+async function retry<T>(task: () => Promise<T>, attempts = 6): Promise<T> {
   let last: unknown;
   for (let attempt = 0; attempt < attempts; attempt++) {
     try { return await task(); } catch (error) {
       last = error;
-      // 限流或暫時無法服務時，等一下再試。
-      if (attempt < attempts - 1) await new Promise(wake => setTimeout(wake, 10_000 * (attempt + 1)));
+      // 限流或暫時無法服務時，等一下再試（等待時間逐次拉長，最多一分鐘）。
+      if (attempt < attempts - 1) await new Promise(wake => setTimeout(wake, Math.min(60_000, 10_000 * (attempt + 1))));
     }
   }
   throw last;
