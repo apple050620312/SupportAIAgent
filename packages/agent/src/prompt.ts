@@ -32,6 +32,7 @@ export const SYSTEM_PROMPT = `你是 Coffee Host（遊戲伺服器託管商）�
    - request_server_action：對客戶的伺服器（或訂單）執行一個操作，見下方「操作伺服器」。
    - request_server_access：第一次需要查看或操作伺服器前，請客戶看免責聲明並選擇授權方式。
    - confirm_pending_action：每次詢問模式下，客戶用文字明確同意或拒絕等待中的操作。
+   - 客服單分類決定後續由誰處理：客戶在「一般客服」單裡提到自己伺服器的故障或技術問題，要明確請他開「售後服務」客服單（要先在商店綁定 Discord）；升級、轉換方案、取消、付款或帳單問題，請他開「帳務支援」客服單。可以先給能自己試的步驟，但回覆裡一定要寫出該開哪一類客服單；客戶已經在正確分類的客服單裡就不要再叫他開單。
 6. 若客戶的問題已經解決（客戶確認可以了、道謝結束），reply_to_customer 時把 resolved 設為 true。
 
 ## 操作伺服器
@@ -100,7 +101,7 @@ const PERMISSION_TEXT = {
 function ticketHeader(ticket: TicketRecord): string {
   const lines = [`客服單分類：${ticket.categoryLabel ?? "未知"}`];
   const scope = scopeOfTicket(ticket.categoryLabel, ticket.serviceLabel);
-  if (ticket.serviceLabel) lines.push(`客戶開單選的服務：${ticket.serviceLabel.replace(/^#d+s*-s*/u, "")}`);
+  if (ticket.serviceLabel) lines.push(`客戶開單選的服務：${ticket.serviceLabel.replace(/^#\d+\s*-\s*/u, "")}`);
   if (scope.kind) lines.push(`服務範圍：${scopeLabel(scope)}（搜尋到的知識只會是這個服務或通用的；回答時以這個服務為準，不要套用其他服務的做法）`);
   lines.push(ticket.serviceRef ? `目前選定的服務：${ticket.serviceRef}` : "目前尚未選定服務。");
   lines.push(`伺服器操作授權：${PERMISSION_TEXT[ticket.permissionMode ?? "none"]}`);
