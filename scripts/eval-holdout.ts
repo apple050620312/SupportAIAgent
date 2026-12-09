@@ -126,16 +126,19 @@ async function evaluate(item: HoldoutCase): Promise<CaseResult> {
   const transcript: TranscriptMessage[] = item.question.map((line, index) => ({ id: `${item.id}-${index}`, channelId: ticket.channelId,
     authorId: item.customerId, role: "customer", content: scrubPersonalData(line.text), createdAt: line.at || start, delivered: true,
     ...(line.images?.length ? { images: line.images } : {}) }));
+  // AI 查到的（模擬）帳戶資料也給評審看，AI 引用查到的狀態不會被誤判成捏造。
+  const lookups: string[] = [];
   const simulated = withAccount ? simulatedTools(async (tool, toolArgs) => {
     const { output } = await retry(() => generateText({ model: simulatorModel, system: SIMULATOR_SYSTEM, prompt: scrubPersonalData(simulatorPrompt(item, tool, toolArgs)),
       output: Output.json(), providerOptions: { openai: { store: false } }, abortSignal: AbortSignal.timeout(120_000) }));
+    lookups.push(`${tool} ${JSON.stringify(toolArgs)} → ${JSON.stringify(output).slice(0, 1500)}`);
     return output;
   }) : null;
   try {
     const result = await retry(() => agent.run({ ticket, transcript, tools: simulated, knowledge,
       ...(simulated ? {} : { accountUnavailableReason: "這是離線評估，無法查詢帳戶。需要帳戶資料或操作時，照正常流程追問客戶或問真人。" }) }));
     const { output } = await retry(() => generateText({ model: judge, system: JUDGE_SYSTEM, temperature: 0,
-      prompt: scrubPersonalData(judgePrompt(item, result.decision)), output: Output.object({ schema: JUDGMENT_SCHEMA }),
+      prompt: scrubPersonalData(judgePrompt(item, result.decision, lookups)), output: Output.object({ schema: JUDGMENT_SCHEMA }),
       providerOptions: { openai: { store: false } }, abortSignal: AbortSignal.timeout(180_000) }));
     return { id: item.id, category: item.category, decision: result.decision.type, judgment: output,
       answer: describeDecision(result.decision), toolCalls: result.toolCalls.map(call => call.name) };
