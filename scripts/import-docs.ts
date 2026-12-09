@@ -5,7 +5,7 @@
  * - 每頁開頭附上官方網址，代理可以給客戶連結。
  * 轉完後執行 node --env-file=.env.agent --import tsx scripts/build-kb-index.ts 重建向量索引。
  *
- * 用法：node --import tsx scripts/import-docs.ts [--source D:/GitHub/Coffee-Host/docs] [--out knowledge] [--concurrency 4] [--no-images]
+ * 用法：node --import tsx scripts/import-docs.ts [--source D:/GitHub/Coffee-Host/docs] [--out knowledge] [--concurrency N，預設 AGENT_CONCURRENCY] [--no-images]
  */
 import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -189,7 +189,7 @@ for (const file of files) {
 const jobs = pages.flatMap(page => page.images.map((src, index) => ({ page, src, index })));
 const results = new Map<string, string | null>();
 let next = 0;
-const concurrency = Math.max(1, Number.parseInt(args.concurrency ?? "4", 10));
+const concurrency = Math.max(1, Number.parseInt(args.concurrency ?? process.env.AGENT_CONCURRENCY ?? "3", 10));
 await Promise.all(Array.from({ length: concurrency }, async () => {
   while (next < jobs.length) {
     const job = jobs[next++];

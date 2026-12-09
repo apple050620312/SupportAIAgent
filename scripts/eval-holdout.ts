@@ -1,7 +1,7 @@
 /**
  * 用保留測試集評估新代理：每題只給客戶在真人回覆前說的話，看 AI 的第一個回應，再由評審模型對照真人客服的實際處理評分。
  *
- * 用法：pnpm eval:holdout [--transcripts transcripts] [--limit N] [--concurrency 5] [--staff-ids id,id] [--no-account] [--no-images] [--rerun-errors <結果檔>]
+ * 用法：pnpm eval:holdout [--transcripts transcripts] [--limit N] [--concurrency N，預設 AGENT_CONCURRENCY 或 3] [--staff-ids id,id] [--no-account] [--no-images] [--rerun-errors <結果檔>]
  * 需要先執行過 ingest-history（產生 .agent-data/holdout.json），或用 --holdout <檔案> 指定。
  * 歷史客服單沒有當時的帳戶狀態：預設由模擬器依真人客服的處理推測工具結果（--no-account 則不提供帳戶工具）。
  * 客戶附的圖片會一起交給代理（--no-images 關閉）。結果分「文件可回答」與「需要帳戶狀態」兩類。
@@ -149,7 +149,7 @@ async function evaluate(item: HoldoutCase): Promise<CaseResult> {
 }
 
 const results: CaseResult[] = [...previous];
-const concurrency = Math.max(1, Number.parseInt(args.concurrency ?? env.AGENT_CONCURRENCY ?? "5", 10));
+const concurrency = Math.max(1, Number.parseInt(args.concurrency ?? env.AGENT_CONCURRENCY ?? "3", 10));
 let next = 0;
 await Promise.all(Array.from({ length: concurrency }, async () => {
   while (next < cases.length) {

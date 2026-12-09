@@ -142,8 +142,8 @@ if (assumed.length) {
 }
 let done = 0;
 let next = 0;
-// 同時送出的模型請求數（--concurrency 或 AGENT_CONCURRENCY，預設 5）：看圖與擷取知識合計不超過這個數；每張客服單的來源不同，並行寫入不會衝突。
-const concurrency = Math.max(1, Number.parseInt(args.concurrency ?? process.env.AGENT_CONCURRENCY ?? "5", 10));
+// 同時送出的模型請求數（--concurrency 或 AGENT_CONCURRENCY，預設 3）：看圖與擷取知識合計不超過這個數；每張客服單的來源不同，並行寫入不會衝突。
+const concurrency = Math.max(1, Number.parseInt(args.concurrency ?? process.env.AGENT_CONCURRENCY ?? "3", 10));
 const throttle = requestLimiter(concurrency);
 const describer: ImageDescriber = { describe: (image, context, signal) => throttle(() => imageDescriber.describe(image, context, signal)) };
 

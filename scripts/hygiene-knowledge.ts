@@ -1,6 +1,6 @@
 /**
  * 整理已生效的知識：找出重複或互相矛盾的知識（以較新的為準），統計可能過時的價格與政策。
- * 用法：pnpm hygiene:knowledge [--dry-run] [--limit 200] [--concurrency 4]
+ * 用法：pnpm hygiene:knowledge [--dry-run] [--limit 200] [--concurrency N，預設 AGENT_CONCURRENCY]
  *
  * - 一般知識（非敏感、非擁有者教的）較舊的那筆直接下架，下架名單寫到 .agent-data/hygiene-revoked-<時間>.json 以便還原。
  * - 敏感或擁有者教的知識不自動下架，改成「建議下架」交給擁有者在 pnpm review:knowledge 審核。
@@ -16,7 +16,7 @@ import { agentPaths } from "./lib/agent-setup.js";
 for (const file of [".env.agent", ".env.ticket-support"]) {
   try { process.loadEnvFile(file); break; } catch { /* 檔案不存在 */ }
 }
-const { values } = parseArgs({ options: { "dry-run": { type: "boolean", default: false }, limit: { type: "string" }, concurrency: { type: "string", default: "4" } } });
+const { values } = parseArgs({ options: { "dry-run": { type: "boolean", default: false }, limit: { type: "string" }, concurrency: { type: "string" } } });
 const dryRun = values["dry-run"];
 const env = process.env;
 const dbPath = agentPaths(env).dbPath;
@@ -71,7 +71,7 @@ async function worker(): Promise<void> {
     if (done % 50 === 0) console.log(`${done}/${todo.length}：重複 ${counts.duplicate}、矛盾 ${counts.conflict}、不同 ${counts.distinct}`);
   }
 }
-await Promise.all(Array.from({ length: Math.max(1, Number(values.concurrency)) }, () => worker()));
+await Promise.all(Array.from({ length: Math.max(1, Number.parseInt(values.concurrency ?? process.env.AGENT_CONCURRENCY ?? "3", 10) || 3) }, () => worker()));
 if (revoked.length) {
   const file = join(dirname(dbPath), `hygiene-revoked-${new Date().toISOString().replace(/[:.]/gu, "-")}.json`);
   writeFileSync(file, JSON.stringify(revoked, null, 2));
