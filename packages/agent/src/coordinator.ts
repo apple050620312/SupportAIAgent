@@ -111,6 +111,19 @@ const FALLBACK_NOTICE = "我這邊處理時遇到一點狀況，已經請同事�
 /** 結單預設時間：AI 最後回覆後閒置 12 小時判斷；請求關閉後每天提醒，3 天沒回應直接關閉（擁有者 2026-12-10 指定）。 */
 const CLOSE_DEFAULTS = { idleMs: 12 * 60 * 60_000, remindMs: 24 * 60 * 60_000, closeAfterMs: 3 * 24 * 60 * 60_000 } as const;
 
+/**
+ * 客戶實際看得到的最後一則訊息。正式模式下，測試模式時只貼在預覽討論串的 AI 回覆（delivered=false）客戶沒看到，不算已回覆；
+ * 測試模式維持原樣（預覽就是那一輪的回覆）。
+ */
+function lastVisible(ticket: TicketRecord, transcript: readonly TranscriptMessage[]): TranscriptMessage | undefined {
+  if (ticket.mode !== "live") return transcript.at(-1);
+  for (let index = transcript.length - 1; index >= 0; index--) {
+    const message = transcript[index]!;
+    if (message.role !== "agent" || message.delivered) return message;
+  }
+  return undefined;
+}
+
 /** 客服單協調器：狀態機、合併訊息、執行代理並套用它的決定。與 Discord 無關，可離線測試。 */
 export class TicketCoordinator {
   readonly #timers = new Map<string, NodeJS.Timeout>();
@@ -260,8 +273,7 @@ export class TicketCoordinator {
       changed = !!this.deps.store.updateTicket(channelId, { state: "AI_ACTIVE" }, ticket.revision);
       if (!changed) return;
       this.deps.store.logEvent("returned_to_ai", channelId, { staffId });
-      const last = this.deps.store.transcript(channelId, 1)[0];
-      if (last?.role === "customer") await this.#runTurn(channelId, {});
+      if (lastVisible(ticket, this.deps.store.transcript(channelId, 20))?.role === "customer") await this.#runTurn(channelId, {});
     }).then(() => changed);
   }
 
@@ -274,11 +286,11 @@ export class TicketCoordinator {
     if (idleMs <= 0) return;
     for (const ticket of this.deps.store.listTickets(["HUMAN"])) {
       if (this.#disposed) return;
-      const last = this.deps.store.transcript(ticket.channelId, 1)[0];
+      const last = lastVisible(ticket, this.deps.store.transcript(ticket.channelId, 20));
       if (!last || last.role !== "customer" || now - last.createdAt < idleMs) continue;
       await this.#enqueue(ticket.channelId, async () => {
         const current = this.deps.store.getTicket(ticket.channelId);
-        const latest = this.deps.store.transcript(ticket.channelId, 1)[0];
+        const latest = current ? lastVisible(current, this.deps.store.transcript(ticket.channelId, 20)) : undefined;
         if (!current || current.state !== "HUMAN" || latest?.id !== last.id) return;
         if (!this.deps.store.updateTicket(ticket.channelId, { state: "AI_ACTIVE" }, current.revision)) return;
         const waited = Math.floor((now - last.createdAt) / 60_000);
@@ -408,8 +420,9 @@ export class TicketCoordinator {
     }
     if (!this.deps.closeJudge || store.openRelays(channelId).length || store.pendingActions(channelId).length) return;
     const transcript = store.transcript(channelId, 120);
-    const last = transcript.at(-1);
-    if (!last || last.role !== "agent" || now - last.createdAt < timing.idleMs) return;
+    // 最後是客服或 AI（客戶看得到的）回覆、客戶閒置夠久才判斷；最後是客戶的話代表還沒人回，不是閒置。
+    const last = lastVisible(ticket, transcript);
+    if (!last || last.role === "customer" || now - last.createdAt < timing.idleMs) return;
     if (this.#closeJudged.get(channelId) === last.id) return;
     const verdict = await this.deps.closeJudge(ticket, transcript, AbortSignal.timeout(120_000)).catch(error => {
       this.#log({ event: "close_judge_failed", channelId, error: error instanceof Error ? error.message : String(error) });
@@ -586,7 +599,7 @@ export class TicketCoordinator {
   resume(channelId: string): void {
     const ticket = this.deps.store.getTicket(channelId);
     if (!ticket || !ACTIVE_STATES.has(ticket.state) || ticket.state !== "AI_ACTIVE") return;
-    if (this.deps.store.transcript(channelId, 1)[0]?.role === "customer") this.#schedule(channelId);
+    if (lastVisible(ticket, this.deps.store.transcript(channelId, 20))?.role === "customer") this.#schedule(channelId);
   }
 
   async #learn(work: () => Promise<KnowledgeEntry | null> | undefined): Promise<void> {
@@ -612,7 +625,7 @@ export class TicketCoordinator {
       return null;
     }
     const transcript = this.deps.store.transcript(channelId);
-    if (!extra.staffAnswer && !extra.systemNote && transcript.at(-1)?.role !== "customer") return null;
+    if (!extra.staffAnswer && !extra.systemNote && lastVisible(ticket, transcript)?.role !== "customer") return null;
     const pendingQuestions = this.deps.store.openRelays(channelId).map(withSupplements);
     const pendingActions: PendingActionView[] = this.deps.store.pendingActions(channelId).filter(action => action.status === "pending_customer")
       .map(action => ({ id: action.id, kind: action.kind, summary: `${actionLabel(action.kind)} ${JSON.stringify(action.params).slice(0, 300)}` }));
