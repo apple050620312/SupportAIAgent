@@ -29,6 +29,19 @@ function snowflake(env: Environment, ...names: string[]): string {
   if (!isCanonicalDiscordSnowflake(value)) throw new AgentSetupError(`${names[0]} 不是有效的 Discord ID`);
   return value;
 }
+function optionalSnowflake(env: Environment, name: string): string | undefined {
+  const value = env[name]?.trim();
+  if (!value) return undefined;
+  if (!isCanonicalDiscordSnowflake(value)) throw new AgentSetupError(`${name} 不是有效的 Discord ID`);
+  return value;
+}
+
+/** 管理群分頻道（沒設定的類別發到 AGENT_MANAGEMENT_CHANNEL_ID）。 */
+const STAFF_CHANNEL_ENV = {
+  knowledge: "AGENT_KNOWLEDGE_CHANNEL_ID", ask: "AGENT_ASK_CHANNEL_ID", approval: "AGENT_APPROVAL_CHANNEL_ID",
+  relayLog: "AGENT_RELAY_LOG_CHANNEL_ID", actionLog: "AGENT_ACTION_LOG_CHANNEL_ID"
+} as const;
+
 function snowflakes(env: Environment, ...names: string[]): Set<string> {
   const raw = names.map(name => env[name]?.trim()).find(Boolean);
   const ids = raw ? raw.split(",").map(id => id.trim()).filter(Boolean) : [];
@@ -60,6 +73,8 @@ export function loadAgentDiscordConfig(env: Environment): DiscordAgentConfig & {
     botToken: required(env, "AGENT_DISCORD_BOT_TOKEN", "TEACHING_DISCORD_BOT_TOKEN"),
     guildId, categoryIds, staffRoleIds, mode,
     managementChannelId: snowflake(env, "AGENT_MANAGEMENT_CHANNEL_ID", "TEACHING_DISCORD_CHANNEL_ID"),
+    staffChannels: Object.fromEntries(Object.entries(STAFF_CHANNEL_ENV)
+      .map(([kind, name]) => [kind, optionalSnowflake(env, name)]).filter(([, id]) => id)) as Partial<Record<keyof typeof STAFF_CHANNEL_ENV, string>>,
     adminRoleId: snowflake(env, "AGENT_ADMIN_ROLE_ID", "TEACHING_DISCORD_ADMIN_ROLE_ID"),
     ownerUserId: snowflake(env, "AGENT_OWNER_USER_ID", "TEACHING_OWNER_USER_ID"),
     ticketBotId: env.AGENT_TICKET_BOT_ID?.trim() || TICKET_BOT_ID,

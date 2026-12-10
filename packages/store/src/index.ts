@@ -74,6 +74,16 @@ export interface RelayRecord {
   readonly supplements: readonly string[];
 }
 
+/** 管理群裡有時效的訊息：問真人（含補充）、提醒、操作核准。 */
+export type StaffNoticeKind = "relay" | "relay_reminder" | "action";
+export interface StaffNotice {
+  readonly messageId: string;
+  readonly channelId: string;
+  readonly kind: StaffNoticeKind;
+  readonly refId: string;
+  readonly createdAt: number;
+}
+
 export type ActionRisk = "low" | "high";
 export type ActionStatus = "pending_customer" | "pending_staff" | "pending_review" | "approved" | "executed" | "rejected" | "failed" | "simulated" | "expired";
 export interface ActionRecord {
@@ -202,6 +212,9 @@ CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id TEXT, type TEXT NOT NULL, at INTEGER NOT NULL, data TEXT
 );
 CREATE INDEX IF NOT EXISTS events_at ON events(at);
+CREATE TABLE IF NOT EXISTS staff_notices (
+  message_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, kind TEXT NOT NULL, ref_id TEXT NOT NULL, created_at INTEGER NOT NULL
+);
 `;
 
 function str(row: Row, key: string): string {
@@ -465,6 +478,23 @@ export class AgentStore {
 
   cancelRelays(channelId: string): void {
     this.#db.prepare("UPDATE relays SET status = 'cancelled' WHERE channel_id = ? AND status = 'open'").run(channelId);
+  }
+
+  // ── 管理群的即時訊息（處理完或過期後刪除） ────────────────
+
+  addStaffNotice(notice: { messageId: string; channelId: string; kind: StaffNoticeKind; refId: string }): void {
+    this.#db.prepare("INSERT OR IGNORE INTO staff_notices (message_id, channel_id, kind, ref_id, created_at) VALUES (?, ?, ?, ?, ?)")
+      .run(notice.messageId, notice.channelId, notice.kind, notice.refId, this.#now());
+  }
+
+  staffNotices(): StaffNotice[] {
+    return (this.#db.prepare("SELECT * FROM staff_notices ORDER BY created_at").all() as Row[]).map(row => ({
+      messageId: row.message_id as string, channelId: row.channel_id as string, kind: row.kind as StaffNoticeKind,
+      refId: row.ref_id as string, createdAt: Number(row.created_at) }));
+  }
+
+  removeStaffNotice(messageId: string): void {
+    this.#db.prepare("DELETE FROM staff_notices WHERE message_id = ?").run(messageId);
   }
 
   // ── 操作 ──────────────────────────────────────────────────

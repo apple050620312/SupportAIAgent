@@ -96,3 +96,16 @@ describe("AgentStore 指標", () => {
     expect(db.metrics(0)).toMatchObject({ ticketsClosed: 3, closedWithoutHuman: 2, closedAiOnly: 1, closedStaffAssisted: 1, closedHumanTakeover: 1, handoffs: 1, feedbackGood: 1 });
   });
 });
+
+describe("AgentStore 管理群即時訊息", () => {
+  it("記錄、列出與移除有時效的訊息；同一則訊息不重複記錄", () => {
+    const { db } = store();
+    const relay = db.createRelay("c1", "退款要多久？", "客戶想退款");
+    db.addStaffNotice({ messageId: "m1", channelId: "ask", kind: "relay", refId: relay.id });
+    db.addStaffNotice({ messageId: "m1", channelId: "ask", kind: "relay", refId: relay.id });
+    db.addStaffNotice({ messageId: "m2", channelId: "approval", kind: "action", refId: "a1" });
+    expect(db.staffNotices().map(notice => [notice.messageId, notice.kind, notice.refId])).toEqual([["m1", "relay", relay.id], ["m2", "action", "a1"]]);
+    db.removeStaffNotice("m1");
+    expect(db.staffNotices().map(notice => notice.messageId)).toEqual(["m2"]);
+  });
+});

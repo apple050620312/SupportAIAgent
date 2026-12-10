@@ -4,7 +4,7 @@ import {
   type PartialMessage, type TextChannel, type ThreadChannel
 } from "discord.js";
 import { actionLabel, isAllowedImageUrl, permissionLabel, type StaffChannel, type TicketCoordinator, type TicketDelivery } from "@support-ai-agent/agent";
-import { PERMISSION_MODES, type ActionRecord, type AgentStore, type DeliveryMode, type KnowledgeEntry, type PermissionMode, type RelayRecord, type TicketRecord } from "@support-ai-agent/store";
+import { PERMISSION_MODES, type ActionRecord, type AgentStore, type DeliveryMode, type KnowledgeEntry, type PermissionMode, type RelayRecord, type StaffNoticeKind, type TicketRecord } from "@support-ai-agent/store";
 import {
   ACCENT, AI_COMMAND, EPHEMERAL_V2, KNOWLEDGE_SOURCES, V2, button, cards, messageText, plainTexts, quote, row, settle, type ComponentJson
 } from "./discord-ui.js";
@@ -20,6 +20,8 @@ export interface DiscordAgentConfig {
   readonly categoryIds: ReadonlySet<string>;
   readonly staffRoleIds: ReadonlySet<string>;
   readonly managementChannelId: string;
+  /** 管理群分頻道；沒設定的類別發到 managementChannelId。 */
+  readonly staffChannels?: Partial<Record<StaffChannelKind, string>>;
   readonly adminRoleId: string;
   readonly ownerUserId: string;
   readonly ticketBotId: string;
@@ -31,6 +33,13 @@ export interface DiscordAgentConfig {
   /** 免責聲明裡顯示的模型名稱。 */
   readonly modelLabel?: string;
 }
+
+/** 管理群訊息類別：新知識、詢問真人、操作核准、轉述紀錄、操作紀錄。 */
+export type StaffChannelKind = "knowledge" | "ask" | "approval" | "relayLog" | "actionLog";
+
+/** 詢問真人與操作核准的訊息最多保留這麼久；處理完會更早刪除。 */
+const NOTICE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const NOTICE_SWEEP_MS = 60_000;
 
 /** 免責聲明（沿用 Coffee-Host/PteroAI 的文字）與授權方式說明。 */
 export function disclaimerText(modelLabel: string): string {
@@ -289,44 +298,93 @@ export class DiscordAgentAdapter {
 
   async #management(): Promise<TextChannel> { return this.#textChannel(this.config.managementChannelId); }
 
-  async #post(spec: Parameters<typeof cards>[0], mentionAdmin = true): Promise<string> {
-    const channel = await this.#management();
+  async #staffChannel(kind: StaffChannelKind): Promise<TextChannel> {
+    return this.#textChannel(this.config.staffChannels?.[kind] ?? this.config.managementChannelId);
+  }
+
+  /** 發到管理群的某一類頻道；notice 表示這是有時效的訊息，處理完或過期後由 #sweepNotices 刪除。回傳最後一則訊息 ID。 */
+  async #post(kind: StaffChannelKind, spec: Parameters<typeof cards>[0], mentionAdmin = true,
+    notice?: { kind: StaffNoticeKind; refId: string }): Promise<string> {
+    const channel = await this.#staffChannel(kind);
     const mention = mentionAdmin ? `<@&${this.config.adminRoleId}> ` : "";
     const containers = cards({ ...spec, header: mention + (spec.header ?? "") });
     let last: Message | undefined;
     for (const [index, container] of containers.entries()) {
       last = await channel.send({ components: [container], flags: V2,
         allowedMentions: index === 0 && mentionAdmin ? { roles: [this.config.adminRoleId] } : noMentions });
+      if (notice) this.store.addStaffNotice({ messageId: last.id, channelId: channel.id, kind: notice.kind, refId: notice.refId });
     }
     return last!.id;
+  }
+
+  /** 刪掉已處理（問題已回答或取消、操作已決定）或過期的即時訊息，避免管理群無限堆積。 */
+  async #sweepNotices(): Promise<void> {
+    const now = Date.now();
+    for (const notice of this.store.staffNotices()) {
+      let obsolete = now - notice.createdAt > NOTICE_MAX_AGE_MS;
+      if (!obsolete && notice.kind === "action") {
+        const action = this.store.getAction(notice.refId);
+        obsolete = !action || !["pending_customer", "pending_staff", "pending_review"].includes(action.status);
+      } else if (!obsolete) {
+        const relay = this.store.getRelay(notice.refId);
+        obsolete = !relay || relay.status !== "open" || this.store.getTicket(relay.channelId)?.state === "CLOSED";
+      }
+      if (!obsolete) continue;
+      const channel = await this.#textChannel(notice.channelId).catch(() => null);
+      const deleted = channel ? await channel.messages.delete(notice.messageId).then(() => true, (error: { code?: number }) => error.code === 10008) : false;
+      // 訊息已不存在（10008）或已刪除才移除紀錄；暫時失敗下一輪再試。
+      if (deleted || !channel) this.store.removeStaffNotice(notice.messageId);
+    }
+  }
+
+  /** 同一個問題只保留最新一則提醒。 */
+  async #dropOldReminders(relayId: string): Promise<void> {
+    for (const notice of this.store.staffNotices()) {
+      if (notice.kind !== "relay_reminder" || notice.refId !== relayId) continue;
+      const channel = await this.#textChannel(notice.channelId).catch(() => null);
+      await channel?.messages.delete(notice.messageId).catch(() => undefined);
+      this.store.removeStaffNotice(notice.messageId);
+    }
   }
 
   staffChannel(): StaffChannel {
     const where = (ticket: TicketRecord, test = "（測試模式）") => ` · <#${ticket.channelId}>${ticket.mode === "test" ? test : ""}`;
     return {
-      askStaff: async (ticket, relay) => this.#post({ accent: relay.urgent ? ACCENT.handoff : ACCENT.ask,
+      askStaff: async (ticket, relay) => this.#post("ask", { accent: relay.urgent ? ACCENT.handoff : ACCENT.ask,
         header: `${relay.urgent ? "🚨 **緊急：AI 需要協助**" : "❓ **AI 需要協助**"}${where(ticket)}`,
         body: `**問題：**${relay.question}\n**對話摘錄：**\n${quote(relay.context)}`,
-        note: "按「回答」由 AI 整理後回覆客戶；需要親自和客戶談就按「直接接手」，處理完用 /ai 交還給ai。", rows: [relayRow(relay)] }),
+        note: "按「回答」由 AI 整理後回覆客戶；需要親自和客戶談就按「直接接手」，處理完用 /ai 交還給ai。", rows: [relayRow(relay)] },
+        true, { kind: "relay", refId: relay.id }),
       supplementQuestion: async (ticket, relay, supplement) => {
-        await this.#post({ accent: relay.urgent ? ACCENT.handoff : ACCENT.ask, header: `📎 **提問有補充資料**${where(ticket)}`,
-          body: quote(supplement), note: "補充內容已併入原本的問題，回答任一則即可。", rows: [relayRow(relay)] }, relay.urgent);
+        await this.#post("ask", { accent: relay.urgent ? ACCENT.handoff : ACCENT.ask, header: `📎 **提問有補充資料**${where(ticket)}`,
+          body: quote(supplement), note: "補充內容已併入原本的問題，回答任一則即可。", rows: [relayRow(relay)] }, relay.urgent,
+          { kind: "relay", refId: relay.id });
       },
       remindQuestion: async (ticket, relay, waitedMinutes) => {
-        await this.#post({ accent: relay.urgent ? ACCENT.handoff : ACCENT.ask,
+        await this.#dropOldReminders(relay.id);
+        await this.#post("ask", { accent: relay.urgent ? ACCENT.handoff : ACCENT.ask,
           header: `⏰ **${relay.urgent ? "緊急提問" : "提問"}已等待 ${waitedMinutes} 分鐘，客戶還在等**${where(ticket)}`,
-          body: `**問題：**${relay.question.slice(0, 1_500)}`, rows: [relayRow(relay)] });
+          body: `**問題：**${relay.question.slice(0, 1_500)}`, rows: [relayRow(relay)] }, true, { kind: "relay_reminder", refId: relay.id });
       },
       relayReplied: async (ticket, relay, reply) => {
-        await this.#post({ accent: ACCENT.info, header: `🤖 **AI 已依 <@${relay.answeredBy ?? ""}> 的回答${reply.delivered ? "回覆客戶" : "產生回覆（測試模式，未送出）"}**${where(ticket, "")}`,
+        await this.#post("relayLog", { accent: ACCENT.info, header: `🤖 **AI 已依 <@${relay.answeredBy ?? ""}> 的回答${reply.delivered ? "回覆客戶" : "產生回覆（測試模式，未送出）"}**${where(ticket, "")}`,
           body: quote(reply.text), note: "轉述有誤就按「修正」：AI 會向客戶更正。",
           rows: [row(button(`ag:fix:${ticket.channelId}:${reply.messageId}`, "修正", ButtonStyle.Secondary))] }, false);
       },
       requestApproval: async (ticket, action) => {
         const params = Object.entries(action.params).map(([key, value]) => `${key}: ${String(value).slice(0, 300)}`).join("\n");
-        await this.#post({ accent: ACCENT.approval, header: `⚠️ **操作需要核准**${where(ticket, "（測試模式，只模擬）")}`,
+        await this.#post("approval", { accent: ACCENT.approval, header: `⚠️ **操作需要核准**${where(ticket, "（測試模式，只模擬）")}`,
           body: `**操作：**${actionLabel(action.kind)}（${action.serviceRef}）\n${params ? `**參數：**\n\`\`\`\n${params}\n\`\`\`\n` : ""}**原因：**${action.reason}`,
-          rows: [row(button(`ag:act:yes:${action.id}`, "核准並執行", ButtonStyle.Danger), button(`ag:act:no:${action.id}`, "拒絕", ButtonStyle.Secondary))] });
+          rows: [row(button(`ag:act:yes:${action.id}`, "核准並執行", ButtonStyle.Danger), button(`ag:act:no:${action.id}`, "拒絕", ButtonStyle.Secondary))] },
+          true, { kind: "action", refId: action.id });
+      },
+      actionFinished: async (ticket, action, who) => {
+        const params = Object.entries(action.params).map(([key, value]) => `${key}: ${String(value).slice(0, 300)}`).join("\n");
+        const outcome = action.status === "executed" ? "✅ 已執行" : action.status === "failed" ? "❌ 執行失敗" : "🧪 測試模式模擬";
+        await this.#post("actionLog", { accent: action.status === "failed" ? ACCENT.handoff : ACCENT.info,
+          header: `${outcome}：**${actionLabel(action.kind)}**${where(ticket, "")}`,
+          body: `**服務：**${action.serviceRef}\n**同意者：**${who}${action.decidedBy ? `（<@${action.decidedBy}>）` : ""}\n${params ? `**參數：**\n\`\`\`\n${params}\n\`\`\`\n` : ""}**原因：**${action.reason}\n**結果：**\n${quote((action.result ?? "").slice(0, 1_200) || "（無）")}` },
+          false);
       }
     };
   }
@@ -334,7 +392,7 @@ export class DiscordAgentAdapter {
   /** 新知識通知：一般知識可撤銷，敏感知識由擁有者批准。 */
   async notifyLearned(entry: KnowledgeEntry): Promise<string | undefined> {
     const pending = entry.status === "pending_owner";
-    const channel = await this.#management();
+    const channel = await this.#staffChannel("knowledge");
     const sent = await channel.send({
       components: cards({
         accent: pending ? ACCENT.pending : ACCENT.learned,
@@ -380,7 +438,10 @@ export class DiscordAgentAdapter {
     this.client.on(Events.MessageUpdate, onMessageUpdate);
     this.client.on(Events.InteractionCreate, onInteraction);
     this.client.on(Events.ChannelDelete, onChannelDelete);
+    const sweep = setInterval(() => { void this.#sweepNotices().catch(error => this.#fail("sweep_notices", error)); }, NOTICE_SWEEP_MS);
+    sweep.unref();
     return () => {
+      clearInterval(sweep);
       this.client.off(Events.MessageCreate, onMessage);
       this.client.off(Events.MessageUpdate, onMessageUpdate);
       this.client.off(Events.InteractionCreate, onInteraction);

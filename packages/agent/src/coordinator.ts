@@ -27,6 +27,8 @@ export interface StaffChannel {
   /** AI 已根據真人的回答回覆客戶：讓回答的人看到實際送出的內容，必要時修正。 */
   relayReplied?(ticket: TicketRecord, relay: RelayRecord, reply: { messageId: string; text: string; delivered: boolean }): Promise<void>;
   requestApproval(ticket: TicketRecord, action: ActionRecord): Promise<void>;
+  /** 操作已執行（或失敗、測試模式模擬）：寫進操作紀錄。who 是同意的人（客戶、客服、審核模型）。 */
+  actionFinished?(ticket: TicketRecord, action: ActionRecord, who: string): Promise<void>;
 }
 
 /** 提醒時間點（從提問起算的分鐘數）；超過最後一個後依最後間隔重複，最多提醒 MAX_REMINDERS 次。 */
@@ -379,6 +381,8 @@ export class TicketCoordinator {
       }
     }
     store.logEvent("action_executed", ticket.channelId, { actionId, kind: current.kind, mode: ticket.mode, by: actor.kind });
+    const finished = store.getAction(actionId);
+    if (finished) await this.deps.staff.actionFinished?.(ticket, finished, who).catch(() => undefined);
     this.#releaseApproval(ticket);
     await this.#runTurn(ticket.channelId, { depth: depth + 1,
       systemNote: `${result}\n修改後要確認結果（例如查看主控台或日誌確認伺服器能正常啟動），確認之前不要說已經修好。` });
