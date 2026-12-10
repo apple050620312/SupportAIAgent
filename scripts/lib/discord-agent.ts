@@ -67,6 +67,7 @@ interface OpenerMessage {
   readonly webhookId: string | null;
   readonly embeds: readonly EmbedLike[];
   readonly mentions: { readonly users: { keys(): IterableIterator<string> } };
+  readonly content?: string;
 }
 
 /** 解析客服單 bot 的開單訊息：唯一被提及的使用者即開單客戶。 */
@@ -74,7 +75,9 @@ export function parseOpening(message: OpenerMessage, ticketBotId: string, servic
   if (message.author.id !== ticketBotId || !message.author.bot || message.webhookId !== null) return null;
   const title = message.embeds[0]?.title ?? "";
   if (!OPENER_TITLE.test(title)) return null;
-  const users = [...message.mentions.users.keys()];
+  // 開單訊息的內文提及客戶。開單機器人不再發提及通知（allowedMentions 為空）時 mentions 會是空的，改從內文的 <@ID> 取得。
+  let users = [...message.mentions.users.keys()];
+  if (!users.length) users = [...new Set([...(message.content ?? "").matchAll(/<@!?(\d{17,20})>/gu)].map(match => match[1]!))];
   if (users.length !== 1 || !/^\d{17,20}$/u.test(users[0]!)) return null;
   const product = message.embeds[1];
   const id = /^#([1-9][0-9]{0,15}) - /u.exec(product?.title ?? "")?.[1];
@@ -203,7 +206,8 @@ export class DiscordAgentAdapter {
         const channel = await this.#textChannel(ticket.channelId);
         let first: string | undefined;
         for (const components of plainTexts(text)) {
-          const sent = await channel.send({ components, flags: V2, allowedMentions: noMentions });
+          // 客服單內可以提及客戶、客服與身分組（@everyone／@here 已在代理端移除）。
+          const sent = await channel.send({ components, flags: V2, allowedMentions: { parse: ["users", "roles"] } });
           first ??= sent.id;
         }
         return first!;
@@ -606,18 +610,14 @@ export class DiscordAgentAdapter {
       const fetched = await channel.messages.fetch({ limit: 100 });
       const messages = [...fetched.values()].sort((left, right) => left.createdTimestamp - right.createdTimestamp);
       if (messages.some(message => isClosedNotice(message, this.config.ticketBotId))) return null;
-      let opening: OpeningInfo | null = null;
-      for (const message of messages) {
-        opening = parseOpening(message, this.config.ticketBotId, this.config.whmcsServicePage);
-        if (opening) break;
-      }
+      let opening: OpeningInfo | null = await this.#findOpening(channel, messages);
       if (!opening) {
         // 沒有開單訊息時，以第一位可在頻道發言、不是客服的使用者為客戶。
         for (const message of messages) {
           if (message.author.bot || message.webhookId) continue;
           const allow = channel.permissionOverwrites.cache.get(message.author.id)?.allow;
           if (!allow?.has(PermissionFlagsBits.SendMessages) || await this.isStaff(message.author.id)) continue;
-          opening = { customerId: message.author.id, categoryLabel: null, serviceRef: null, serviceLabel: null };
+          opening = { customerId: message.author.id, categoryLabel: channel.parent?.name ?? null, serviceRef: null, serviceLabel: null };
           break;
         }
       }
@@ -650,6 +650,34 @@ export class DiscordAgentAdapter {
     }
   }
 
+  /** 找開單訊息：先看已取得的訊息，再看頻道最早的訊息（長的客服單開單訊息不在最近 100 則裡）。 */
+  async #findOpening(channel: TextChannel, recent: readonly Message[]): Promise<OpeningInfo | null> {
+    const parse = (message: Message) => parseOpening(message, this.config.ticketBotId, this.config.whmcsServicePage);
+    for (const message of recent) {
+      const opening = parse(message);
+      if (opening) return opening;
+    }
+    const oldest = await channel.messages.fetch({ after: "0", limit: 20 }).catch(() => null);
+    for (const message of [...oldest?.values() ?? []].sort((left, right) => left.createdTimestamp - right.createdTimestamp)) {
+      const opening = parse(message);
+      if (opening) return opening;
+    }
+    return null;
+  }
+
+  /** 補上客服單缺少的分類、服務名稱與服務（早期補登的客服單沒有這些欄位，或當時沒找到開單訊息）。 */
+  async #backfillOpening(channel: TextChannel, ticket: TicketRecord): Promise<void> {
+    if (ticket.categoryLabel && ticket.serviceLabel && ticket.serviceRef) return;
+    const opening = await this.#findOpening(channel, []);
+    if (opening && opening.customerId !== ticket.customerId) return;
+    const categoryLabel = ticket.categoryLabel ?? opening?.categoryLabel ?? channel.parent?.name ?? null;
+    const serviceLabel = ticket.serviceLabel ?? opening?.serviceLabel ?? null;
+    const serviceRef = ticket.serviceRef ?? opening?.serviceRef ?? null;
+    if (categoryLabel !== ticket.categoryLabel || serviceLabel !== ticket.serviceLabel || serviceRef !== ticket.serviceRef) {
+      this.store.updateTicket(ticket.channelId, { categoryLabel, serviceLabel, serviceRef });
+    }
+  }
+
   /** 啟動時掃描客服分類：補登客服單，並恢復重啟前未回應的訊息。 */
   async scan(): Promise<void> {
     const channels = await this.#guild().channels.fetch();
@@ -659,6 +687,7 @@ export class DiscordAgentAdapter {
       open.add(channel.id);
       const ticket = this.store.getTicket(channel.id) ?? await this.admitFromHistory(channel).catch(() => null);
       if (!ticket) continue;
+      if (ticket.state !== "CLOSED") await this.#backfillOpening(channel, ticket).catch(error => this.#fail("backfill_opening", error));
       // 模式在開單時記下；設定改了（例如測試模式改成正式模式）後，開著的客服單跟著新設定（分類以頻道目前所在的為準）。
       const mode = this.modeFor(channel.parentId);
       if (ticket.mode !== mode && ticket.state !== "CLOSED") {
@@ -670,6 +699,14 @@ export class DiscordAgentAdapter {
     }
     for (const ticket of this.store.listTickets(["AI_ACTIVE", "WAITING_STAFF", "WAITING_APPROVAL", "HUMAN"])) {
       if (!open.has(ticket.channelId)) await this.#agent.closeTicket(ticket.channelId);
+    }
+    // 還在等回答、但詢問真人頻道裡沒有對應訊息的提問（例如分頻道之前發到舊頻道的）：重新貼出，避免客服單卡住。
+    const posted = new Set(this.store.staffNotices().filter(notice => notice.kind === "relay").map(notice => notice.refId));
+    for (const relay of this.store.allOpenRelays()) {
+      const ticket = this.store.getTicket(relay.channelId);
+      if (!ticket || ticket.state === "CLOSED" || posted.has(relay.id)) continue;
+      const messageId = await this.staffChannel().askStaff(ticket, relay).catch(error => { this.#fail("repost_question", error); return undefined; });
+      if (messageId) this.store.setRelayMessage(relay.id, messageId);
     }
   }
 

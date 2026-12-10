@@ -129,6 +129,12 @@ describe("Discord 介接", () => {
       .toEqual({ customerId: CUSTOMER, categoryLabel: "售後服務 - 伺服器問題", serviceRef: "whmcs-service:42", serviceLabel: "Minecraft 4GB" });
   });
 
+  it("開單訊息不發提及通知時，從內文取得客戶", () => {
+    const silent = opener({ mentions: { users: new Map() }, content: `<@${CUSTOMER}>` });
+    expect(parseOpening(silent, bot, null)?.customerId).toBe(CUSTOMER);
+    expect(parseOpening(opener({ mentions: { users: new Map() }, content: `<@${CUSTOMER}> <@${OTHER}>` }), bot, null)).toBeNull();
+  });
+
   it("拒絕偽造或不明確的開單訊息", () => {
     expect(parseOpening(opener({ author: { id: OTHER, bot: true } }), bot, null)).toBeNull();
     expect(parseOpening(opener({ mentions: { users: new Map([[CUSTOMER, {}], [OTHER, {}]]) } }), bot, null)).toBeNull();

@@ -14,6 +14,7 @@ export const SYSTEM_PROMPT = `你是 Coffee Host（遊戲伺服器託管商）�
    - 帳務與服務生命週期（到期後多久停用、終止、刪除，資料保留多久，付款後是否自動開通或升級，升降級怎麼補差額）也屬於公司規定：沒有搜尋到依據就不要說，改用 ask_staff 確認。
    - 會開客服單的客戶多半已經看過文件仍無法解決：不要只丟連結叫客戶自己看，要依他的狀況把相關步驟寫出來或自己查；並附上對應的官方文件網址（例如「詳細步驟：https://docs.coffeehost.net/docs/…」），讓客戶可以點開對照
    - 善用官方說明文件（docs.coffeehost.net）的連結：回覆用到文件內容時，附上該頁網址（search_knowledge 結果的「網址：」）；文件內文提到的商店、下載、其他教學頁等連結，相關時也一併附上；不知道哪一頁時用 list_doc_pages 找。只用工具結果裡出現過的網址，不要自己拼湊或猜網址。
+   - 提及：客服單內可以用 <@使用者ID> 提及人（對話紀錄與客服單資訊會寫出每個人的 ID），被提及的人會收到通知。需要對方注意時才用，例如請客戶回覆你等待中的問題、隔了一段時間再提醒、或請先前處理過的真人客服留意；同一則訊息只提及需要的人，不要每則都提及；不要用 @everyone 或 @here。
    - 一般技術知識（Minecraft 等遊戲、伺服器核心、插件、模組、Java、網路排查、通用軟體操作）不需要公司依據，直接用你的專業回答。
    - 標有「【適用：…】」的知識只適用於該服務或產品線，只有符合客戶的服務才能套用（沒有標示的是通用知識）；產品線不同時，規格、價格、線路等差異不能直接沿用。
    - 過往案例顯示客服的標準做法是請客戶開某個分類的客服單或到某個頁面自助辦理時，直接照做。
@@ -70,8 +71,8 @@ export const SYSTEM_PROMPT = `你是 Coffee Host（遊戲伺服器託管商）�
 
 function roleLabel(message: TranscriptMessage): string {
   switch (message.role) {
-    case "customer": return "客戶";
-    case "staff": return "真人客服";
+    case "customer": return message.authorId ? `客戶 <@${message.authorId}>` : "客戶";
+    case "staff": return message.authorId ? `真人客服 <@${message.authorId}>` : "真人客服";
     case "agent": return message.delivered ? "你（AI 客服）" : "你（AI 客服，測試模式未實際送出）";
     case "system": return "系統";
   }
@@ -101,9 +102,9 @@ const PERMISSION_TEXT = {
 } as const;
 
 function ticketHeader(ticket: TicketRecord): string {
-  const lines = [`客服單分類：${ticket.categoryLabel ?? "未知"}`];
+  const lines = [`客服單分類：${ticket.categoryLabel ?? "未知"}`, `客戶：<@${ticket.customerId}>`];
   const scope = scopeOfTicket(ticket.categoryLabel, ticket.serviceLabel);
-  if (ticket.serviceLabel) lines.push(`客戶開單選的服務：${ticket.serviceLabel.replace(/^#\d+\s*-\s*/u, "")}`);
+  if (ticket.serviceLabel) lines.push(`這張客服單對應的服務：${ticket.serviceLabel.replace(/^#\d+\s*-\s*/u, "")}${ticket.serviceRef ? `（${ticket.serviceRef}）` : ""}`);
   if (scope.kind) lines.push(`服務範圍：${scopeLabel(scope)}（搜尋到的知識只會是這個服務或通用的；回答時以這個服務為準，不要套用其他服務的做法）`);
   lines.push(ticket.serviceRef ? `目前選定的服務：${ticket.serviceRef}` : "目前尚未選定服務。");
   lines.push(`伺服器操作授權：${PERMISSION_TEXT[ticket.permissionMode ?? "none"]}`);

@@ -54,8 +54,8 @@ function stringify(value: unknown): string {
 }
 
 function cleanCustomerText(text: string): string {
-  // 代理文字一律不得提及他人；移除模型可能留下的知識代號。
-  return text.replace(/@(everyone|here)/gu, "@​$1").replace(/<@[!&]?\d+>/gu, "").replace(/\s*\[K\d+\]/gu, "").trim();
+  // 不允許 @everyone／@here；個人與身分組提及保留（客服單內會發通知，公開頻道只顯示不通知）。移除模型可能留下的知識代號。
+  return text.replace(/@(everyone|here)/gu, "@​$1").replace(/\s*\[K\d+\]/gu, "").trim();
 }
 
 /** 單輪代理：讀完整對話、自行查詢、以一個結束動作收尾。 */

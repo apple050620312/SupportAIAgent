@@ -263,6 +263,8 @@ export class TicketCoordinator {
     if (ticket.state !== "HUMAN") {
       this.deps.store.updateTicket(message.channelId, { state: "HUMAN" });
       this.deps.store.clearCloseRequest(message.channelId);
+      // 客服直接在客服單處理：AI 先前的提問不再等待（否則交還後會一直卡在等真人回答）。
+      this.deps.store.cancelRelays(message.channelId);
       this.deps.store.logEvent("human_takeover", message.channelId, { staffId: message.authorId });
     }
   }

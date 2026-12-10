@@ -67,12 +67,14 @@ describe("SupportAgent", () => {
     expect(promptOf(mock2, 1)).not.toContain("secret-token");
   });
 
-  it("沒有呼叫結束工具時把文字當作回覆，並移除提及", async () => {
+  it("沒有呼叫結束工具時把文字當作回覆；保留個人提及，@everyone 失效", async () => {
     const store = new AgentStore(":memory:");
     const result = await new SupportAgent({ model: model(text("好的 <@123> 請稍等 @everyone")) })
       .run({ ticket: ticketRecord(store), transcript: [], tools: null, knowledge: noKnowledge });
     expect(result.decision).toMatchObject({ type: "reply" });
-    expect(JSON.stringify(result.decision)).not.toMatch(/<@123>|@everyone/u);
+    const reply = result.decision.type === "reply" ? result.decision.text : "";
+    expect(reply).toContain("<@123>");
+    expect(reply).not.toMatch(/@everyone/u);
   });
 
   it("政策說法兩次都沒有依據時改為問真人", async () => {
