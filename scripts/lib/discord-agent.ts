@@ -400,6 +400,10 @@ export class DiscordAgentAdapter {
           rows: [row(button(`ag:act:yes:${action.id}`, "核准並執行", ButtonStyle.Danger), button(`ag:act:no:${action.id}`, "拒絕", ButtonStyle.Secondary))] },
           true, { kind: "action", refId: action.id });
       },
+      autoReturned: async (ticket, waitedMinutes) => {
+        await this.#post("relayLog", { accent: ACCENT.info, header: `🔄 **客戶等了 ${waitedMinutes} 分鐘沒有客服回覆，AI 已接回處理**${where(ticket, "")}`,
+          note: "要繼續親自處理就直接在客服單發言，AI 會再次停手。" }, false);
+      },
       actionFinished: async (ticket, action, who) => {
         const params = Object.entries(action.params).map(([key, value]) => `${key}: ${String(value).slice(0, 300)}`).join("\n");
         const outcome = action.status === "executed" ? "✅ 已執行" : action.status === "failed" ? "❌ 執行失敗" : "🧪 測試模式模擬";

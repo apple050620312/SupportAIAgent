@@ -36,6 +36,8 @@ export interface StaffChannel {
   requestApproval(ticket: TicketRecord, action: ActionRecord): Promise<void>;
   /** 操作已執行（或失敗、測試模式模擬）：寫進操作紀錄。who 是同意的人（客戶、客服、審核模型）。 */
   actionFinished?(ticket: TicketRecord, action: ActionRecord, who: string): Promise<void>;
+  /** 真人接手後客戶等太久沒人回，AI 自動接回：通知客服。 */
+  autoReturned?(ticket: TicketRecord, waitedMinutes: number): Promise<void>;
 }
 
 /** 提醒時間點（從提問起算的分鐘數）；超過最後一個後依最後間隔重複，最多提醒 MAX_REMINDERS 次。 */
@@ -81,6 +83,8 @@ export interface CoordinatorDependencies {
   readonly quietMs?: number;
   /** 閒置客服單能不能請求關閉；未提供時只在代理判斷客戶已解決時請求關閉。 */
   readonly closeJudge?: CloseJudge;
+  /** 真人接手後，客戶最新的訊息超過這麼久（毫秒）沒有客服回覆，AI 自動接回；0 表示不自動接回。預設 30 分鐘。 */
+  readonly humanIdleMs?: number;
   /** 結單時間（毫秒）：最後 AI 回覆後閒置多久才判斷、請求關閉後多久提醒一次、多久沒回應直接關閉。 */
   readonly closeTiming?: { readonly idleMs?: number; readonly remindMs?: number; readonly closeAfterMs?: number };
   /** 把圖片寫成文字說明（看圖模型）；未提供時圖片只標示存在。 */
@@ -259,6 +263,30 @@ export class TicketCoordinator {
       const last = this.deps.store.transcript(channelId, 1)[0];
       if (last?.role === "customer") await this.#runTurn(channelId, {});
     }).then(() => changed);
+  }
+
+  /**
+   * 真人接手的客服單：客戶最新的訊息超過 humanIdleMs 沒有客服回覆，就由 AI 接回並回覆（客服回了又閒置很久時，不讓客戶一直等）。
+   * 定期呼叫（每分鐘）。
+   */
+  async resumeIdleHuman(now = Date.now()): Promise<void> {
+    const idleMs = this.deps.humanIdleMs ?? 30 * 60_000;
+    if (idleMs <= 0) return;
+    for (const ticket of this.deps.store.listTickets(["HUMAN"])) {
+      if (this.#disposed) return;
+      const last = this.deps.store.transcript(ticket.channelId, 1)[0];
+      if (!last || last.role !== "customer" || now - last.createdAt < idleMs) continue;
+      await this.#enqueue(ticket.channelId, async () => {
+        const current = this.deps.store.getTicket(ticket.channelId);
+        const latest = this.deps.store.transcript(ticket.channelId, 1)[0];
+        if (!current || current.state !== "HUMAN" || latest?.id !== last.id) return;
+        if (!this.deps.store.updateTicket(ticket.channelId, { state: "AI_ACTIVE" }, current.revision)) return;
+        const waited = Math.floor((now - last.createdAt) / 60_000);
+        this.deps.store.logEvent("returned_to_ai", ticket.channelId, { auto: true, waitedMinutes: waited });
+        await this.deps.staff.autoReturned?.(current, waited).catch(() => undefined);
+        await this.#runTurn(ticket.channelId, { systemNote: `真人客服先前在處理這張客服單，但客戶最新的訊息已經等了 ${waited} 分鐘沒有人回覆，改由你接手。參考真人客服之前說過的內容繼續處理，不要推翻他們的說法；需要真人確認的事用 ask_staff。` });
+      });
+    }
   }
 
   /** 真人回答了代理的問題：學習並讓代理續答客戶。 */

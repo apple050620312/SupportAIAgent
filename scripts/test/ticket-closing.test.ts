@@ -114,3 +114,28 @@ describe("AI 結單", () => {
     expect(h.previews.some(text => text.includes("請求關閉"))).toBe(true);
   });
 });
+
+describe("真人接手後客戶久等", () => {
+  it("客戶最新訊息超過 30 分鐘沒有客服回覆，AI 接回並回覆；客服有回就不接回", async () => {
+    const h = harness({ decisions: [{ type: "reply", text: "我來接手協助你。", resolved: false }] });
+    h.coordinator.staffMessage({ channelId: "c1", messageId: "s1", authorId: "staff", content: "我看一下", createdAt: h.clock.value });
+    expect(h.store.getTicket("c1")?.state).toBe("HUMAN");
+    h.coordinator.customerMessage({ channelId: "c1", messageId: "q1", authorId: "cust", content: "請問好了嗎？", createdAt: h.clock.value });
+    h.clock.value += 10 * 60_000;
+    await h.coordinator.resumeIdleHuman(h.clock.value);
+    expect(h.store.getTicket("c1")?.state).toBe("HUMAN");
+    h.clock.value += 25 * 60_000;
+    await h.coordinator.resumeIdleHuman(h.clock.value);
+    await h.coordinator.idle();
+    expect(h.store.getTicket("c1")?.state).toBe("AI_ACTIVE");
+    expect(h.sent.at(-1)).toBe("我來接手協助你。");
+
+    const answered = harness();
+    answered.coordinator.staffMessage({ channelId: "c1", messageId: "s1", authorId: "staff", content: "我看一下", createdAt: answered.clock.value });
+    answered.coordinator.customerMessage({ channelId: "c1", messageId: "q1", authorId: "cust", content: "好了嗎？", createdAt: answered.clock.value });
+    answered.coordinator.staffMessage({ channelId: "c1", messageId: "s2", authorId: "staff", content: "快好了", createdAt: answered.clock.value + 60_000 });
+    answered.clock.value += 60 * 60_000;
+    await answered.coordinator.resumeIdleHuman(answered.clock.value);
+    expect(answered.store.getTicket("c1")?.state).toBe("HUMAN");
+  });
+});

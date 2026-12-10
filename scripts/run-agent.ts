@@ -72,7 +72,9 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
       .then(() => ({ tools: customerToolsFor(ticket, support, store) }))
       .catch((error: unknown) => ({ tools: null, unavailableReason: publicFailure(error).publicMessage })),
     ...(env.AGENT_TICKET_GREETING === "false" ? {} : { greeting: (ticket: TicketRecord, displayName?: string) => ticketGreetingFor(ticket, support, displayName) }),
-    quietMs: Number(env.AGENT_QUIET_MS ?? 8_000)
+    quietMs: Number(env.AGENT_QUIET_MS ?? 8_000),
+    // 真人接手後客戶等多久沒人回由 AI 接回（分鐘，0 表示不自動接回）。
+    humanIdleMs: Number(env.AGENT_HUMAN_IDLE_MINUTES ?? 30) * 60_000
   });
   adapter.bind(coordinator);
   const detach = adapter.attach();
@@ -93,6 +95,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   // 每分鐘檢查太久沒人回答的提問，提醒管理頻道。
   const reminder = setInterval(() => {
     coordinator.remindStaleQuestions().catch(error => log({ event: "remind_failed", error: error instanceof Error ? error.message : String(error) }));
+    coordinator.resumeIdleHuman().catch(error => log({ event: "human_idle_failed", error: error instanceof Error ? error.message : String(error) }));
   }, 60_000);
   reminder.unref();
   // 每 10 分鐘巡查閒置與等待關閉的客服單（請求關閉、每天提醒、3 天沒回應直接關閉）。
