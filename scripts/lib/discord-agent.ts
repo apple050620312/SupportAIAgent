@@ -324,16 +324,16 @@ export class DiscordAgentAdapter {
     return this.#textChannel(this.config.staffChannels?.[kind] ?? this.config.managementChannelId);
   }
 
-  /** 發到管理群的某一類頻道；notice 表示這是有時效的訊息，處理完或過期後由 #sweepNotices 刪除。回傳最後一則訊息 ID。 */
-  async #post(kind: StaffChannelKind, spec: Parameters<typeof cards>[0], mentionAdmin = true,
-    notice?: { kind: StaffNoticeKind; refId: string }): Promise<string> {
+  /**
+   * 發到管理群的某一類頻道；notice 表示這是有時效的訊息，處理完或過期後由 #sweepNotices 刪除。回傳最後一則訊息 ID。
+   * 管理群一律不提及任何人或身分組（擁有者 2026-12-10 指示）。
+   */
+  async #post(kind: StaffChannelKind, spec: Parameters<typeof cards>[0], notice?: { kind: StaffNoticeKind; refId: string }): Promise<string> {
     const channel = await this.#staffChannel(kind);
-    const mention = mentionAdmin ? `<@&${this.config.adminRoleId}> ` : "";
-    const containers = cards({ ...spec, header: mention + (spec.header ?? "") });
+    const containers = cards(spec);
     let last: Message | undefined;
-    for (const [index, container] of containers.entries()) {
-      last = await channel.send({ components: [container], flags: V2,
-        allowedMentions: index === 0 && mentionAdmin ? { roles: [this.config.adminRoleId] } : noMentions });
+    for (const container of containers) {
+      last = await channel.send({ components: [container], flags: V2, allowedMentions: noMentions });
       if (notice) this.store.addStaffNotice({ messageId: last.id, channelId: channel.id, kind: notice.kind, refId: notice.refId });
     }
     return last!.id;
@@ -375,42 +375,38 @@ export class DiscordAgentAdapter {
       askStaff: async (ticket, relay) => this.#post("ask", { accent: relay.urgent ? ACCENT.handoff : ACCENT.ask,
         header: `${relay.urgent ? "🚨 **緊急：AI 需要協助**" : "❓ **AI 需要協助**"}${where(ticket)}`,
         body: `**問題：**${relay.question}\n**對話摘錄：**\n${quote(relay.context)}`,
-        note: "按「回答」由 AI 整理後回覆客戶；需要親自和客戶談就按「直接接手」，處理完用 /ai 交還給ai。", rows: [relayRow(relay)] },
-        true, { kind: "relay", refId: relay.id }),
+        note: "按「回答」由 AI 整理後回覆客戶；需要親自和客戶談就按「直接接手」，處理完用 /ai 交還給ai。", rows: [relayRow(relay)] }, { kind: "relay", refId: relay.id }),
       supplementQuestion: async (ticket, relay, supplement) => {
         await this.#post("ask", { accent: relay.urgent ? ACCENT.handoff : ACCENT.ask, header: `📎 **提問有補充資料**${where(ticket)}`,
-          body: quote(supplement), note: "補充內容已併入原本的問題，回答任一則即可。", rows: [relayRow(relay)] }, relay.urgent,
-          { kind: "relay", refId: relay.id });
+          body: quote(supplement), note: "補充內容已併入原本的問題，回答任一則即可。", rows: [relayRow(relay)] }, { kind: "relay", refId: relay.id });
       },
       remindQuestion: async (ticket, relay, waitedMinutes) => {
         await this.#dropOldReminders(relay.id);
         await this.#post("ask", { accent: relay.urgent ? ACCENT.handoff : ACCENT.ask,
           header: `⏰ **${relay.urgent ? "緊急提問" : "提問"}已等待 ${waitedMinutes} 分鐘，客戶還在等**${where(ticket)}`,
-          body: `**問題：**${relay.question.slice(0, 1_500)}`, rows: [relayRow(relay)] }, true, { kind: "relay_reminder", refId: relay.id });
+          body: `**問題：**${relay.question.slice(0, 1_500)}`, rows: [relayRow(relay)] }, { kind: "relay_reminder", refId: relay.id });
       },
       relayReplied: async (ticket, relay, reply) => {
         await this.#post("relayLog", { accent: ACCENT.info, header: `🤖 **AI 已依 <@${relay.answeredBy ?? ""}> 的回答${reply.delivered ? "回覆客戶" : "產生回覆（測試模式，未送出）"}**${where(ticket, "")}`,
           body: quote(reply.text), note: "轉述有誤就按「修正」：AI 會向客戶更正。",
-          rows: [row(button(`ag:fix:${ticket.channelId}:${reply.messageId}`, "修正", ButtonStyle.Secondary))] }, false);
+          rows: [row(button(`ag:fix:${ticket.channelId}:${reply.messageId}`, "修正", ButtonStyle.Secondary))] });
       },
       requestApproval: async (ticket, action) => {
         const params = Object.entries(action.params).map(([key, value]) => `${key}: ${String(value).slice(0, 300)}`).join("\n");
         await this.#post("approval", { accent: ACCENT.approval, header: `⚠️ **操作需要核准**${where(ticket, "（測試模式，只模擬）")}`,
           body: `**操作：**${actionLabel(action.kind)}（${action.serviceRef}）\n${params ? `**參數：**\n\`\`\`\n${params}\n\`\`\`\n` : ""}**原因：**${action.reason}`,
-          rows: [row(button(`ag:act:yes:${action.id}`, "核准並執行", ButtonStyle.Danger), button(`ag:act:no:${action.id}`, "拒絕", ButtonStyle.Secondary))] },
-          true, { kind: "action", refId: action.id });
+          rows: [row(button(`ag:act:yes:${action.id}`, "核准並執行", ButtonStyle.Danger), button(`ag:act:no:${action.id}`, "拒絕", ButtonStyle.Secondary))] }, { kind: "action", refId: action.id });
       },
       autoReturned: async (ticket, waitedMinutes) => {
         await this.#post("relayLog", { accent: ACCENT.info, header: `🔄 **客戶等了 ${waitedMinutes} 分鐘沒有客服回覆，AI 已接回處理**${where(ticket, "")}`,
-          note: "要繼續親自處理就直接在客服單發言，AI 會再次停手。" }, false);
+          note: "要繼續親自處理就直接在客服單發言，AI 會再次停手。" });
       },
       actionFinished: async (ticket, action, who) => {
         const params = Object.entries(action.params).map(([key, value]) => `${key}: ${String(value).slice(0, 300)}`).join("\n");
         const outcome = action.status === "executed" ? "✅ 已執行" : action.status === "failed" ? "❌ 執行失敗" : "🧪 測試模式模擬";
         await this.#post("actionLog", { accent: action.status === "failed" ? ACCENT.handoff : ACCENT.info,
           header: `${outcome}：**${actionLabel(action.kind)}**${where(ticket, "")}`,
-          body: `**服務：**${action.serviceRef}\n**同意者：**${who}${action.decidedBy ? `（<@${action.decidedBy}>）` : ""}\n${params ? `**參數：**\n\`\`\`\n${params}\n\`\`\`\n` : ""}**原因：**${action.reason}\n**結果：**\n${quote((action.result ?? "").slice(0, 1_200) || "（無）")}` },
-          false);
+          body: `**服務：**${action.serviceRef}\n**同意者：**${who}${action.decidedBy ? `（<@${action.decidedBy}>）` : ""}\n${params ? `**參數：**\n\`\`\`\n${params}\n\`\`\`\n` : ""}**原因：**${action.reason}\n**結果：**\n${quote((action.result ?? "").slice(0, 1_200) || "（無）")}` });
       }
     };
   }
@@ -422,12 +418,12 @@ export class DiscordAgentAdapter {
     const sent = await channel.send({
       components: cards({
         accent: pending ? ACCENT.pending : ACCENT.learned,
-        header: pending ? `📚 **學到新知識，待 <@${this.config.ownerUserId}> 批准**（涉及價格或政策）` : "📚 **學到新知識（已生效）**",
+        header: pending ? "📚 **學到新知識，待擁有者批准**（涉及價格或政策）" : "📚 **學到新知識（已生效）**",
         body: `**${entry.kind === "case" ? "經驗" : "規定"}：${entry.title}**\n${quote(entry.body.slice(0, 1_500))}`,
         note: `來源：${SOURCE_LABELS[entry.source] ?? entry.source} · ID ${entry.id}`,
         rows: [this.#knowledgeRow(entry)]
       }),
-      flags: V2, allowedMentions: pending ? { users: [this.config.ownerUserId] } : noMentions
+      flags: V2, allowedMentions: noMentions
     });
     return sent.id;
   }
