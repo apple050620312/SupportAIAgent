@@ -206,8 +206,9 @@ export class DiscordAgentAdapter {
         const channel = await this.#textChannel(ticket.channelId);
         let first: string | undefined;
         for (const components of plainTexts(text)) {
-          // 客服單內可以提及客戶、客服與身分組（@everyone／@here 已在代理端移除）。
-          const sent = await channel.send({ components, flags: V2, allowedMentions: { parse: ["users", "roles"] } });
+          // 客服單內可以提及人：只通知這張單的客戶與在單裡發言過的人、客服與管理員身分組，每則最多 5 人，
+          // 避免客戶用話術誘導 AI 大量提及其他人（@everyone／@here 已在代理端移除）。
+          const sent = await channel.send({ components, flags: V2, allowedMentions: this.#ticketMentions(ticket, text) });
           first ??= sent.id;
         }
         return first!;
@@ -264,6 +265,15 @@ export class DiscordAgentAdapter {
             && row.components.some(component => "customId" in component && component.customId?.startsWith("ticket-close-confirm") === true)));
       }
     };
+  }
+
+  /** AI 在客服單可以通知的對象：文字中提及、且是這張單的客戶或發言過的人；身分組只限客服與管理員。 */
+  #ticketMentions(ticket: TicketRecord, text: string): { users: string[]; roles: string[] } {
+    const participants = new Set([ticket.customerId, ...this.store.transcript(ticket.channelId, 200).map(message => message.authorId).filter((id): id is string => !!id)]);
+    const users = [...new Set([...text.matchAll(/<@!?(\d{17,20})>/gu)].map(match => match[1]!))].filter(id => participants.has(id)).slice(0, 5);
+    const allowedRoles = new Set([this.config.adminRoleId, ...this.config.staffRoleIds]);
+    const roles = [...new Set([...text.matchAll(/<@&(\d{17,20})>/gu)].map(match => match[1]!))].filter(id => allowedRoles.has(id)).slice(0, 2);
+    return { users, roles };
   }
 
   /** 開單機器人只聽 AI 客服送出的 [ai-ticket] 指令（純文字、不提及任何人），處理後會刪除。 */
