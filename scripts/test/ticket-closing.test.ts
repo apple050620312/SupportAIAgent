@@ -141,7 +141,7 @@ describe("真人接手後客戶久等", () => {
 });
 
 describe("正式模式不把測試模式的預覽當成已回覆", () => {
-  it("交還給 AI 時，客戶只收到預覽（未送出）的訊息也會補回覆；最後是客服的話就等客戶", async () => {
+  it("交還給 AI 時，客戶只收到預覽（未送出）的訊息也會補回覆；AI 回覆過、最後是客服的話就等客戶", async () => {
     const h = harness({ decisions: [{ type: "reply", text: "補上回覆。", resolved: false }] });
     h.store.appendMessage({ id: "q1", channelId: "c1", role: "customer", authorId: "cust", content: "頭痛了", delivered: true, createdAt: h.clock.value });
     h.store.appendMessage({ id: "p1", channelId: "c1", role: "agent", authorId: null, content: "預覽回覆", delivered: false, createdAt: h.clock.value + 1 });
@@ -151,6 +151,7 @@ describe("正式模式不把測試模式的預覽當成已回覆", () => {
     expect(h.sent).toEqual(["補上回覆。"]);
 
     const staffLast = harness({ decisions: [{ type: "reply", text: "不該送出", resolved: false }] });
+    staffLast.store.appendMessage({ id: "a0", channelId: "c1", role: "agent", authorId: null, content: "之前的回覆", delivered: true, createdAt: staffLast.clock.value - 1 });
     staffLast.store.appendMessage({ id: "q1", channelId: "c1", role: "customer", authorId: "cust", content: "請問", delivered: true, createdAt: staffLast.clock.value });
     staffLast.store.appendMessage({ id: "s1", channelId: "c1", role: "staff", authorId: "staff", content: "不用", delivered: true, createdAt: staffLast.clock.value + 1 });
     staffLast.store.updateTicket("c1", { state: "HUMAN" });
@@ -163,10 +164,23 @@ describe("正式模式不把測試模式的預覽當成已回覆", () => {
     let calls = 0;
     const h = harness({ judge: () => { calls++; return Promise.resolve({ close: true, reason: "已回答" }); } });
     h.store.appendMessage({ id: "q1", channelId: "c1", role: "customer", authorId: "cust", content: "請問", delivered: true, createdAt: h.clock.value });
+    h.store.appendMessage({ id: "a0", channelId: "c1", role: "agent", authorId: null, content: "先前的回覆", delivered: true, createdAt: h.clock.value });
     h.store.appendMessage({ id: "s1", channelId: "c1", role: "staff", authorId: "staff", content: "不用", delivered: true, createdAt: h.clock.value + 1 });
     h.clock.value += 13 * 60 * 60_000;
     await h.coordinator.sweepClosable(h.clock.value);
     expect(calls).toBe(1);
     expect(h.requests).toEqual(["已回答"]);
+  });
+});
+
+describe("AI 沒回覆過的客服單", () => {
+  it("交還或巡查時，AI 從沒回覆過客戶就接續回覆一次，之後不重複", async () => {
+    const h = harness({ decisions: [{ type: "reply", text: "接續協助你。", resolved: false }] });
+    h.store.appendMessage({ id: "q1", channelId: "c1", role: "customer", authorId: "cust", content: "CPU 用量很高", delivered: true, createdAt: h.clock.value });
+    h.store.appendMessage({ id: "s1", channelId: "c1", role: "staff", authorId: "staff", content: "我們查一下", delivered: true, createdAt: h.clock.value + 1 });
+    await h.coordinator.sweepClosable(h.clock.value + 60_000);
+    expect(h.sent).toEqual(["接續協助你。"]);
+    await h.coordinator.sweepClosable(h.clock.value + 120_000);
+    expect(h.sent).toHaveLength(1);
   });
 });

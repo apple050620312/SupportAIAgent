@@ -124,6 +124,9 @@ function lastVisible(ticket: TicketRecord, transcript: readonly TranscriptMessag
   return undefined;
 }
 
+/** 交給 AI 的客服單裡，AI 還沒有實際回覆過客戶時給代理的指示。 */
+const FIRST_REPLY_NOTE = "這張客服單交給你處理，但你還沒有實際回覆過客戶（之前可能是真人客服在處理）。讀完整段對話後接續目前的狀況回覆客戶：問題還沒解決就依真人客服說過的內容繼續協助或追問需要的資料，不要推翻真人的說法、也不要重複他們已經說過的話；看起來已經解決就簡短確認客戶是否還需要協助，確認已解決時 resolved 設為 true。需要真人確認的事用 ask_staff。";
+
 /** 客服單協調器：狀態機、合併訊息、執行代理並套用它的決定。與 Discord 無關，可離線測試。 */
 export class TicketCoordinator {
   readonly #timers = new Map<string, NodeJS.Timeout>();
@@ -274,6 +277,7 @@ export class TicketCoordinator {
       if (!changed) return;
       this.deps.store.logEvent("returned_to_ai", channelId, { staffId });
       if (lastVisible(ticket, this.deps.store.transcript(channelId, 20))?.role === "customer") await this.#runTurn(channelId, {});
+      else if (this.#neverReplied(ticket)) await this.#runTurn(channelId, { systemNote: FIRST_REPLY_NOTE });
     }).then(() => changed);
   }
 
@@ -358,6 +362,12 @@ export class TicketCoordinator {
   }
 
   /** 定期呼叫：太久沒人回答的問題提醒管理頻道，等比較久時也告訴客戶還在確認。 */
+  /** 正式模式下 AI 從來沒有實際送出訊息給客戶（測試模式的預覽不算）。 */
+  #neverReplied(ticket: TicketRecord): boolean {
+    if (ticket.mode !== "live") return false;
+    return !this.deps.store.transcript(ticket.channelId, 500).some(message => message.role === "agent" && message.delivered);
+  }
+
   /** 請求關閉（已有等待中的請求就不重複）。測試模式只在審閱討論串預覽。 */
   async #requestClose(ticket: TicketRecord, reason: string): Promise<void> {
     const current = this.deps.store.getTicket(ticket.channelId);
@@ -418,7 +428,13 @@ export class TicketCoordinator {
       }
       return;
     }
-    if (!this.deps.closeJudge || store.openRelays(channelId).length || store.pendingActions(channelId).length) return;
+    if (store.openRelays(channelId).length || store.pendingActions(channelId).length) return;
+    // AI 負責但從來沒有回覆過客戶（例如真人處理到一半交還）：先接續回覆一次，不直接進結單判斷。
+    if (this.#neverReplied(ticket) && lastVisible(ticket, store.transcript(channelId, 20))?.role !== "customer") {
+      await this.#runTurn(channelId, { systemNote: FIRST_REPLY_NOTE });
+      return;
+    }
+    if (!this.deps.closeJudge) return;
     const transcript = store.transcript(channelId, 120);
     // 最後是客服或 AI（客戶看得到的）回覆、客戶閒置夠久才判斷；最後是客戶的話代表還沒人回，不是閒置。
     const last = lastVisible(ticket, transcript);
