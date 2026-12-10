@@ -653,7 +653,11 @@ export class DiscordAgentAdapter {
       if (!this.#isTicketChannel(channel)) continue;
       open.add(channel.id);
       const ticket = this.store.getTicket(channel.id) ?? await this.admitFromHistory(channel).catch(() => null);
-      if (ticket) this.#agent.resume(channel.id);
+      if (!ticket) continue;
+      // 模式在開單時記下；設定改了（例如測試模式改成正式模式）後，開著的客服單跟著新設定。
+      const mode = this.modeFor(ticket.categoryId);
+      if (ticket.mode !== mode && ticket.state !== "CLOSED") this.store.updateTicket(channel.id, { mode });
+      this.#agent.resume(channel.id);
     }
     for (const ticket of this.store.listTickets(["AI_ACTIVE", "WAITING_STAFF", "WAITING_APPROVAL", "HUMAN"])) {
       if (!open.has(ticket.channelId)) await this.#agent.closeTicket(ticket.channelId);
