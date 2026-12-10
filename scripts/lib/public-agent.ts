@@ -84,7 +84,7 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
     try {
       const ticket: TicketRecord = { channelId: `public:${message.channelId}`, guildId: message.guildId, customerId: message.author.id,
         categoryId: null, categoryLabel: `公開頻道 #${(message.channel as TextChannel).name}`, state: "AI_ACTIVE", revision: 0, mode: "live",
-        serviceRef: null, serviceLabel: null, reviewThreadId: null, permissionMode: null, createdAt: Date.now(), updatedAt: Date.now() };
+        serviceRef: null, serviceLabel: null, reviewThreadId: null, permissionMode: null, closeRequestedAt: null, closeReminders: 0, closeRemindedAt: null, createdAt: Date.now(), updatedAt: Date.now() };
       const result = await agent.run({ ticket, transcript: await transcriptFor(message), tools: null, knowledge: deps.knowledge,
         channelGuidance: PUBLIC_GUIDANCE });
       const decision = result.decision;
@@ -117,7 +117,7 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
     if (channel?.type !== ChannelType.GuildText || !messageId) return;
     const source = await channel.messages.fetch(messageId).catch(() => null);
     const ticket: TicketRecord = { channelId: relay.channelId, guildId: channel.guildId, customerId: source?.author.id ?? "0", categoryId: null,
-      categoryLabel: `公開頻道 #${channel.name}`, state: "AI_ACTIVE", revision: 0, mode: "live", serviceRef: null, serviceLabel: null, reviewThreadId: null, permissionMode: null,
+      categoryLabel: `公開頻道 #${channel.name}`, state: "AI_ACTIVE", revision: 0, mode: "live", serviceRef: null, serviceLabel: null, reviewThreadId: null, permissionMode: null, closeRequestedAt: null, closeReminders: 0, closeRemindedAt: null,
       createdAt: Date.now(), updatedAt: Date.now() };
     if (relay.scope !== "once") void deps.learner?.fromStaffAnswer(ticket, relay).catch(() => undefined);
     const result = await agent.run({ ticket, transcript: source ? await transcriptFor(source) : [], tools: null,

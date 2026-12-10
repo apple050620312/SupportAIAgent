@@ -93,6 +93,11 @@ export function isClosedNotice(message: OpenerMessage, ticketBotId: string): boo
   return message.author.id === ticketBotId && message.embeds[0]?.title === CLOSED_TITLE;
 }
 
+/** 開單機器人的「客服單已重新開啟」通知（標題可能帶前綴，例如「✅．」）。 */
+export function isReopenedNotice(message: OpenerMessage, ticketBotId: string): boolean {
+  return message.author.id === ticketBotId && (message.embeds[0]?.title ?? "").includes("客服單已重新開啟");
+}
+
 export { actionLabel };
 
 const noMentions = { parse: [] as [] };
@@ -243,8 +248,25 @@ export class DiscordAgentAdapter {
             note: "測試模式由客服代客戶選擇", rows: [buttons] }), flags: V2, allowedMentions: noMentions });
         }
       },
-      showTyping: async ticket => { await (await this.#textChannel(ticket.channelId)).sendTyping(); }
+      showTyping: async ticket => { await (await this.#textChannel(ticket.channelId)).sendTyping(); },
+      // 結單透過開單機器人（Coffee-Host/ticket 的 events/aiTicketBridge.js）：送出指令訊息，由它貼出請求或關閉，並刪除指令訊息。
+      requestClose: async (ticket, reason) => { await this.#ticketBotCommand(ticket, "close-request", reason); },
+      forceClose: async (ticket, reason) => { await this.#ticketBotCommand(ticket, "close", reason); },
+      closeRequestOpen: async (ticket, since) => {
+        const channel = await this.#textChannel(ticket.channelId);
+        const recent = await channel.messages.fetch({ limit: 100 });
+        return recent.some(message => message.author.id === this.config.ticketBotId && message.createdTimestamp >= since - 60_000
+          && message.components.some(row => "components" in row
+            && row.components.some(component => "customId" in component && component.customId?.startsWith("ticket-close-confirm") === true)));
+      }
     };
+  }
+
+  /** 開單機器人只聽 AI 客服送出的 [ai-ticket] 指令（純文字、不提及任何人），處理後會刪除。 */
+  async #ticketBotCommand(ticket: TicketRecord, action: "close-request" | "close", reason: string): Promise<void> {
+    const channel = await this.#textChannel(ticket.channelId);
+    const clean = reason.replace(/\s+/gu, " ").trim().slice(0, 100);
+    await channel.send({ content: `[ai-ticket] ${action}${clean ? ` ${clean}` : ""}`, allowedMentions: noMentions });
   }
 
   /**
@@ -472,6 +494,7 @@ export class DiscordAgentAdapter {
         return;
       }
       if (isClosedNotice(message, this.config.ticketBotId)) await this.#agent.closeTicket(channel.id);
+      else if (isReopenedNotice(message, this.config.ticketBotId)) await this.#agent.reopenTicket(channel.id);
       return;
     }
     const images = imageUrls(message);

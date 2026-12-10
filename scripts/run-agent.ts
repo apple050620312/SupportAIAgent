@@ -1,7 +1,7 @@
 import { once } from "node:events";
 import { Client, Events, GatewayIntentBits, Partials } from "discord.js";
 import {
-  CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createActionReviewer, createAgentModel, createKnowledgeJudge, createGroundingChecker, discordImageLoader,
+  CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createActionReviewer, createAgentModel, createCloseJudge, createKnowledgeJudge, createGroundingChecker, discordImageLoader,
   type Embedder, type KnowledgeRetriever, createImageDescriber, describeImages } from "@support-ai-agent/agent";
 import { AgentStore, type TicketRecord } from "@support-ai-agent/store";
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
@@ -66,6 +66,8 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     // 交給 AI 審核模式的審核模型（REVIEW_MODEL_ID → JUDGE_MODEL_ID → 學習用模型）。
     reviewer: createActionReviewer(env.REVIEW_MODEL_ID || env.JUDGE_MODEL_ID ? createAgentModel(env, { modelId: (env.REVIEW_MODEL_ID || env.JUDGE_MODEL_ID)! }) : learningModel),
     validateAction: validateActionParams,
+    // 結單：AI 判斷能關就請開單機器人請求關閉；AGENT_AUTO_CLOSE=false 可關閉這個功能。
+    ...(env.AGENT_AUTO_CLOSE === "false" ? {} : { closeJudge: createCloseJudge(learningModel) }),
     tools: ticket => Promise.resolve(support.resolveCustomer({ actor: { discordUserId: ticket.customerId }, correlationId: "agent-identity" }))
       .then(() => ({ tools: customerToolsFor(ticket, support, store) }))
       .catch((error: unknown) => ({ tools: null, unavailableReason: publicFailure(error).publicMessage })),
@@ -93,11 +95,17 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     coordinator.remindStaleQuestions().catch(error => log({ event: "remind_failed", error: error instanceof Error ? error.message : String(error) }));
   }, 60_000);
   reminder.unref();
+  // 每 10 分鐘巡查閒置與等待關閉的客服單（請求關閉、每天提醒、3 天沒回應直接關閉）。
+  const closer = setInterval(() => {
+    coordinator.sweepClosable().catch(error => log({ event: "close_sweep_failed", error: error instanceof Error ? error.message : String(error) }));
+  }, 10 * 60_000);
+  closer.unref();
   const publicAgent = await attachPublicAgent(client, env, { store, model, knowledge, support, adapter, log, learner, describer })
     .catch(error => { log({ event: "public_agent_failed", error: error instanceof Error ? error.message : String(error) }); return undefined; });
 
   return async () => {
     clearInterval(reminder);
+    clearInterval(closer);
     publicAgent?.();
     detach();
     coordinator.dispose();

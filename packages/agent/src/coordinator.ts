@@ -1,6 +1,7 @@
 import type { ActionRecord, AgentStore, KnowledgeEntry, NewTicket, PermissionMode, RelayRecord, TicketRecord, TranscriptMessage } from "@support-ai-agent/store";
 import { actionLabel, actionSpec, isStaffAction } from "./actions.js";
 import type { SupportAgent } from "./agent.js";
+import type { CloseJudge } from "./closing.js";
 import type { ActionReviewer } from "./reviewer.js";
 import type { AgentDecision, CustomerTools, KnowledgeRetriever, PendingActionView } from "./types.js";
 
@@ -15,6 +16,12 @@ export interface TicketDelivery {
   /** 免責聲明與授權方式選擇（唯讀／每次詢問／交給 AI 審核／不同意）。 */
   postAccessRequest(ticket: TicketRecord): Promise<void>;
   showTyping?(ticket: TicketRecord): Promise<void>;
+  /** 透過開單機器人請求關閉（客戶按「同意」才關閉）。 */
+  requestClose?(ticket: TicketRecord, reason: string): Promise<void>;
+  /** 透過開單機器人直接關閉（只在請求關閉多日沒有回應時使用）。 */
+  forceClose?(ticket: TicketRecord, reason: string): Promise<void>;
+  /** 開單機器人的請求關閉訊息是否還在（客戶按「取消」會刪除它）。無法判斷時視為還在。 */
+  closeRequestOpen?(ticket: TicketRecord, since: number): Promise<boolean>;
 }
 
 /** 內部管理頻道。 */
@@ -72,6 +79,10 @@ export interface CoordinatorDependencies {
   readonly greeting?: (ticket: TicketRecord, displayName?: string) => Promise<string | null>;
   /** 客戶連續訊息的靜默合併時間。 */
   readonly quietMs?: number;
+  /** 閒置客服單能不能請求關閉；未提供時只在代理判斷客戶已解決時請求關閉。 */
+  readonly closeJudge?: CloseJudge;
+  /** 結單時間（毫秒）：最後 AI 回覆後閒置多久才判斷、請求關閉後多久提醒一次、多久沒回應直接關閉。 */
+  readonly closeTiming?: { readonly idleMs?: number; readonly remindMs?: number; readonly closeAfterMs?: number };
   /** 把圖片寫成文字說明（看圖模型）；未提供時圖片只標示存在。 */
   readonly describeImages?: (urls: readonly string[], context: string, signal?: AbortSignal) => Promise<(string | null)[]>;
   readonly log?: (event: Record<string, unknown>) => void;
@@ -93,6 +104,8 @@ const MAX_TICKET_IMAGE_NOTES = 200;
 /** 比對引用時忽略空白、標點與大小寫。 */
 function normalizeQuote(text: string): string { return text.replace(/[\s\p{P}\p{S}]+/gu, "").toLowerCase(); }
 const FALLBACK_NOTICE = "我這邊處理時遇到一點狀況，已經請同事接手，會盡快回覆你。";
+/** 結單預設時間：AI 最後回覆後閒置 12 小時判斷；請求關閉後每天提醒，3 天沒回應直接關閉（擁有者 2026-12-10 指定）。 */
+const CLOSE_DEFAULTS = { idleMs: 12 * 60 * 60_000, remindMs: 24 * 60 * 60_000, closeAfterMs: 3 * 24 * 60 * 60_000 } as const;
 
 /** 客服單協調器：狀態機、合併訊息、執行代理並套用它的決定。與 Discord 無關，可離線測試。 */
 export class TicketCoordinator {
@@ -100,6 +113,8 @@ export class TicketCoordinator {
   readonly #queues = new Map<string, Promise<void>>();
   /** 等客戶選擇授權方式時，記住代理原本想做的操作（選完後提醒它）。 */
   readonly #intents = new Map<string, string>();
+  /** 已判斷過不能關閉的客服單（記住當時最後一則訊息，有新訊息才再判斷）。 */
+  readonly #closeJudged = new Map<string, string>();
   #disposed = false;
 
   constructor(private readonly deps: CoordinatorDependencies) {}
@@ -177,6 +192,8 @@ export class TicketCoordinator {
       authorId: message.authorId, content, delivered: true, ...(message.createdAt ? { createdAt: message.createdAt } : {}),
       ...(images.length ? { images } : {}) });
     if (added && images.length) void this.noteImages(message.channelId, message.messageId);
+    // 客戶有回應：取消等待中的關閉請求（客戶還有話說）。
+    if (added && ticket.closeRequestedAt !== null) this.deps.store.clearCloseRequest(message.channelId);
     if (!added || !ACTIVE_STATES.has(ticket.state)) return added;
     this.#schedule(message.channelId);
     return true;
@@ -225,6 +242,7 @@ export class TicketCoordinator {
     this.#timers.delete(message.channelId);
     if (ticket.state !== "HUMAN") {
       this.deps.store.updateTicket(message.channelId, { state: "HUMAN" });
+      this.deps.store.clearCloseRequest(message.channelId);
       this.deps.store.logEvent("human_takeover", message.channelId, { staffId: message.authorId });
     }
   }
@@ -293,12 +311,87 @@ export class TicketCoordinator {
       if (!ticket || ticket.state === "CLOSED" || ticket.state === "HUMAN") return Promise.resolve();
       changed = !!this.deps.store.updateTicket(channelId, { state: "HUMAN" });
       this.deps.store.cancelRelays(channelId);
+      this.deps.store.clearCloseRequest(channelId);
       this.deps.store.logEvent("human_takeover", channelId, { staffId, via: "relay" });
       return Promise.resolve();
     }).then(() => changed);
   }
 
   /** 定期呼叫：太久沒人回答的問題提醒管理頻道，等比較久時也告訴客戶還在確認。 */
+  /** 請求關閉（已有等待中的請求就不重複）。測試模式只在審閱討論串預覽。 */
+  async #requestClose(ticket: TicketRecord, reason: string): Promise<void> {
+    const current = this.deps.store.getTicket(ticket.channelId);
+    if (!current || current.state !== "AI_ACTIVE" || current.closeRequestedAt !== null) return;
+    if (current.mode === "live") {
+      if (!this.deps.delivery.requestClose) return;
+      await this.deps.delivery.requestClose(current, reason);
+    } else {
+      await this.deps.delivery.postPreview(current, { kind: "notice", text: `（AI 會請求關閉客服單：${reason}）`, note: "正式模式會由開單機器人貼出「同意／取消」按鈕" });
+    }
+    this.deps.store.markCloseRequested(current.channelId);
+    this.deps.store.logEvent("close_requested", current.channelId, { reason });
+  }
+
+  /**
+   * 結單巡查（定期呼叫）：
+   * - 已請求關閉：客戶按了「取消」就放棄；沒回應時每天提醒一次，滿 3 天直接關閉。
+   * - 尚未請求：AI 最後回覆後客戶閒置一段時間，交給結單判斷，能關就請求關閉。
+   * 只處理 AI 負責中的客服單（真人接手、等真人回答或等核准的都不動）。
+   */
+  async sweepClosable(now = Date.now()): Promise<void> {
+    const timing = { ...CLOSE_DEFAULTS, ...this.deps.closeTiming };
+    for (const ticket of this.deps.store.listTickets(["AI_ACTIVE"])) {
+      if (this.#disposed) return;
+      await this.#enqueue(ticket.channelId, () => this.#sweepTicket(ticket.channelId, now, timing));
+    }
+  }
+
+  async #sweepTicket(channelId: string, now: number, timing: { idleMs: number; remindMs: number; closeAfterMs: number }): Promise<void> {
+    const { store, delivery } = this.deps;
+    const ticket = store.getTicket(channelId);
+    if (!ticket || ticket.state !== "AI_ACTIVE") return;
+    if (ticket.closeRequestedAt !== null) {
+      const live = ticket.mode === "live";
+      if (live && delivery.closeRequestOpen && !await delivery.closeRequestOpen(ticket, ticket.closeRequestedAt).catch(() => true)) {
+        store.clearCloseRequest(channelId);
+        store.logEvent("close_request_cancelled", channelId);
+        return;
+      }
+      const waited = now - ticket.closeRequestedAt;
+      if (waited >= timing.closeAfterMs) {
+        if (live) {
+          if (!delivery.forceClose) return;
+          await delivery.forceClose(ticket, "超過 3 天沒有回應，自動關閉");
+        } else {
+          await delivery.postPreview(ticket, { kind: "notice", text: "（AI 會因為客戶超過 3 天沒有回應而直接關閉客服單）" });
+        }
+        store.logEvent("close_forced", channelId, { waitedMs: waited });
+        store.clearCloseRequest(channelId);
+        return;
+      }
+      const due = Math.floor(waited / timing.remindMs);
+      if (ticket.closeReminders < due) {
+        const daysLeft = Math.max(1, Math.ceil((timing.closeAfterMs - waited) / (24 * 60 * 60_000)));
+        await this.#deliver(ticket, "notice",
+          `提醒：如果問題已經解決，請按上方的「同意」關閉客服單；還有問題的話直接在這裡回覆就可以。若 ${daysLeft} 天內沒有回應，客服單會自動關閉。`);
+        store.markCloseReminded(channelId);
+      }
+      return;
+    }
+    if (!this.deps.closeJudge || store.openRelays(channelId).length || store.pendingActions(channelId).length) return;
+    const transcript = store.transcript(channelId, 120);
+    const last = transcript.at(-1);
+    if (!last || last.role !== "agent" || now - last.createdAt < timing.idleMs) return;
+    if (this.#closeJudged.get(channelId) === last.id) return;
+    const verdict = await this.deps.closeJudge(ticket, transcript, AbortSignal.timeout(120_000)).catch(error => {
+      this.#log({ event: "close_judge_failed", channelId, error: error instanceof Error ? error.message : String(error) });
+      return null;
+    });
+    if (!verdict) return;
+    this.#closeJudged.set(channelId, last.id);
+    if (verdict.close) await this.#requestClose(ticket, verdict.reason);
+  }
+
   async remindStaleQuestions(now = Date.now()): Promise<void> {
     for (const relay of this.deps.store.allOpenRelays()) {
       if (relay.reminders >= MAX_REMINDERS) continue;
@@ -432,6 +525,18 @@ export class TicketCoordinator {
   }
 
   /** 客服單關閉：停止一切待處理事項並從整段對話學習。 */
+  /** 開單機器人重新開啟客服單：交還給 AI 處理。 */
+  reopenTicket(channelId: string): Promise<void> {
+    return this.#enqueue(channelId, () => {
+      const ticket = this.deps.store.getTicket(channelId);
+      if (!ticket || ticket.state !== "CLOSED") return Promise.resolve();
+      this.deps.store.updateTicket(channelId, { state: "AI_ACTIVE" });
+      this.deps.store.clearCloseRequest(channelId);
+      this.deps.store.logEvent("ticket_reopened", channelId);
+      return Promise.resolve();
+    });
+  }
+
   closeTicket(channelId: string): Promise<void> {
     clearTimeout(this.#timers.get(channelId));
     this.#timers.delete(channelId);
@@ -537,6 +642,7 @@ export class TicketCoordinator {
       case "reply": {
         const sent = await this.#deliver(ticket, "reply", decision.text);
         store.logEvent("reply", ticket.channelId, { resolved: decision.resolved });
+        if (decision.resolved) await this.#requestClose(ticket, "問題已解決");
         return sent;
       }
       case "ask_staff": {

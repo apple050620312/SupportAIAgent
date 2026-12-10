@@ -5,6 +5,7 @@ export { CombinedRetriever, LearnedKnowledgeRetriever, cosine, knowledgeText, le
 export { TicketCoordinator, permissionLabel, type ActionActor, type ActionExecutor, type CoordinatorDependencies, type Learner, type StaffChannel, type TicketDelivery } from "./coordinator.js";
 export { KnowledgeLearner, scrubPersonalData, scrubSecrets, type KnowledgeLearnerOptions } from "./learning.js";
 export { createGroundingChecker } from "./grounding.js";
+export { createCloseJudge, type CloseJudge, type CloseVerdict } from "./closing.js";
 export { dataUrlPart, discordImageLoader, isAllowedImageUrl, type ImageLoader, type LoadedImage } from "./images.js";
 export { createAgentModel, liveProvider, reasoningMiddleware, resolveModelConfig } from "./model.js";
 export { ACTIONS, ACTION_KINDS, actionLabel, actionSpec, isActionKind, isStaffAction, type ActionSpec, type ServerActionKind } from "./actions.js";

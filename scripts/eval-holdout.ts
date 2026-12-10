@@ -121,7 +121,7 @@ async function evaluate(item: HoldoutCase): Promise<CaseResult> {
   const ticket: TicketRecord = { channelId: `eval:${item.id}`, guildId: "eval", customerId: item.customerId, categoryId: null,
     categoryLabel: item.category, state: "AI_ACTIVE", revision: 0, mode: "test", serviceRef: null, serviceLabel: item.service ?? null, reviewThreadId: null,
     // 模擬客戶已同意唯讀查看，讓代理能查日誌與檔案；操作請求照常只記錄不執行。
-    permissionMode: withAccount ? "read_only" : null,
+    permissionMode: withAccount ? "read_only" : null, closeRequestedAt: null, closeReminders: 0, closeRemindedAt: null,
     createdAt: start, updatedAt: start };
   const transcript: TranscriptMessage[] = item.question.map((line, index) => ({ id: `${item.id}-${index}`, channelId: ticket.channelId,
     authorId: item.customerId, role: "customer", content: scrubPersonalData(line.text), createdAt: line.at || start, delivered: true,

@@ -24,6 +24,11 @@ export interface TicketRecord {
   readonly reviewThreadId: string | null;
   /** 客戶在免責聲明後選的 AI 操作授權；null 表示尚未選擇。 */
   readonly permissionMode: PermissionMode | null;
+  /** AI 請求關閉客服單的時間（客戶之後發言就清除）；null 表示沒有等待中的請求。 */
+  readonly closeRequestedAt: number | null;
+  /** 請求關閉後已提醒客戶的次數與最後提醒時間。 */
+  readonly closeReminders: number;
+  readonly closeRemindedAt: number | null;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -145,7 +150,8 @@ export interface FeedbackRecord {
 
 export type AgentEventType =
   | "ticket_opened" | "turn" | "reply" | "ask_staff" | "staff_answered" | "handoff" | "human_takeover" | "returned_to_ai" | "reply_corrected"
-  | "action_requested" | "action_executed" | "action_rejected" | "action_reviewed" | "permission_set" | "ticket_closed" | "learned" | "knowledge_revoked" | "knowledge_approved" | "knowledge_rejected" | "error";
+  | "action_requested" | "action_executed" | "action_rejected" | "action_reviewed" | "permission_set" | "ticket_closed" | "learned" | "knowledge_revoked" | "knowledge_approved" | "knowledge_rejected" | "error"
+  | "close_requested" | "close_request_cancelled" | "close_forced" | "ticket_reopened";
 
 export interface AgentMetrics {
   readonly ticketsOpened: number;
@@ -174,7 +180,8 @@ CREATE TABLE IF NOT EXISTS tickets (
   channel_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, customer_id TEXT NOT NULL,
   category_id TEXT, category_label TEXT, state TEXT NOT NULL, revision INTEGER NOT NULL,
   mode TEXT NOT NULL, service_ref TEXT, review_thread_id TEXT,
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, permission_mode TEXT, service_label TEXT
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, permission_mode TEXT, service_label TEXT,
+  close_requested_at INTEGER, close_reminders INTEGER NOT NULL DEFAULT 0, close_reminded_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, role TEXT NOT NULL, author_id TEXT,
@@ -234,6 +241,9 @@ function ticketFrom(row: Row): TicketRecord {
     state: str(row, "state") as TicketState, revision: num(row, "revision"), mode: str(row, "mode") as DeliveryMode,
     serviceRef: optStr(row, "service_ref"), serviceLabel: optStr(row, "service_label"), reviewThreadId: optStr(row, "review_thread_id"),
     permissionMode: (optStr(row, "permission_mode") as PermissionMode | null),
+    closeRequestedAt: typeof row.close_requested_at === "number" ? row.close_requested_at : null,
+    closeReminders: typeof row.close_reminders === "number" ? row.close_reminders : 0,
+    closeRemindedAt: typeof row.close_reminded_at === "number" ? row.close_reminded_at : null,
     createdAt: num(row, "created_at"), updatedAt: num(row, "updated_at")
   };
 }
@@ -315,6 +325,10 @@ export class AgentStore {
     const messageColumns = (this.#db.prepare("PRAGMA table_info(messages)").all() as { name: string }[]).map(column => column.name);
     const ticketColumns = (this.#db.prepare("PRAGMA table_info(tickets)").all() as { name: string }[]).map(column => column.name);
     if (!ticketColumns.includes("permission_mode")) this.#db.exec("ALTER TABLE tickets ADD COLUMN permission_mode TEXT");
+    if (!ticketColumns.includes("close_requested_at")) {
+      this.#db.exec(`ALTER TABLE tickets ADD COLUMN close_requested_at INTEGER; ALTER TABLE tickets ADD COLUMN close_reminders INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE tickets ADD COLUMN close_reminded_at INTEGER`);
+    }
     if (!messageColumns.includes("images")) this.#db.exec("ALTER TABLE messages ADD COLUMN images TEXT");
     if (!messageColumns.includes("image_notes")) this.#db.exec("ALTER TABLE messages ADD COLUMN image_notes TEXT");
     const knowledgeColumns = (this.#db.prepare("PRAGMA table_info(knowledge)").all() as { name: string }[]).map(column => column.name);
@@ -382,6 +396,22 @@ export class AgentStore {
       WHERE channel_id = ? AND revision = ?`).run(next.state, next.serviceRef, next.serviceLabel, next.reviewThreadId, next.mode, next.categoryLabel, next.permissionMode,
       revision, this.#now(), channelId, current.revision);
     return result.changes ? this.getTicket(channelId) : null;
+  }
+
+  /** 記錄 AI 已請求關閉（重新計算提醒）。 */
+  markCloseRequested(channelId: string): void {
+    this.#db.prepare("UPDATE tickets SET close_requested_at = ?, close_reminders = 0, close_reminded_at = NULL WHERE channel_id = ?").run(this.#now(), channelId);
+  }
+
+  markCloseReminded(channelId: string): void {
+    this.#db.prepare("UPDATE tickets SET close_reminders = close_reminders + 1, close_reminded_at = ? WHERE channel_id = ? AND close_requested_at IS NOT NULL")
+      .run(this.#now(), channelId);
+  }
+
+  /** 客戶回覆、真人接手或請求被取消時清除。 */
+  clearCloseRequest(channelId: string): void {
+    this.#db.prepare("UPDATE tickets SET close_requested_at = NULL, close_reminders = 0, close_reminded_at = NULL WHERE channel_id = ? AND close_requested_at IS NOT NULL")
+      .run(channelId);
   }
 
   // ── 逐字稿 ────────────────────────────────────────────────

@@ -46,7 +46,7 @@ describe("圖片網址與下載", () => {
 
 describe("圖片先寫成文字說明", () => {
   const ticket: TicketRecord = { channelId: "c", guildId: "g", customerId: "cust", categoryId: null, categoryLabel: null, state: "AI_ACTIVE",
-    revision: 0, mode: "test", serviceRef: null, serviceLabel: null, reviewThreadId: null, permissionMode: null, createdAt: 0, updatedAt: 0 };
+    revision: 0, mode: "test", serviceRef: null, serviceLabel: null, reviewThreadId: null, permissionMode: null, closeRequestedAt: null, closeReminders: 0, closeRemindedAt: null, createdAt: 0, updatedAt: 0 };
   const loader: ImageLoader = { load: url => Promise.resolve(url.endsWith("broken.png") ? null : { data: new Uint8Array([url.length % 250, 2, 3]), mediaType: "image/png" }) };
   const describer: ImageDescriber = { describe: image => Promise.resolve(`主控台顯示 Port 被占用（${image.data[0]}）`) };
 
