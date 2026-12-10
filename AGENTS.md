@@ -56,11 +56,11 @@ Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and comm
 - 原始客服紀錄在 `transcripts/`（Discord HTML 匯出，6143 份，含個資），已列入 `.gitignore`，絕不能提交。
 - 舊的黃金測試集（175 張）擁有者手上沒有；新代理改用保留測試集：`ingest-history` 固定挑出 200 張有客服回覆的單，名單存於 `.agent-data/holdout.json`，永遠不學、供評估使用。若日後找回 `golden_set.json`，以 `--golden` 指定即一併排除。
 - 模型供應商由 `MODEL_PROVIDER` 設定（sub2api／openai），不得寫死；嵌入向量只用官方 OpenAI。
-- 擁有者尚未授權正式模式前，保持 `AGENT_DELIVERY_MODE=test`。
+- 2026-12-10 擁有者授權正式模式：panel 伺服器 fc3f517c 以 `AGENT_DELIVERY_MODE=live` 執行（所有客服單分類直接回覆客戶），模型改用 OpenAI 官方（`MODEL_PROVIDER=openai`，與嵌入向量同一把金鑰）。伺服器寫入操作（`AGENT_ALLOW_SERVER_ACTIONS`）與公開頻道代理仍關閉，需擁有者另外授權。本機開發與評估仍預設 test。
 
 ### 待辦
 
-1. ⏳ 在擁有者伺服器以測試模式試行，看好評率與學習品質。
+1. ✅ 2026-12-10 正式模式上線（見規則）。保留測試集 49%（答對 63/173）；之後看實際客服單的接手率與學習品質。
 2. ✅ 2026-12-08 已在本機匯入 4937 張歷史客服單（生效 2744、待擁有者批准 563、略過 1630），知識日期為原客服單日期。保留測試集好結果：基準 35% → 學習後 38–42%（三輪之間的差異主要是轉真人的多寡與評審誤差；答對題數穩定約 40/173）。客服帳號名單仍待擁有者確認；嵌入金鑰未提供，目前用詞彙檢索。
 3. ✅ `pnpm eval:holdout`：以保留測試集評估新代理（2026-12-08 起附客戶圖片，並由模擬器依真人處理推測帳戶工具結果；`--no-account`、`--no-images` 可關閉，模擬模型 `SIMULATOR_MODEL_ID` 預設同評審）（評審模型 `JUDGE_MODEL_ID`，預設 gpt-6.1-sol），分「文件可回答／需要帳戶狀態」。`pnpm ingest:history --transcripts transcripts --holdout-only` 可只建立名單，先取得匯入前的基準分數。
 4. ✅ 2026-12-08 已移除舊草稿路徑（`agent-loop`、`learning`、`ticket-observer`、`discord-shadow`、`draft-verdict`、`discord-management`、舊公開頻道代理、`eval:golden` 與黃金測試集腳本）。
