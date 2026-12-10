@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { ToolFailure, isActionKind, type ActionExecutor, type CustomerTools, type KnowledgePassage, type KnowledgeRetriever } from "@support-ai-agent/agent";
 import type { TSchema } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
@@ -275,6 +276,17 @@ export function officialDocUrl(source: string): string | null {
   if (!/^[\w/-]+\.md$/u.test(source)) return null;
   const path = source.replace(/\.md$/u, "").replace(/(^|\/)index$/u, "");
   return `https://docs.coffeehost.net/docs${path ? `/${path}` : ""}`;
+}
+
+/** 從文件索引（.kb-index/passages.json）整理官方說明文件的所有頁面標題與網址，給代理的 list_doc_pages 使用。 */
+export async function loadDocPages(indexPath: string): Promise<{ title: string; url: string }[]> {
+  const raw = JSON.parse(await readFile(indexPath, "utf8")) as { passages?: { source?: string; title?: string }[] };
+  const pages = new Map<string, string>();
+  for (const passage of raw.passages ?? []) {
+    const url = passage.source ? officialDocUrl(passage.source) : null;
+    if (url && !pages.has(url)) pages.set(url, (passage.title ?? "").trim() || url);
+  }
+  return [...pages].map(([url, title]) => ({ title, url })).sort((left, right) => left.url.localeCompare(right.url));
 }
 
 /** 官方說明文件知識庫（Markdown／語意索引），正確率最高的依據。 */

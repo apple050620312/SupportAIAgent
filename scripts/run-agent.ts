@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import { resolve } from "node:path";
 import { Client, Events, GatewayIntentBits, Partials } from "discord.js";
 import {
   CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createActionReviewer, createAgentModel, createCloseJudge, createKnowledgeJudge, createGroundingChecker, discordImageLoader,
@@ -6,7 +7,7 @@ import {
 import { AgentStore, type TicketRecord } from "@support-ai-agent/store";
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
 import { AgentSetupError, agentPaths, loadAgentDiscordConfig, prepareAgentProviders } from "./lib/agent-setup.js";
-import { coreActionExecutor, validateActionParams, customerToolsFor, docsRetriever, publicFailure, ticketGreetingFor } from "./lib/agent-services.js";
+import { coreActionExecutor, validateActionParams, customerToolsFor, docsRetriever, loadDocPages, publicFailure, ticketGreetingFor } from "./lib/agent-services.js";
 import { DiscordAgentAdapter } from "./lib/discord-agent.js";
 import { attachPublicAgent } from "./lib/public-agent.js";
 import { loadTicketKnowledge } from "./lib/ticket-support-setup.js";
@@ -37,6 +38,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     catch { log({ event: "startup_warning", message: "文件知識庫無法載入，代理只使用學到的知識" }); }
   }
   const knowledge = new CombinedRetriever(docs, new LearnedKnowledgeRetriever(store, embedder));
+  const docPages = docs ? await loadDocPages(resolve(env.KB_INDEX_PATH || ".kb-index/passages.json")).catch(() => []) : [];
 
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMembers],
@@ -58,7 +60,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   const imageLoader = discordImageLoader();
   const coordinator = new TicketCoordinator({
     store, knowledge, learner, log,
-    agent: new SupportAgent({ model, grounding: createGroundingChecker(learningModel), images: imageLoader, describer }),
+    agent: new SupportAgent({ model, grounding: createGroundingChecker(learningModel), images: imageLoader, describer, docPages }),
     describeImages: (urls, context, signal) => describeImages(urls, context, imageLoader, describer, signal),
     delivery: adapter.delivery(),
     staff: adapter.staffChannel(),
@@ -103,7 +105,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     coordinator.sweepClosable().catch(error => log({ event: "close_sweep_failed", error: error instanceof Error ? error.message : String(error) }));
   }, 10 * 60_000);
   closer.unref();
-  const publicAgent = await attachPublicAgent(client, env, { store, model, knowledge, support, adapter, log, learner, describer })
+  const publicAgent = await attachPublicAgent(client, env, { store, model, knowledge, support, adapter, log, learner, describer, docPages })
     .catch(error => { log({ event: "public_agent_failed", error: error instanceof Error ? error.message : String(error) }); return undefined; });
 
   return async () => {

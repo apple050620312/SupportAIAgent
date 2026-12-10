@@ -17,7 +17,7 @@ import {
 import { AgentStore, type TicketRecord, type TranscriptMessage } from "@support-ai-agent/store";
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
 import { agentPaths } from "./lib/agent-setup.js";
-import { docsRetriever } from "./lib/agent-services.js";
+import { docsRetriever, loadDocPages } from "./lib/agent-services.js";
 import { JUDGE_SYSTEM, JUDGMENT_SCHEMA, SIMULATOR_SYSTEM, buildCase, dataUrlImageLoader, simulatedTools, simulatorPrompt, describeDecision, judgePrompt, summarizeResults, type CaseResult, type HoldoutCase } from "./lib/holdout-eval.js";
 import { detectStaff, parseTranscriptHtml, type ParsedTranscript } from "./lib/transcript-html.js";
 import { loadTicketKnowledge } from "./lib/ticket-support-setup.js";
@@ -90,9 +90,10 @@ if (paths.knowledgeRoot) {
   try { docs = docsRetriever(await loadTicketKnowledge(paths.knowledgeRoot, env)); } catch { console.warn("文件知識庫無法載入，只使用學到的知識"); }
 }
 const knowledge = new CombinedRetriever(docs, new LearnedKnowledgeRetriever(store, embedder));
+const docPages = docs ? await loadDocPages(resolve(env.KB_INDEX_PATH || ".kb-index/passages.json")).catch(() => []) : [];
 // 與正式環境一致：啟用依據檢查。
 const agentModel = createAgentModel(env);
-const agent = new SupportAgent({ model: agentModel, grounding: createGroundingChecker(agentModel), maxSteps: 12,
+const agent = new SupportAgent({ model: agentModel, grounding: createGroundingChecker(agentModel), maxSteps: 12, docPages,
   // 模擬帳戶工具每次都要多呼叫一次模型，比正式環境慢，給較長時間。
   timeoutMs: 300_000,
   // 與正式環境一致：圖片先寫成文字說明（快取在資料庫），最新一批另附原圖。

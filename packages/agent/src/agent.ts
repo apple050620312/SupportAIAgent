@@ -28,6 +28,8 @@ export interface AgentOptions {
   readonly images?: ImageLoader;
   /** 替還沒有文字說明的圖片補寫說明。 */
   readonly describer?: ImageDescriber;
+  /** 官方說明文件（docs.coffeehost.net）的全部頁面標題與網址，提供 list_doc_pages 工具。 */
+  readonly docPages?: readonly { readonly title: string; readonly url: string }[];
 }
 
 /** 補上圖片說明的逐字稿，以及要附給模型的原圖。 */
@@ -152,6 +154,18 @@ export class SupportAgent {
           }).join("\n\n");
         })()
       }),
+      ...(this.options.docPages?.length ? {
+        list_doc_pages: tool({
+          description: "列出官方說明文件（docs.coffeehost.net）所有頁面的標題與網址。要附上教學連結、或 search_knowledge 沒找到合適頁面時使用；回覆裡的文件網址只能用這裡或 search_knowledge 結果出現過的。",
+          inputSchema: jsonSchema<{ keyword?: string }>({ type: "object", properties: { keyword: { type: "string", maxLength: 50, description: "只列出標題或網址含這個字的頁面；省略則列出全部" } },
+            additionalProperties: false }),
+          execute: ({ keyword }) => record("list_doc_pages", () => {
+            const word = keyword?.trim().toLowerCase();
+            const pages = this.options.docPages!.filter(page => !word || page.title.toLowerCase().includes(word) || page.url.toLowerCase().includes(word));
+            return Promise.resolve(pages.length ? pages.map(page => `${page.title}：${page.url}`).join("\n") : "沒有符合的頁面。");
+          })()
+        })
+      } : {}),
       ...(input.knowledge.read ? {
         read_article: tool({
           description: "讀取知識庫文件全文（ref 取自 search_knowledge 的文件結果）。",
