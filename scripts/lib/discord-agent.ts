@@ -484,7 +484,16 @@ export class DiscordAgentAdapter {
     return text?.type === ChannelType.GuildText && text.guildId === this.config.guildId && !!text.parentId && this.config.categoryIds.has(text.parentId);
   }
 
+  /** AI 的管理群頻道（新知識、詢問真人、操作核准、轉述紀錄、操作紀錄）只放 AI 的訊息；真人發言一律刪除，避免淹沒待處理事項。 */
+  #isAgentChannel(channelId: string): boolean {
+    return Object.values(this.config.staffChannels ?? {}).includes(channelId);
+  }
+
   async onMessage(message: Message, edited = false): Promise<void> {
+    if (!edited && !message.author.bot && !message.system && this.#isAgentChannel(message.channelId)) {
+      await message.delete().catch(error => this.#fail("delete_staff_message", error));
+      return;
+    }
     if (!message.inGuild() || message.guildId !== this.config.guildId || !this.#isTicketChannel(message.channel)) return;
     const channel = message.channel;
     if (message.author.id === this.client.user?.id) return;
@@ -654,9 +663,13 @@ export class DiscordAgentAdapter {
       open.add(channel.id);
       const ticket = this.store.getTicket(channel.id) ?? await this.admitFromHistory(channel).catch(() => null);
       if (!ticket) continue;
-      // 模式在開單時記下；設定改了（例如測試模式改成正式模式）後，開著的客服單跟著新設定。
-      const mode = this.modeFor(ticket.categoryId);
-      if (ticket.mode !== mode && ticket.state !== "CLOSED") this.store.updateTicket(channel.id, { mode });
+      // 模式在開單時記下；設定改了（例如測試模式改成正式模式）後，開著的客服單跟著新設定（分類以頻道目前所在的為準）。
+      const mode = this.modeFor(channel.parentId);
+      if (ticket.mode !== mode && ticket.state !== "CLOSED") {
+        // 測試模式下的授權選擇與操作可能是客服代按的，不能當成客戶在正式模式的同意：清除授權、讓等待中的操作失效。
+        this.store.updateTicket(channel.id, mode === "live" ? { mode, permissionMode: null } : { mode });
+        if (mode === "live") this.store.expireActions(channel.id);
+      }
       this.#agent.resume(channel.id);
     }
     for (const ticket of this.store.listTickets(["AI_ACTIVE", "WAITING_STAFF", "WAITING_APPROVAL", "HUMAN"])) {
