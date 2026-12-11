@@ -374,31 +374,36 @@ export class DiscordAgentAdapter {
   }
 
   /** 同一個問題只保留最新一則提醒。 */
-  async #dropOldReminders(relayId: string): Promise<void> {
+  /** 刪掉同一張客服單（或同一則公開頻道提問）在詢問真人頻道的舊訊息：每張單在那裡只保留一則。 */
+  async #dropQuestionNotices(relayChannelId: string): Promise<void> {
     for (const notice of this.store.staffNotices()) {
-      if (notice.kind !== "relay_reminder" || notice.refId !== relayId) continue;
+      if (notice.kind === "action" || this.store.getRelay(notice.refId)?.channelId !== relayChannelId) continue;
       const channel = await this.#textChannel(notice.channelId).catch(() => null);
       await channel?.messages.delete(notice.messageId).catch(() => undefined);
       this.store.removeStaffNotice(notice.messageId);
     }
   }
 
+  /** 詢問真人頻道的提問卡：一張客服單只有一則，提問、補充與提醒都換成最新的一則（內容含完整問題與補充資料）。 */
+  async #postQuestion(ticket: TicketRecord, relay: RelayRecord, header: string): Promise<string> {
+    await this.#dropQuestionNotices(relay.channelId);
+    const supplements = relay.supplements.length ? `\n**補充資料：**\n${relay.supplements.map(text => `- ${text.slice(0, 500)}`).join("\n")}` : "";
+    const where = ` · <#${ticket.channelId}>${ticket.mode === "test" ? "（測試模式）" : ""}`;
+    return this.#post("ask", { accent: relay.urgent ? ACCENT.handoff : ACCENT.ask, header: `${header}${where}`,
+      body: `**問題：**${relay.question.slice(0, 1_500)}${supplements}\n**對話摘錄：**\n${quote(relay.context)}`,
+      note: "按「回答」由 AI 整理後回覆客戶；需要親自和客戶談就按「直接接手」，處理完用 /ai 交還給ai。", rows: [relayRow(relay)] },
+      { kind: "relay", refId: relay.id });
+  }
+
   staffChannel(): StaffChannel {
     const where = (ticket: TicketRecord, test = "（測試模式）") => ` · <#${ticket.channelId}>${ticket.mode === "test" ? test : ""}`;
     return {
-      askStaff: async (ticket, relay) => this.#post("ask", { accent: relay.urgent ? ACCENT.handoff : ACCENT.ask,
-        header: `${relay.urgent ? "🚨 **緊急：AI 需要協助**" : "❓ **AI 需要協助**"}${where(ticket)}`,
-        body: `**問題：**${relay.question}\n**對話摘錄：**\n${quote(relay.context)}`,
-        note: "按「回答」由 AI 整理後回覆客戶；需要親自和客戶談就按「直接接手」，處理完用 /ai 交還給ai。", rows: [relayRow(relay)] }, { kind: "relay", refId: relay.id }),
-      supplementQuestion: async (ticket, relay, supplement) => {
-        await this.#post("ask", { accent: relay.urgent ? ACCENT.handoff : ACCENT.ask, header: `📎 **提問有補充資料**${where(ticket)}`,
-          body: quote(supplement), note: "補充內容已併入原本的問題，回答任一則即可。", rows: [relayRow(relay)] }, { kind: "relay", refId: relay.id });
+      askStaff: (ticket, relay) => this.#postQuestion(ticket, relay, relay.urgent ? "🚨 **緊急：AI 需要協助**" : "❓ **AI 需要協助**"),
+      supplementQuestion: async (ticket, relay) => {
+        await this.#postQuestion(ticket, relay, `📎 **${relay.urgent ? "緊急提問" : "提問"}有新的補充資料**`);
       },
       remindQuestion: async (ticket, relay, waitedMinutes) => {
-        await this.#dropOldReminders(relay.id);
-        await this.#post("ask", { accent: relay.urgent ? ACCENT.handoff : ACCENT.ask,
-          header: `⏰ **${relay.urgent ? "緊急提問" : "提問"}已等待 ${waitedMinutes} 分鐘，客戶還在等**${where(ticket)}`,
-          body: `**問題：**${relay.question.slice(0, 1_500)}`, rows: [relayRow(relay)] }, { kind: "relay_reminder", refId: relay.id });
+        await this.#postQuestion(ticket, relay, `⏰ **${relay.urgent ? "緊急提問" : "提問"}已等待 ${waitedMinutes} 分鐘，客戶還在等**`);
       },
       relayReplied: async (ticket, relay, reply) => {
         await this.#post("relayLog", { accent: ACCENT.info, header: `🤖 **AI 已依 <@${relay.answeredBy ?? ""}> 的回答${reply.delivered ? "回覆客戶" : "產生回覆（測試模式，未送出）"}**${where(ticket, "")}`,
