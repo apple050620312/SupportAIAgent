@@ -425,7 +425,7 @@ export class TicketCoordinator {
       if (ticket.closeReminders < due) {
         const daysLeft = Math.max(1, Math.ceil((timing.closeAfterMs - waited) / (24 * 60 * 60_000)));
         await this.#deliver(ticket, "notice",
-          `提醒：如果問題已經解決，請按上方的「同意」關閉客服單；還有問題的話直接在這裡回覆就可以。若 ${daysLeft} 天內沒有回應，客服單會自動關閉。`);
+          `提醒：如果問題已經解決，請按上方的「**同意**」關閉客服單；還有問題的話直接在這裡回覆就可以。若沒有回應，客服單會在 <t:${Math.floor((ticket.closeRequestedAt + timing.closeAfterMs) / 1000)}:R> 自動關閉（${daysLeft} 天內）。`);
         store.markCloseReminded(channelId);
       }
       return;

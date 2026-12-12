@@ -63,7 +63,7 @@ describe("AI 結單", () => {
     await h.coordinator.sweepClosable(h.clock.value);
     await h.coordinator.sweepClosable(h.clock.value);
     expect(h.sent.length).toBe(before + 1);
-    expect(h.sent.at(-1)).toContain("請按上方的「同意」");
+    expect(h.sent.at(-1)).toMatch(/「\*\*同意\*\*」.*<t:\d+:R> 自動關閉/u);
     h.clock.value += DAY;
     await h.coordinator.sweepClosable(h.clock.value);
     expect(h.sent.length).toBe(before + 2);
