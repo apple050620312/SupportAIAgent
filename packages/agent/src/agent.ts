@@ -69,7 +69,9 @@ export class SupportAgent {
     const images = await this.#loadImages(input, signal);
     let first = await this.#attempt(input, signal, passages, undefined, images);
     let rewrites = 0;
-    const transcriptText = renderTranscript(images.transcript);
+    // 依據檢查也要看得到真人客服這次的回答：真人說的就是依據，不能因為知識庫沒寫就要求改寫或再問一次真人。
+    const transcriptText = renderTranscript(images.transcript) + (input.staffAnswer
+      ? `\n\n[真人客服的內部回覆（可作為依據）]\n問題：${input.staffAnswer.question}\n回答：${input.staffAnswer.answer}` : "");
     if (first.decision.type === "reply" && this.options.grounding && POLICY_CLAIM.test(first.decision.text)) {
       const check = await this.options.grounding({ reply: first.decision.text, passages: [...passages.values()], transcript: transcriptText, signal })
         .catch(() => ({ supported: false, issue: "無法驗證這段說法的依據" }));

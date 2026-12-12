@@ -114,6 +114,21 @@ describe("操作執行", () => {
     await expect(executor.execute(ticket, action("whmcs-service:9", "reinstall"))).rejects.toThrow();
     expect(executed).toEqual(["reinstall"]);
   });
+
+  it("操作成功後讀狀態失敗（例如重新安裝中），仍回報操作完成", async () => {
+    const store = new AgentStore(":memory:");
+    const { support, executed } = fakeSupport([service(1, "client:1")]);
+    // 重新安裝送出之後，面板在安裝期間拒絕查詢伺服器。
+    const flaky = Object.create(support) as typeof support;
+    flaky.getMyServer = (...args: Parameters<typeof support.getMyServer>) =>
+      executed.length ? Promise.reject(new Error("409 server is installing")) : support.getMyServer(...args);
+    const action = store.createAction({ channelId: "c1", kind: "reinstall", serviceRef: "whmcs-service:1", params: {}, risk: "high",
+      reason: "", status: "approved", ticketRevision: 0 });
+    const result = await coreActionExecutor(flaky).execute(ticketIn(store), action);
+    expect(executed).toEqual(["reinstall"]);
+    expect(result).toContain("完成");
+    expect(result).toContain("重新安裝進行中");
+  });
 });
 
 describe("Discord 介接", () => {

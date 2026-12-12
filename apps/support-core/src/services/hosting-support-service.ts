@@ -262,8 +262,8 @@ export class HostingSupportService {
     const result = await this.callUpstream("遊戲伺服器面板", () =>
       this.dependencies.gameServerMutations!.execute(operation, server, actorContext)
     );
-    const verified = await this.getMyServer(actorContext, operation.serviceRef);
-    if (verified.status === "unknown") throw new UpstreamUnavailableError("遊戲伺服器變更結果驗證");
+    // 面板已經接受這個操作；之後讀狀態失敗或狀態不明（例如重新安裝、切換映像期間）不代表操作失敗，
+    // 不能回報失敗，否則代理會以為沒做成而重複操作或一直請真人確認。結果交由呼叫端再查狀態。
     return result;
   }
 

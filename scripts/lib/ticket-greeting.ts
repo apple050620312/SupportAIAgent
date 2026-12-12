@@ -77,8 +77,9 @@ export function buildTicketGreeting(context: TicketGreetingContext): string {
     for (const server of servers) lines.push(`• ${server.displayName} — ${serverStatusLabel[server.status]}`);
   }
   const shownServers = new Set(servers.map(server => server.serviceRef));
+  // 已終止的服務對這次客服單沒有幫助，只會佔版面（客戶常有好幾個舊方案），不列出。
   const services = (context.services ?? []).filter(service =>
-    !(service.runtimeProvider === "pterodactyl" && shownServers.has(service.serviceRef)));
+    service.status !== "terminated" && !(service.runtimeProvider === "pterodactyl" && shownServers.has(service.serviceRef)));
   if (services.length > 0) {
     lines.push("服務：");
     for (const service of services) lines.push(`• ${service.displayName} — ${serviceStatusLabel[service.status]}`);

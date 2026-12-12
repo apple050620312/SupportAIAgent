@@ -151,7 +151,7 @@ export interface FeedbackRecord {
 export type AgentEventType =
   | "ticket_opened" | "turn" | "reply" | "ask_staff" | "staff_answered" | "handoff" | "human_takeover" | "returned_to_ai" | "reply_corrected"
   | "action_requested" | "action_executed" | "action_rejected" | "action_reviewed" | "permission_set" | "ticket_closed" | "learned" | "knowledge_revoked" | "knowledge_approved" | "knowledge_rejected" | "error"
-  | "close_requested" | "close_request_cancelled" | "close_forced" | "ticket_reopened";
+  | "close_requested" | "close_request_cancelled" | "close_forced" | "ticket_reopened" | "reply_skipped";
 
 export interface AgentMetrics {
   readonly ticketsOpened: number;

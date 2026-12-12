@@ -12,8 +12,16 @@ import type { SupportKnowledgeService } from "../../apps/support-core/dist/src/s
 import { fetchTicketGreeting } from "./ticket-greeting.js";
 
 /** Support Core 的網域錯誤轉成可以讓模型看到的說明；其他錯誤一律通用化。 */
+/** 工具或操作失敗時記錄原始錯誤（給客戶與代理看的訊息會簡化，排查要靠這份紀錄）。 */
+let failureLogger: ((event: Record<string, unknown>) => void) | null = null;
+export function setFailureLogger(logger: ((event: Record<string, unknown>) => void) | null): void { failureLogger = logger; }
+
 export function publicFailure(error: unknown): ToolFailure {
   if (error instanceof ToolFailure) return error;
+  try {
+    failureLogger?.({ event: "tool_failure", code: error instanceof SupportDomainError ? error.code : null,
+      error: (error instanceof Error ? `${error.name}: ${error.message}` : String(error)).slice(0, 400) });
+  } catch { /* 紀錄失敗不影響處理 */ }
   if (error instanceof SupportDomainError) {
     switch (error.code) {
       case "IDENTITY_NOT_LINKED":
@@ -257,8 +265,12 @@ export function coreActionExecutor(support: HostingSupportService): ActionExecut
         const customer = await support.resolveCustomer(actor);
         const server = await support.getMyServer(actor, action.serviceRef);
         const result = await support.executeApprovedMutation(actor, operation, { customerRef: customer.customerRef, serverRef: server.serverRef });
-        const after = await support.getMyServer(actor, action.serviceRef);
-        return `完成。${describe(result)}\n伺服器目前狀態：${after.status}`;
+        // 操作已經成功；之後讀狀態失敗（例如重新安裝中面板暫時拒絕查詢）不能把整個操作當成失敗。
+        const after = await support.getMyServer(actor, action.serviceRef).then(found => found.status, (error: unknown) => {
+          publicFailure(error);
+          return action.kind === "reinstall" ? "重新安裝進行中（安裝期間無法讀取狀態，請稍後用 get_server_status 確認）" : "暫時無法讀取";
+        });
+        return `完成。${describe(result)}\n伺服器目前狀態：${after}`;
       } catch (error) {
         throw new Error(publicFailure(error).publicMessage);
       }

@@ -184,3 +184,23 @@ describe("AI 沒回覆過的客服單", () => {
     expect(h.sent).toHaveLength(1);
   });
 });
+
+describe("減少多餘的回覆", () => {
+  it("重複按同一個授權選項或只是改授權時，不再多回一輪", async () => {
+    const h = harness({ decisions: [{ type: "reply", text: "收到授權，開始檢查。", resolved: false }, { type: "reply", text: "不該出現", resolved: false }] });
+    expect((await h.coordinator.setPermission("c1", "ask", { kind: "customer", id: "cust" })).ok).toBe(true);
+    await h.coordinator.idle();
+    expect(h.sent).toEqual(["收到授權，開始檢查。"]);
+    expect((await h.coordinator.setPermission("c1", "ask", { kind: "customer", id: "cust" })).message).toContain("目前已是");
+    await h.coordinator.setPermission("c1", "auto", { kind: "customer", id: "cust" });
+    await h.coordinator.idle();
+    expect(h.sent).toEqual(["收到授權，開始檢查。"]);
+    expect(h.store.getTicket("c1")?.permissionMode).toBe("auto");
+  });
+
+  it("客戶只是回好的、代理回 NO_REPLY 時不發訊息", async () => {
+    const h = harness({ decisions: [{ type: "reply", text: "NO_REPLY", resolved: false }] });
+    await h.say("好的");
+    expect(h.sent).toEqual([]);
+  });
+});

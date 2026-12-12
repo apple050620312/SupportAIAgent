@@ -7,7 +7,7 @@ import {
 import { AgentStore, type TicketRecord } from "@support-ai-agent/store";
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
 import { AgentSetupError, agentPaths, loadAgentDiscordConfig, prepareAgentProviders } from "./lib/agent-setup.js";
-import { coreActionExecutor, validateActionParams, customerToolsFor, docsRetriever, loadDocPages, publicFailure, ticketGreetingFor } from "./lib/agent-services.js";
+import { coreActionExecutor, validateActionParams, customerToolsFor, docsRetriever, loadDocPages, publicFailure, setFailureLogger, ticketGreetingFor } from "./lib/agent-services.js";
 import { DiscordAgentAdapter } from "./lib/discord-agent.js";
 import { attachPublicAgent } from "./lib/public-agent.js";
 import { loadTicketKnowledge } from "./lib/ticket-support-setup.js";
@@ -22,6 +22,7 @@ function log(event: Record<string, unknown>): void {
 /** 組合並啟動自主客服代理（ADR 0010）。 */
 export async function startAgent(env: NodeJS.ProcessEnv) {
   const config = loadAgentDiscordConfig(env);
+  setFailureLogger(log);
   const { support, allowWrites, accounts } = prepareAgentProviders(env);
   const paths = agentPaths(env);
   const store = new AgentStore(paths.dbPath);

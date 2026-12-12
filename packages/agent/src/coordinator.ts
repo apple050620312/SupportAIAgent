@@ -549,11 +549,17 @@ export class TicketCoordinator {
       if (!ticket || ticket.state === "CLOSED") return;
       const allowed = actor.kind === "customer" ? actor.id === ticket.customerId : actor.kind === "staff" && ticket.mode === "test";
       if (!allowed) { outcome = { ok: false, message: "只有客服單的客戶可以選擇。" }; return; }
+      // 重複按同一個選項（或卡片被按好幾次）只回覆目前的選擇，不再讓代理多回一輪。
+      if (ticket.permissionMode === mode) { outcome = { ok: true, message: `目前已是：${permissionLabel(mode)}` }; return; }
+      const previous = ticket.permissionMode;
       this.deps.store.updateTicket(channelId, { permissionMode: mode });
       this.deps.store.logEvent("permission_set", channelId, { mode, by: actor.kind, via: "card" });
       outcome = { ok: true, message: `已選擇：${permissionLabel(mode)}` };
       const intent = this.#intents.get(channelId);
       this.#intents.delete(channelId);
+      // 已經選過、只是改授權：代理不必再回覆一輪（下一個操作會照新的授權處理），除非客戶的訊息還沒有人回。
+      const waiting = lastVisible(ticket, this.deps.store.transcript(channelId, 20))?.role === "customer";
+      if (previous !== null && previous !== "declined" && mode !== "declined" && !waiting) return;
       await this.#runTurn(channelId, { systemNote: `客戶看過免責聲明後選擇了「${permissionLabel(mode)}」。${mode === "declined"
         ? "不要查看或操作他的伺服器，改用文字引導他自己處理。"
         : `請繼續處理客戶的問題${intent ? `（你先前想做的是：${intent}）` : ""}。`}` });
@@ -699,6 +705,11 @@ export class TicketCoordinator {
     const { store } = this.deps;
     switch (decision.type) {
       case "reply": {
+        // 客戶只是回「好的」「了解」、而目前沒有新進度可說時，代理用 NO_REPLY 表示不發訊息（避免一直回客套話）。
+        if (/^NO_REPLY\b/u.test(decision.text.trim()) && !decision.resolved) {
+          store.logEvent("reply_skipped", ticket.channelId);
+          return null;
+        }
         const sent = await this.#deliver(ticket, "reply", decision.text);
         store.logEvent("reply", ticket.channelId, { resolved: decision.resolved });
         if (decision.resolved) await this.#requestClose(ticket, "問題已解決");
