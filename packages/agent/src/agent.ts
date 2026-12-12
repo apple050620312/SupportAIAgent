@@ -55,9 +55,17 @@ function stringify(value: unknown): string {
   return truncate(typeof value === "string" ? value : JSON.stringify(value), MAX_TOOL_TEXT);
 }
 
+/**
+ * 網址後面直接接中文或全形標點時，Discord 會把那些字當成網址的一部分（連結壞掉）。在網址結尾補一個空白隔開。
+ * 網址只允許 RFC 3986 的 ASCII 字元，遇到第一個不是網址字元的字就是結尾。
+ */
+export function separateUrls(text: string): string {
+  return text.replace(/(https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+)(?=[^\sA-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%>`*_|])/gu, "$1 ");
+}
+
 function cleanCustomerText(text: string): string {
   // 不允許 @everyone／@here；個人與身分組提及保留（客服單內會發通知，公開頻道只顯示不通知）。移除模型可能留下的知識代號。
-  return text.replace(/@(everyone|here)/gu, "@​$1").replace(/\s*\[K\d+\]/gu, "").trim();
+  return separateUrls(text).replace(/@(everyone|here)/gu, "@​$1").replace(/\s*\[K\d+\]/gu, "").trim();
 }
 
 /** 單輪代理：讀完整對話、自行查詢、以一個結束動作收尾。 */

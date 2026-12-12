@@ -1,5 +1,5 @@
 export * from "./types.js";
-export { SupportAgent, ToolFailure, type AgentOptions, type GroundingChecker } from "./agent.js";
+export { SupportAgent, ToolFailure, separateUrls, type AgentOptions, type GroundingChecker } from "./agent.js";
 export { SYSTEM_PROMPT, buildTurnPrompt, renderTranscript } from "./prompt.js";
 export { CombinedRetriever, LearnedKnowledgeRetriever, cosine, knowledgeText, lexicalScore, scopeOf, tokenize, type Embedder } from "./retrieval.js";
 export { TicketCoordinator, permissionLabel, type ActionActor, type ActionExecutor, type CoordinatorDependencies, type Learner, type StaffChannel, type TicketDelivery } from "./coordinator.js";

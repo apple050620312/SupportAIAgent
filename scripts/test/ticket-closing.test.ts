@@ -204,3 +204,13 @@ describe("減少多餘的回覆", () => {
     expect(h.sent).toEqual([]);
   });
 });
+
+describe("網址與後面的文字分開", () => {
+  it("網址後面直接接中文或全形標點時補空白，其他情況不變", async () => {
+    const { separateUrls } = await import("@support-ai-agent/agent");
+    expect(separateUrls("詳細說明：https://docs.coffeehost.net/docs/store/services/cancel如果你")).toBe("詳細說明：https://docs.coffeehost.net/docs/store/services/cancel 如果你");
+    expect(separateUrls("請看 https://docs.coffeehost.net/docs/debug/mtr。")).toBe("請看 https://docs.coffeehost.net/docs/debug/mtr 。");
+    expect(separateUrls("https://a.example/x?y=1 之後")).toBe("https://a.example/x?y=1 之後");
+    expect(separateUrls("[教學](https://a.example/x)後面")).toBe("[教學](https://a.example/x) 後面");
+  });
+});
