@@ -5,7 +5,7 @@ import { isCanonicalDiscordSnowflake } from "@support-ai-agent/contracts";
 import type { AgentStore, TicketRecord, TranscriptMessage } from "@support-ai-agent/store";
 import type { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
 import { imageUrls, type DiscordAgentAdapter } from "./discord-agent.js";
-import { V2, messageText, plainTexts } from "./discord-ui.js";
+import { contentChunks, messageText } from "./discord-ui.js";
 
 const HOSTING_TERMS = /伺服器|面板|帳單|付款|續費|續約|退款|SFTP|模組|插件|外掛|連線|連不上|錯誤|版本|備份|還原|重啟|開服|延遲|掉線|崩潰|當機|白名單|客服|開單|綁定|帳號|登入|密碼|網域|DNS|IP|端口|port|檔案|上傳|安裝|設定|資料庫|方案|升級|折扣|優惠|server|panel|invoice|billing|sftp|mod|plugin|connect|error|version|backup|restart|lag|crash|ticket|account|domain|upload|install|refund/iu;
 const QUESTION = /[?？]|怎麼|如何|請問|為什麼|怎樣|能不能|是否|可不可以/u;
@@ -105,7 +105,10 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
         if (managementId) deps.store.setRelayMessage(relay.id, managementId);
       }
       if (!text) return;
-      await message.reply({ components: plainTexts(text.slice(0, 3_600))[0]!, flags: V2, allowedMentions: { parse: [], repliedUser: false } });
+      // 一般訊息內文才有連結預覽；公開頻道的提及只顯示不通知。
+      const [first, ...rest] = contentChunks(text.slice(0, 3_900));
+      await message.reply({ content: first!, allowedMentions: { parse: [], repliedUser: false } });
+      for (const content of rest) await (message.channel as TextChannel).send({ content, allowedMentions: { parse: [] } });
       deps.store.logEvent("reply", null, { public: true, decision: decision.type });
     } finally {
       busy.delete(message.channelId);
@@ -127,8 +130,10 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
       knowledge: deps.knowledge, channelGuidance: PUBLIC_GUIDANCE, staffAnswer: { question: relay.question, answer, scope: relay.scope ?? "general" } });
     const text = result.decision.type === "reply" ? result.decision.text : "customerNotice" in result.decision ? result.decision.customerNotice : null;
     if (!text || /^NO_REPLY\b/u.test(text)) return;
-    const payload = { components: plainTexts(text.slice(0, 3_600))[0]!, flags: V2, allowedMentions: { parse: [] as [], repliedUser: false } } as const;
+    const [first, ...rest] = contentChunks(text.slice(0, 3_900));
+    const payload = { content: first!, allowedMentions: { parse: [] as [], repliedUser: false } } as const;
     await (source ? source.reply(payload) : channel.send(payload));
+    for (const content of rest) await channel.send({ content, allowedMentions: { parse: [] } });
   });
   deps.log({ event: "public_agent_ready", channels: [...channels] });
   return () => { client.off(Events.MessageCreate, listener); };

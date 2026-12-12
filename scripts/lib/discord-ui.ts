@@ -69,6 +69,10 @@ export function cards(spec: CardSpec): ContainerBuilder[] {
 }
 
 /** 不加外框的純文字（給客戶看的回覆，看起來像一般聊天訊息）。 */
+/** 一般訊息內文的上限（2000 字）。給客戶的回覆用一般訊息，Discord 才會顯示連結預覽（Components V2 訊息不會產生預覽）。 */
+export const CONTENT_LIMIT = 1_990;
+export function contentChunks(text: string): string[] { return chunkText(text, CONTENT_LIMIT); }
+
 export function plainTexts(text: string): TextDisplayBuilder[][] {
   return chunkText(text).map(chunk => [new TextDisplayBuilder().setContent(chunk)]);
 }

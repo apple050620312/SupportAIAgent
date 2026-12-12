@@ -6,7 +6,7 @@ import {
 import { actionLabel, isAllowedImageUrl, permissionLabel, type StaffChannel, type TicketCoordinator, type TicketDelivery } from "@support-ai-agent/agent";
 import { PERMISSION_MODES, type ActionRecord, type AgentStore, type DeliveryMode, type KnowledgeEntry, type PermissionMode, type RelayRecord, type StaffNoticeKind, type TicketRecord } from "@support-ai-agent/store";
 import {
-  ACCENT, AI_COMMAND, EPHEMERAL_V2, KNOWLEDGE_SOURCES, V2, button, cards, messageText, plainTexts, quote, row, settle, type ComponentJson
+  ACCENT, AI_COMMAND, EPHEMERAL_V2, KNOWLEDGE_SOURCES, V2, button, cards, contentChunks, messageText, quote, row, settle, type ComponentJson
 } from "./discord-ui.js";
 
 export { chunkText } from "./discord-ui.js";
@@ -205,10 +205,11 @@ export class DiscordAgentAdapter {
       sendToCustomer: async (ticket, text) => {
         const channel = await this.#textChannel(ticket.channelId);
         let first: string | undefined;
-        for (const components of plainTexts(text)) {
+        // 給客戶的回覆用一般訊息內文（不是 Components V2），Discord 才會產生連結預覽。
+        for (const content of contentChunks(text)) {
           // 客服單內可以提及人：只通知這張單的客戶與在單裡發言過的人、客服與管理員身分組，每則最多 5 人，
           // 避免客戶用話術誘導 AI 大量提及其他人（@everyone／@here 已在代理端移除）。
-          const sent = await channel.send({ components, flags: V2, allowedMentions: this.#ticketMentions(ticket, text) });
+          const sent = await channel.send({ content, allowedMentions: this.#ticketMentions(ticket, text) });
           first ??= sent.id;
         }
         return first!;
