@@ -41,6 +41,72 @@ export function reasoningMiddleware(effort: Effort, serviceTier: string | null):
   };
 }
 
+type WrapGenerate = NonNullable<LanguageModelMiddleware["wrapGenerate"]>;
+type GenerateResult = Awaited<ReturnType<WrapGenerate>>;
+type Content = GenerateResult["content"][number];
+type StreamPart = Awaited<ReturnType<Parameters<WrapGenerate>[0]["doStream"]>>["stream"] extends ReadableStream<infer Part> ? Part : never;
+
+/**
+ * 所有請求都用串流送出，再組回完整結果（擁有者 2026-12-12 決定）：推理強度高時要等很久才有結果，
+ * 非串流請求在等待期間連線沒有資料，容易被中間的代理或閘道當成閒置而中斷；串流會持續收到資料。
+ * 呼叫端（generateText、工具迴圈）照舊拿到完整結果，不用改。
+ */
+export function streamingMiddleware(): LanguageModelMiddleware {
+  return {
+    specificationVersion: "v4",
+    async wrapGenerate({ doStream }) {
+      const { stream, request, response } = await doStream();
+      const content: Content[] = [];
+      const open = new Map<string, { type: "text" | "reasoning"; text: string; providerMetadata?: unknown; citations?: unknown }>();
+      let finish: Extract<StreamPart, { type: "finish" }> | undefined;
+      let metadata: Omit<Extract<StreamPart, { type: "response-metadata" }>, "type"> = {};
+      let warnings: Extract<StreamPart, { type: "stream-start" }>["warnings"] = [];
+      const reader = stream.getReader();
+      for (;;) {
+        const { done, value: part } = await reader.read();
+        if (done) break;
+        switch (part.type) {
+          case "text-start": case "reasoning-start": {
+            const item = { type: part.type === "text-start" ? "text" as const : "reasoning" as const, text: "",
+              ...(part.providerMetadata ? { providerMetadata: part.providerMetadata } : {}) };
+            open.set(`${item.type}:${part.id}`, item);
+            content.push(item);
+            break;
+          }
+          case "text-delta": case "reasoning-delta": {
+            const item = open.get(`${part.type === "text-delta" ? "text" : "reasoning"}:${part.id}`);
+            if (item) {
+              item.text += part.delta;
+              if (part.providerMetadata) item.providerMetadata = part.providerMetadata;
+            }
+            break;
+          }
+          case "text-end": case "reasoning-end": {
+            const item = open.get(`${part.type === "text-end" ? "text" : "reasoning"}:${part.id}`);
+            if (item && part.providerMetadata) item.providerMetadata = part.providerMetadata;
+            if (item && part.type === "text-end" && part.citations) item.citations = part.citations;
+            break;
+          }
+          case "stream-start": warnings = part.warnings; break;
+          case "response-metadata": metadata = { ...(part.id ? { id: part.id } : {}), ...(part.timestamp ? { timestamp: part.timestamp } : {}), ...(part.modelId ? { modelId: part.modelId } : {}) }; break;
+          case "finish": finish = part; break;
+          case "error": throw part.error;
+          case "tool-input-start": case "tool-input-delta": case "tool-input-end": case "raw": case "ping": break;
+          // 工具呼叫、工具結果、檔案、來源等串流裡就是完整內容。
+          default: content.push(part);
+        }
+      }
+      if (!finish) throw new Error("模型串流沒有正常結束");
+      return {
+        content, finishReason: finish.finishReason, usage: finish.usage, warnings,
+        ...(finish.providerMetadata ? { providerMetadata: finish.providerMetadata } : {}),
+        ...(request ? { request } : {}),
+        response: { ...metadata, ...(response?.headers ? { headers: response.headers } : {}) }
+      };
+    }
+  };
+}
+
 export function liveProvider(env: NodeJS.ProcessEnv = process.env) {
   if (env.AGENT_LIVE_MODEL !== "1") throw new Error("使用線上模型須設定 AGENT_LIVE_MODEL=1");
   const provider = (env.MODEL_PROVIDER ?? "sub2api").toLowerCase();
@@ -63,5 +129,6 @@ export function createAgentModel(env: NodeJS.ProcessEnv = process.env, overrides
   const config = resolveModelConfig(env);
   const model = liveProvider(env).responses(overrides.modelId ?? config.modelId);
   const effort = overrides.effort === undefined ? config.effort : overrides.effort;
-  return effort ? wrapLanguageModel({ model, middleware: [reasoningMiddleware(effort, config.serviceTier)] }) : model;
+  // 推理強度在外層（被拒絕時往下一級重試），串流在內層（實際送出請求的方式）。
+  return wrapLanguageModel({ model, middleware: effort ? [reasoningMiddleware(effort, config.serviceTier), streamingMiddleware()] : [streamingMiddleware()] });
 }

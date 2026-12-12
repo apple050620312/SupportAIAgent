@@ -7,7 +7,7 @@ export { KnowledgeLearner, scrubPersonalData, scrubSecrets, type KnowledgeLearne
 export { createGroundingChecker } from "./grounding.js";
 export { createCloseJudge, type CloseJudge, type CloseVerdict } from "./closing.js";
 export { dataUrlPart, discordImageLoader, isAllowedImageUrl, type ImageLoader, type LoadedImage } from "./images.js";
-export { createAgentModel, liveProvider, reasoningMiddleware, resolveModelConfig } from "./model.js";
+export { createAgentModel, liveProvider, reasoningMiddleware, resolveModelConfig, streamingMiddleware } from "./model.js";
 export { ACTIONS, ACTION_KINDS, actionLabel, actionSpec, isActionKind, isStaffAction, type ActionSpec, type ServerActionKind } from "./actions.js";
 export { createActionReviewer, type ActionReviewer, type ActionReviewInput } from "./reviewer.js";
 export { NEAR_SIMILARITY, createKnowledgeJudge, isStaleSensitive, nearestKnowledge, proposeRetire, reconcileNewKnowledge, similarity,
