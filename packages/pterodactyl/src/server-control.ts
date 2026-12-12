@@ -31,7 +31,7 @@ function list(value: unknown): unknown[] {
 function attributes(value: unknown): Record<string, unknown> { return record(record(value).attributes); }
 
 /** 面板請求。上游拒絕時保留面板的錯誤說明（例如「備份數量已達上限」）讓代理知道原因。 */
-export async function panelRequest(http: PanelHttp, method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown,
+export async function panelRequest(http: PanelHttp, method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown,
   key: "client" | "application" = "client"): Promise<unknown> {
   let response: Response;
   try {
@@ -274,6 +274,23 @@ export async function executeExtended(http: PanelHttp, server: GameServer, uuid:
     case "delete_subuser":
       await panelRequest(http, "DELETE", `${base}/users/${op.user}`);
       return { deleted: op.user };
+    case "change_egg": {
+      const mapping = await applicationServer(http, server, uuid);
+      const eggs = await switchableEggs(http);
+      const target = eggs.find(egg => egg.id === Number(op.egg));
+      if (!target) throw new ProviderReadError("http", 422, `Egg ${op.egg} 不在可切換的清單裡，請先用 server_info 的 eggs 查詢`);
+      const image = op.image && target.images.includes(op.image) ? op.image : target.images[0];
+      if (!image) throw new ProviderReadError("http", 422, `Egg ${target.name} 沒有可用的 Docker 映像`);
+      // 新 Egg 有同名變數就沿用目前的值（例如 Minecraft 版本、jar 檔名），沒有的用新 Egg 的預設值。
+      const current = record(record(mapping.container).environment);
+      const environment = Object.fromEntries(target.variables.map(variable => {
+        const value = current[variable.env];
+        return [variable.env, typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : variable.defaultValue];
+      }));
+      await panelRequest(http, "PATCH", `api/application/servers/${positiveId(mapping.id)}/startup`,
+        { startup: target.startup, environment, egg: target.id, image, skip_scripts: false }, "application");
+      return { egg: target.name, nest: target.nest, image, note: "已切換 Egg；通常還要用 reinstall 執行新 Egg 的安裝腳本，下載對應的伺服器檔案" };
+    }
     case "fix_stuck_install": {
       const externalId = positiveId(server.serviceRef.slice("whmcs-service:".length));
       const mapping = attributes(await panelRequest(http, "GET", `api/application/servers/external/${externalId}`, undefined, "application"));
@@ -287,6 +304,60 @@ export async function executeExtended(http: PanelHttp, server: GameServer, uuid:
       return { done: true, note: "已重新整理安裝狀態，請客戶回面板確認" };
     }
   }
+}
+
+/** 不開放代理切換的 Nest（內部工具類，例如 VPS、管理用機器人）。 */
+const HIDDEN_NESTS = new Set(["Other"]);
+const EGG_CACHE_MS = 10 * 60_000;
+export interface SwitchableEgg {
+  readonly id: number; readonly name: string; readonly nest: string; readonly startup: string; readonly images: readonly string[];
+  readonly variables: readonly { readonly env: string; readonly defaultValue: string }[];
+}
+let eggCache: { at: number; base: string; eggs: SwitchableEgg[] } | null = null;
+
+/** 可切換的 Egg（面板上所有 Nest 的 Egg，排除內部工具類），快取 10 分鐘。 */
+export async function switchableEggs(http: PanelHttp): Promise<SwitchableEgg[]> {
+  if (eggCache && eggCache.base === http.base.href && Date.now() - eggCache.at < EGG_CACHE_MS) return eggCache.eggs;
+  const eggs: SwitchableEgg[] = [];
+  for (const nest of list(await panelRequest(http, "GET", "api/application/nests?per_page=100", undefined, "application"))) {
+    const nestAttributes = attributes(nest);
+    const nestName = text(nestAttributes.name, 100) ?? "";
+    if (HIDDEN_NESTS.has(nestName)) continue;
+    const nestId = positiveId(nestAttributes.id);
+    for (const egg of list(await panelRequest(http, "GET", `api/application/nests/${nestId}/eggs?include=variables&per_page=100`, undefined, "application"))) {
+      const value = attributes(egg);
+      const images = Object.values(record(value.docker_images)).filter((image): image is string => typeof image === "string");
+      const legacy = text(value.docker_image, 512);
+      const variables = list(record(record(value.relationships).variables)).map(variable => {
+        const item = attributes(variable);
+        return { env: text(item.env_variable, 128) ?? "", defaultValue: typeof item.default_value === "string" ? item.default_value : "" };
+      }).filter(variable => /^[A-Za-z_][A-Za-z0-9_]*$/u.test(variable.env));
+      eggs.push({ id: Number(positiveId(value.id)), name: text(value.name, 191) ?? "", nest: nestName, startup: typeof value.startup === "string" ? value.startup : "",
+        images: images.length ? images : legacy ? [legacy] : [], variables });
+    }
+  }
+  eggCache = { at: Date.now(), base: http.base.href, eggs };
+  return eggs;
+}
+
+/** 這台伺服器在 Application API 的資料（核對 uuid 與 WHMCS 服務 ID，避免對到別台）。 */
+async function applicationServer(http: PanelHttp, server: GameServer, uuid: string): Promise<Record<string, unknown>> {
+  const externalId = positiveId(server.serviceRef.slice("whmcs-service:".length));
+  const mapping = attributes(await panelRequest(http, "GET", `api/application/servers/external/${externalId}`, undefined, "application"));
+  if (mapping.uuid !== uuid || positiveId(mapping.external_id) !== externalId) throw new ProviderReadError("policy");
+  return mapping;
+}
+
+/** 目前的 Egg 與可切換的 Egg 清單（給代理決定 change_egg 的 egg）。 */
+export async function eggOverview(http: PanelHttp, server: GameServer, uuid: string): Promise<unknown> {
+  const mapping = await applicationServer(http, server, uuid);
+  const eggs = await switchableEggs(http);
+  const currentId = num(mapping.egg);
+  const current = eggs.find(egg => egg.id === currentId);
+  return {
+    current: { egg: currentId, name: current?.name ?? null, nest: current?.nest ?? null, image: text(record(mapping.container).image, 512) },
+    available: eggs.map(egg => ({ egg: egg.id, name: egg.name, nest: egg.nest }))
+  };
 }
 
 /**

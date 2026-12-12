@@ -83,7 +83,9 @@ export const ServerOperationSchemas = [
   op("update_subuser", { user: uuid, permissions: Type.Array(subuserPermission, { minItems: 1, maxItems: 64 }) }),
   op("delete_subuser", { user: uuid }),
   /** 卡在安裝腳本：暫停再恢復伺服器，讓面板重新整理安裝狀態（沿用 PteroAI 的處理方式）。 */
-  op("fix_stuck_install", {})
+  op("fix_stuck_install", {}),
+  // 切換 Egg（遊戲類型或伺服器核心，例如 Paper → NeoForge、Minecraft → Terraria）。egg 取自 server_info 的 eggs；image 不填時用該 Egg 的第一個映像。
+  op("change_egg", { egg: numericId, image: Type.Optional(Type.String({ minLength: 1, maxLength: 512, pattern: "^[A-Za-z0-9][A-Za-z0-9._/:@-]*$" })) })
 ] as const;
 
 /** 原本的操作（逐一匯出，供產生指出欄位的錯誤說明）。 */
@@ -99,7 +101,7 @@ export const MUTATION_OPERATIONS = ["power", "write_file", "move_file", "update_
 /** 伺服器的唯讀查詢（客戶在面板上看得到的資料）。 */
 export const ServerQuerySchema = Type.Union([
   Type.Object({ topic: Type.Union([Type.Literal("details"), Type.Literal("backups"), Type.Literal("databases"), Type.Literal("schedules"),
-    Type.Literal("allocations"), Type.Literal("subusers"), Type.Literal("activity"), Type.Literal("console")]) }, { additionalProperties: false }),
+    Type.Literal("allocations"), Type.Literal("subusers"), Type.Literal("activity"), Type.Literal("console"), Type.Literal("eggs")]) }, { additionalProperties: false }),
   Type.Object({ topic: Type.Literal("schedule"), schedule: numericId }, { additionalProperties: false }),
   Type.Object({ topic: Type.Literal("file_download_link"), path: filePath }, { additionalProperties: false }),
   Type.Object({ topic: Type.Literal("backup_download_link"), backup: uuid }, { additionalProperties: false })

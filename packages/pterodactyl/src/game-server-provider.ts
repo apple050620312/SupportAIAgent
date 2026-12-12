@@ -6,7 +6,7 @@ import {
 } from "@support-ai-agent/contracts";
 import { count, httpsInstallationBase, positiveId, ProviderReadError, readJson, record, safeLabel } from "@support-ai-agent/provider-http";
 import { recentRedactedLogLines } from "./server-log-lines.js";
-import { consoleSession, executeExtended, queryServer, type PanelHttp } from "./server-control.js";
+import { consoleSession, eggOverview, executeExtended, queryServer, type PanelHttp } from "./server-control.js";
 
 export interface ReadOnlyPterodactylConfig {
   readonly baseUrl: string;
@@ -162,6 +162,7 @@ export class PterodactylGameServerProvider {
   async query(server: GameServer, query: ServerQuery, actor: ActorContext): Promise<unknown> {
     this.validateServer(server, actor);
     if (!Value.Check(ServerQuerySchema, query)) throw new ProviderReadError("policy");
+    if (query.topic === "eggs") return eggOverview(this.#http(), server, this.uuid(server));
     return queryServer(this.#http(), this.uuid(server), query);
   }
 

@@ -53,6 +53,7 @@ export const ACTIONS = {
   create_subuser: { label: "新增子使用者", params: "email、permissions（權限清單，例如 control.console）" },
   update_subuser: { label: "修改子使用者權限", params: "user（子使用者 uuid）、permissions" },
   delete_subuser: { label: "移除子使用者", params: "user（子使用者 uuid）" },
+  change_egg: { label: "切換 Egg（遊戲類型或伺服器核心）", params: "egg（Egg id，用 server_info 的 eggs 查）、image（選填，Docker 映像）", destructive: true },
   accept_order: { label: "審核（接受）訂單並開通", params: "orderId（訂單 ID，取自 account_info 的 orders）", staff: true }
 } as const satisfies Record<string, ActionSpec>;
 

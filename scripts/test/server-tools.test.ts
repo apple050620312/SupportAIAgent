@@ -110,6 +110,27 @@ describe("Pterodactyl 面板操作", () => {
       .rejects.toMatchObject({ detail: "Backup limit reached" });
   });
 
+  it("切換 Egg：沿用同名變數、用新 Egg 的映像，內部工具類 Nest 不能選", async () => {
+    const application = Response.json({ attributes: { id: 12, uuid, external_id: "5", egg: 24,
+      container: { image: "ghcr.io/java:21", environment: { MINECRAFT_VERSION: "1.21.1", SERVER_JARFILE: "server.jar" } } } });
+    const nests = Response.json({ data: [{ attributes: { id: 1, name: "Minecraft" } }, { attributes: { id: 9, name: "Other" } }] });
+    const eggs = Response.json({ data: [{ attributes: { id: 57, name: "模組｜NeoForge", startup: "java -jar server.jar", docker_images: { "Java 21": "ghcr.io/java:21" },
+      relationships: { variables: { data: [{ attributes: { env_variable: "MINECRAFT_VERSION", default_value: "latest" } },
+        { attributes: { env_variable: "NEOFORGE_VERSION", default_value: "" } }] } } } }] });
+    const { provider, fetchMock } = panel(application, nests, eggs, Response.json({ attributes: {} }));
+    const result = await provider.execute({ operation: "change_egg", serviceRef: "whmcs-service:5", egg: "57" }, server, actor) as Record<string, unknown>;
+    const [url, init] = fetchMock.mock.calls[3]!;
+    expect(url).toBe("https://panel.example.invalid/api/application/servers/12/startup");
+    expect(init?.method).toBe("PATCH");
+    expect(JSON.parse(init?.body as string)).toEqual({ startup: "java -jar server.jar", egg: 57, image: "ghcr.io/java:21", skip_scripts: false,
+      environment: { MINECRAFT_VERSION: "1.21.1", NEOFORGE_VERSION: "" } });
+    expect(result).toMatchObject({ egg: "模組｜NeoForge" });
+    // Other（內部工具）的 Egg 不在清單裡：沒查它的 Egg，也不能切過去。
+    expect(fetchMock.mock.calls.some(([target]) => (typeof target === "string" ? target : target instanceof URL ? target.href : "").includes("nests/9/"))).toBe(false);
+    const again = panel(Response.json({ attributes: { id: 12, uuid, external_id: "5", egg: 24, container: {} } }));
+    await expect(again.provider.execute({ operation: "change_egg", serviceRef: "whmcs-service:5", egg: "88" }, server, actor)).rejects.toThrow();
+  });
+
   it("拒絕路徑跳脫與不在結構內的操作", async () => {
     const { provider, fetchMock } = panel();
     await expect(provider.execute({ operation: "delete_files", serviceRef: "whmcs-service:5", root: "/", files: ["../x"] }, server, actor)).rejects.toThrow();
