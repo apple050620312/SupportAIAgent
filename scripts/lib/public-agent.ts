@@ -88,7 +88,9 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
       const ticket: TicketRecord = { channelId: `public:${message.channelId}`, guildId: message.guildId, customerId: message.author.id,
         categoryId: null, categoryLabel: `公開頻道 #${(message.channel as TextChannel).name}`, state: "AI_ACTIVE", revision: 0, mode: "live",
         serviceRef: null, serviceLabel: null, reviewThreadId: null, permissionMode: null, closeRequestedAt: null, closeReminders: 0, closeRemindedAt: null, createdAt: Date.now(), updatedAt: Date.now() };
+      const serverChannels = deps.adapter.channelDirectory();
       const result = await agent.run({ ticket, transcript: await transcriptFor(message), tools: null, knowledge: deps.knowledge,
+        ...(serverChannels ? { serverChannels } : {}),
         channelGuidance: PUBLIC_GUIDANCE });
       const decision = result.decision;
       // 思考期間客服已經回覆：不搶話。
@@ -107,7 +109,8 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
       if (!text) return;
       // 一般訊息內文才有連結預覽；公開頻道的提及只顯示不通知。
       const [first, ...rest] = contentChunks(text.slice(0, 3_900));
-      await message.reply({ content: first!, allowedMentions: { parse: [], repliedUser: false } });
+      // 回覆提問者並通知他（reply mention）；內文裡的其他提及只顯示不通知。
+      await message.reply({ content: first!, allowedMentions: { parse: [], repliedUser: true } });
       for (const content of rest) await (message.channel as TextChannel).send({ content, allowedMentions: { parse: [] } });
       deps.store.logEvent("reply", null, { public: true, decision: decision.type });
     } finally {

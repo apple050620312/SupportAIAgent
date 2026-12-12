@@ -51,7 +51,7 @@ export interface KnowledgeRetriever {
 
 
 export type AgentDecision =
-  | { readonly type: "reply"; readonly text: string; readonly resolved: boolean }
+  | { readonly type: "reply"; readonly text: string; readonly resolved: boolean; readonly ping?: boolean }
   | { readonly type: "ask_staff"; readonly question: string; readonly customerNotice: string; readonly urgent?: boolean }
   | { readonly type: "action"; readonly kind: ServerActionKind; readonly serviceRef: string | null;
       readonly params: Readonly<Record<string, string>>; readonly reason: string; readonly customerNotice: string }
@@ -95,6 +95,8 @@ export interface AgentTurnInput {
   readonly accountUnavailableReason?: string;
   /** 額外的場合規則（例如公開頻道）。 */
   readonly channelGuidance?: string;
+  /** 伺服器上客戶看得到的頻道（名稱與 ID），讓代理寫出可點的 <#頻道ID>。 */
+  readonly serverChannels?: string;
   /** 等待客戶用文字或按鈕同意的操作。 */
   readonly pendingActions?: readonly PendingActionView[];
   /** 送出操作請求前檢查參數；有問題時回傳說明，代理可以修正後再送。 */

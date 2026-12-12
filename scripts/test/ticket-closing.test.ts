@@ -1,19 +1,20 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { TicketCoordinator, type AgentDecision, type CloseJudge, type StaffChannel, type TicketDelivery } from "@support-ai-agent/agent";
 import { AgentStore } from "@support-ai-agent/store";
 
 const DAY = 24 * 60 * 60_000;
 
 function harness(options: { mode?: "test" | "live"; decisions?: AgentDecision[]; judge?: CloseJudge; requestOpen?: boolean } = {}) {
-  const clock = { value: 1_000_000 };
+  const clock = { value: Date.now() };
   const store = new AgentStore(":memory:", { now: () => clock.value });
   const sent: string[] = [];
+  const replies: ({ replyTo?: string; ping?: boolean } | null)[] = [];
   const previews: string[] = [];
   const requests: string[] = [];
   const forced: string[] = [];
   let id = 0;
   const delivery: TicketDelivery = {
-    sendToCustomer: (_ticket, text) => { sent.push(text); return Promise.resolve(`out-${++id}`); },
+    sendToCustomer: (_ticket, text, options) => { sent.push(text); replies.push(options ?? null); return Promise.resolve(`out-${++id}`); },
     postPreview: (_ticket, preview) => { previews.push(preview.text); return Promise.resolve(`preview-${++id}`); },
     postActionConfirmation: () => Promise.resolve(),
     postAccessRequest: () => Promise.resolve(),
@@ -37,7 +38,7 @@ function harness(options: { mode?: "test" | "live"; decisions?: AgentDecision[];
     coordinator.customerMessage({ channelId: "c1", messageId: `m${++n}`, authorId: "cust", content, createdAt: clock.value });
     await coordinator.idle();
   };
-  return { store, coordinator, clock, sent, previews, requests, forced, say };
+  return { store, coordinator, clock, sent, replies, previews, requests, forced, say };
 }
 
 describe("AI 結單", () => {
@@ -212,5 +213,26 @@ describe("網址與後面的文字分開", () => {
     expect(separateUrls("請看 https://docs.coffeehost.net/docs/debug/mtr。")).toBe("請看 https://docs.coffeehost.net/docs/debug/mtr 。");
     expect(separateUrls("https://a.example/x?y=1 之後")).toBe("https://a.example/x?y=1 之後");
     expect(separateUrls("[教學](https://a.example/x)後面")).toBe("[教學](https://a.example/x) 後面");
+  });
+});
+
+describe("回覆並通知客戶（reply mention）", () => {
+  it("即時對話不通知；客戶訊息等了 5 分鐘以上或代理要求時，回覆那則訊息並通知", async () => {
+    const h = harness({ decisions: [{ type: "reply", text: "馬上回", resolved: false }, { type: "reply", text: "晚點回", resolved: false },
+      { type: "reply", text: "操作完成", resolved: false, ping: true }] });
+    await h.say("問題一");
+    expect(h.replies.at(-1)).toBeNull();
+    // 客戶的訊息等了 10 分鐘才有人處理（例如真人接手後交還）。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      h.store.updateTicket("c1", { state: "HUMAN" });
+      h.store.appendMessage({ id: "old", channelId: "c1", role: "customer", authorId: "cust", content: "問題二", delivered: true, createdAt: Date.now() });
+      vi.setSystemTime(Date.now() + 10 * 60_000);
+      await h.coordinator.returnToAi("c1", "staff");
+      await h.coordinator.idle();
+      expect(h.replies.at(-1)).toEqual({ replyTo: "old", ping: true });
+    } finally { vi.useRealTimers(); }
+    await h.say("問題三");
+    expect(h.replies.at(-1)).toMatchObject({ ping: true });
   });
 });

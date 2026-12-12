@@ -69,6 +69,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     // 交給 AI 審核模式的審核模型（REVIEW_MODEL_ID → JUDGE_MODEL_ID → 學習用模型）。
     reviewer: createActionReviewer(env.REVIEW_MODEL_ID || env.JUDGE_MODEL_ID ? createAgentModel(env, { modelId: (env.REVIEW_MODEL_ID || env.JUDGE_MODEL_ID)! }) : learningModel),
     validateAction: validateActionParams,
+    serverChannels: () => adapter.channelDirectory(),
     // 結單：AI 判斷能關就請開單機器人請求關閉；AGENT_AUTO_CLOSE=false 可關閉這個功能。
     ...(env.AGENT_AUTO_CLOSE === "false" ? {} : { closeJudge: createCloseJudge(learningModel) }),
     tools: ticket => Promise.resolve(support.resolveCustomer({ actor: { discordUserId: ticket.customerId }, correlationId: "agent-identity" }))

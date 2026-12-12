@@ -191,11 +191,15 @@ export class SupportAgent {
       ...(input.tools ? this.#accountTools(input.tools, record, optionalService) : {}),
       reply_to_customer: tool({
         description: "結束這輪並回覆客戶（回答、步驟、追問或寒暄）。",
-        inputSchema: jsonSchema<{ message: string; resolved?: boolean }>({ type: "object", properties: {
+        inputSchema: jsonSchema<{ message: string; resolved?: boolean; ping?: boolean }>({ type: "object", properties: {
           message: { type: "string", minLength: 1, maxLength: 3_500, description: "要發給客戶的完整訊息" },
-          resolved: { type: "boolean", description: "客戶的問題已確認解決時為 true" }
+          resolved: { type: "boolean", description: "客戶的問題已確認解決時為 true" },
+          ping: { type: "boolean", description: "以回覆（reply）客戶最新那則訊息的方式送出並通知他。客戶可能已經離開時用（例如轉達真人的回答、操作完成、等了一段時間才有結果），一來一往的即時對話不用" }
         }, required: ["message"], additionalProperties: false }),
-        execute: ({ message, resolved }) => { decision ??= { type: "reply", text: cleanCustomerText(message), resolved: resolved === true }; return "已送出"; }
+        execute: ({ message, resolved, ping }) => {
+          decision ??= { type: "reply", text: cleanCustomerText(message), resolved: resolved === true, ...(ping ? { ping: true } : {}) };
+          return "已送出";
+        }
       }),
       ask_staff: tool({
         description: "向內部真人客服提問或請真人處理。客戶會先收到 customer_notice，真人回答後你會繼續回覆客戶。需要客戶提供的資料先用 reply_to_customer 問齊再用這個。已有尚未回答的問題時，這次的內容會補充到原本的問題。",

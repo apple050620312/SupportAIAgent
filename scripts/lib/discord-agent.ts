@@ -202,14 +202,17 @@ export class DiscordAgentAdapter {
 
   delivery(): TicketDelivery {
     return {
-      sendToCustomer: async (ticket, text) => {
+      sendToCustomer: async (ticket, text, options) => {
         const channel = await this.#textChannel(ticket.channelId);
         let first: string | undefined;
         // 給客戶的回覆用一般訊息內文（不是 Components V2），Discord 才會產生連結預覽。
         for (const content of contentChunks(text)) {
           // 客服單內可以提及人：只通知這張單的客戶與在單裡發言過的人、客服與管理員身分組，每則最多 5 人，
           // 避免客戶用話術誘導 AI 大量提及其他人（@everyone／@here 已在代理端移除）。
-          const sent = await channel.send({ content, allowedMentions: this.#ticketMentions(ticket, text) });
+          // 第一則可以用回覆（reply）客戶的訊息送出並通知他（repliedUser）；原訊息不見了就照常送出。
+          const reply = !first && options?.replyTo ? { reply: { messageReference: options.replyTo, failIfNotExists: false } } : {};
+          const sent = await channel.send({ content, ...reply,
+            allowedMentions: { ...this.#ticketMentions(ticket, text), repliedUser: !first && options?.ping === true } });
           first ??= sent.id;
         }
         return first!;
@@ -493,6 +496,25 @@ export class DiscordAgentAdapter {
 
   #fail(stage: string, error: unknown): void {
     this.log({ event: "discord_agent_error", stage, error: error instanceof Error ? error.message : String(error) });
+  }
+
+  #channelDirectory: { at: number; text: string } | null = null;
+
+  /** 伺服器上所有人都看得到的頻道（排除客服單分類），給代理寫 <#頻道ID>；10 分鐘更新一次。 */
+  channelDirectory(): string | undefined {
+    if (this.#channelDirectory && Date.now() - this.#channelDirectory.at < 10 * 60_000) return this.#channelDirectory.text || undefined;
+    const guild = this.client.guilds.cache.get(this.config.guildId);
+    if (!guild) return undefined;
+    const everyone = guild.roles.everyone;
+    const listed = [...guild.channels.cache.values()].flatMap(channel => {
+      if (channel.type !== ChannelType.GuildText && channel.type !== ChannelType.GuildAnnouncement && channel.type !== ChannelType.GuildForum) return [];
+      if (channel.parentId && this.config.categoryIds.has(channel.parentId)) return [];
+      if (!channel.permissionsFor(everyone)?.has(PermissionFlagsBits.ViewChannel)) return [];
+      return [channel];
+    }).sort((left, right) => (left.parent?.position ?? -1) - (right.parent?.position ?? -1) || left.position - right.position).slice(0, 80);
+    const text = listed.map(channel => `- ${channel.parent ? `${channel.parent.name} / ` : ""}#${channel.name}：<#${channel.id}>`).join("\n");
+    this.#channelDirectory = { at: Date.now(), text };
+    return text || undefined;
   }
 
   #isTicketChannel(channel: unknown): channel is TextChannel {

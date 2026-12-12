@@ -8,7 +8,7 @@ import type { AgentDecision, CustomerTools, KnowledgeRetriever, PendingActionVie
 /** 把代理要說的話送到客戶面前（正式模式）或審閱討論串（測試模式）。 */
 export interface TicketDelivery {
   /** 正式模式：發到客服單頻道，回傳第一則訊息 ID。 */
-  sendToCustomer(ticket: TicketRecord, text: string): Promise<string>;
+  sendToCustomer(ticket: TicketRecord, text: string, options?: { readonly replyTo?: string; readonly ping?: boolean }): Promise<string>;
   /** 測試模式：貼到私人審閱討論串並附回饋按鈕，回傳訊息 ID。 */
   postPreview(ticket: TicketRecord, preview: { kind: "reply" | "notice" | "action"; text: string; note?: string }): Promise<string>;
   /** 每次詢問模式的同意按鈕（正式模式給客戶按；測試模式貼在審閱討論串）。 */
@@ -81,6 +81,8 @@ export interface CoordinatorDependencies {
   readonly greeting?: (ticket: TicketRecord, displayName?: string) => Promise<string | null>;
   /** 客戶連續訊息的靜默合併時間。 */
   readonly quietMs?: number;
+  /** 伺服器上客戶看得到的頻道清單（名稱與 ID），給代理寫 <#頻道ID>。 */
+  readonly serverChannels?: () => string | undefined;
   /** 閒置客服單能不能請求關閉；未提供時只在代理判斷客戶已解決時請求關閉。 */
   readonly closeJudge?: CloseJudge;
   /** 真人接手後，客戶最新的訊息超過這麼久（毫秒）沒有客服回覆，AI 自動接回；0 表示不自動接回。預設 30 分鐘。 */
@@ -425,7 +427,7 @@ export class TicketCoordinator {
       if (ticket.closeReminders < due) {
         const daysLeft = Math.max(1, Math.ceil((timing.closeAfterMs - waited) / (24 * 60 * 60_000)));
         await this.#deliver(ticket, "notice",
-          `提醒：如果問題已經解決，請按上方的「**同意**」關閉客服單；還有問題的話直接在這裡回覆就可以。若沒有回應，客服單會在 <t:${Math.floor((ticket.closeRequestedAt + timing.closeAfterMs) / 1000)}:R> 自動關閉（${daysLeft} 天內）。`);
+          `<@${ticket.customerId}> 提醒：如果問題已經解決，請按上方的「**同意**」關閉客服單；還有問題的話直接在這裡回覆就可以。若沒有回應，客服單會在 <t:${Math.floor((ticket.closeRequestedAt + timing.closeAfterMs) / 1000)}:R> 自動關閉（${daysLeft} 天內）。`);
         store.markCloseReminded(channelId);
       }
       return;
@@ -662,6 +664,7 @@ export class TicketCoordinator {
     try {
       result = await this.deps.agent.run({
         ticket, transcript, tools: account.tools, knowledge: this.deps.knowledge,
+        ...(this.deps.serverChannels?.() ? { serverChannels: this.deps.serverChannels()! } : {}),
         ...(extra.staffAnswer ? { staffAnswer: extra.staffAnswer } : {}),
         ...(extra.systemNote ? { systemNote: extra.systemNote } : {}),
         ...(account.unavailableReason ? { accountUnavailableReason: account.unavailableReason } : {}),
@@ -689,12 +692,12 @@ export class TicketCoordinator {
     return this.#apply(current, result.decision, depth);
   }
 
-  async #deliver(ticket: TicketRecord, kind: "reply" | "notice" | "action", text: string, note?: string, createdAt?: number):
-  Promise<{ messageId: string; text: string; delivered: boolean }> {
+  async #deliver(ticket: TicketRecord, kind: "reply" | "notice" | "action", text: string, note?: string, createdAt?: number,
+    reply?: { readonly replyTo: string; readonly ping: boolean }): Promise<{ messageId: string; text: string; delivered: boolean }> {
     const at = createdAt === undefined ? {} : { createdAt };
     const delivered = ticket.mode === "live";
     const id = delivered
-      ? await this.deps.delivery.sendToCustomer(ticket, text)
+      ? await this.deps.delivery.sendToCustomer(ticket, text, reply)
       : await this.deps.delivery.postPreview(ticket, { kind, text, ...(note ? { note } : {}) });
     this.deps.store.appendMessage({ id, channelId: ticket.channelId, role: "agent", authorId: null, content: text, delivered, ...at });
     return { messageId: id, text, delivered };
@@ -710,8 +713,12 @@ export class TicketCoordinator {
           store.logEvent("reply_skipped", ticket.channelId);
           return null;
         }
-        const sent = await this.#deliver(ticket, "reply", decision.text);
-        store.logEvent("reply", ticket.channelId, { resolved: decision.resolved });
+        // 以回覆客戶最新訊息的方式通知他：代理要求時，或客戶的訊息已經等了 5 分鐘以上（多半已經離開）。
+        const latest = lastVisible(ticket, store.transcript(ticket.channelId, 20));
+        const customerMessage = latest?.role === "customer" ? latest : undefined;
+        const ping = !!customerMessage && (decision.ping === true || Date.now() - customerMessage.createdAt > 5 * 60_000);
+        const sent = await this.#deliver(ticket, "reply", decision.text, undefined, undefined, ping ? { replyTo: customerMessage.id, ping: true } : undefined);
+        store.logEvent("reply", ticket.channelId, { resolved: decision.resolved, ...(ping ? { ping: true } : {}) });
         if (decision.resolved) await this.#requestClose(ticket, "問題已解決");
         return sent;
       }
