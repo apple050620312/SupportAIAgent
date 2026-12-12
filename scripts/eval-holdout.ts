@@ -156,8 +156,16 @@ await Promise.all(Array.from({ length: concurrency }, async () => {
   while (next < cases.length) {
     const item = cases[next++];
     if (!item) break;
-    results.push(await evaluate(item));
-    if (results.length % 10 === 0) console.log(`${results.length}/${allCases.length}`);
+    const started = Date.now();
+    const result = await evaluate(item);
+    results.push(result);
+    // 每題一行：題目、代理的決定、評審結果、耗時與目前的累計分數；出錯時印出原因。
+    const verdict = result.judgment?.verdict ?? "錯誤";
+    const done = results.filter(entry => entry.judgment);
+    const good = done.filter(entry => ["correct", "appropriate_escalation"].includes(entry.judgment!.verdict)).length;
+    const rate = done.length ? Math.round(good / done.length * 100) : 0;
+    console.log(`${results.length}/${allCases.length} | ${item.id} | ${result.decision} → ${verdict} | ${Math.round((Date.now() - started) / 1000)} 秒 | 目前好結果 ${rate}%（${good}/${done.length}，錯誤 ${results.length - done.length}）`
+      + (result.error ? ` | 錯誤原因：${result.error.slice(0, 160)}` : ""));
   }
 }));
 
