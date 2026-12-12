@@ -44,6 +44,10 @@ export function reasoningMiddleware(effort: Effort, serviceTier: string | null):
 export function liveProvider(env: NodeJS.ProcessEnv = process.env) {
   if (env.AGENT_LIVE_MODEL !== "1") throw new Error("使用線上模型須設定 AGENT_LIVE_MODEL=1");
   const provider = (env.MODEL_PROVIDER ?? "sub2api").toLowerCase();
+  // 官方端點要付費：只限正式環境的正式模式（AGENT_DELIVERY_MODE=live）使用；評估、匯入、整理、本機測試一律走 sub2api（2026-12-12 擁有者決定）。
+  if (provider === "openai" && env.AGENT_DELIVERY_MODE?.trim() !== "live") {
+    throw new Error("官方 OpenAI 端點只限正式環境的正式模式使用；其他用途請設 MODEL_PROVIDER=sub2api");
+  }
   const config = provider === "openai"
     ? { baseURL: env.OPENAI_BASE_URL || "https://api.openai.com/v1", apiKey: env.OPENAI_API_KEY }
     : provider === "sub2api"

@@ -28,6 +28,10 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   const store = new AgentStore(paths.dbPath);
   const model = createAgentModel(env);
   const learningModel = env.LEARNING_MODEL_ID ? createAgentModel(env, { modelId: env.LEARNING_MODEL_ID }) : model;
+  // 每種工作都可以單獨指定模型（見 .env.agent.example 的模型分工）；沒設定的照原本的後備順序。
+  const modelFor = (id: string | undefined, fallback: typeof model) => id ? createAgentModel(env, { modelId: id }) : fallback;
+  const groundingModel = modelFor(env.GROUNDING_MODEL_ID, learningModel);
+  const closeModel = modelFor(env.CLOSE_JUDGE_MODEL_ID, learningModel);
   let embedder: Embedder | undefined;
   if (env.EMBEDDING_PROVIDER === "openai" && env.OPENAI_API_KEY) {
     const embeddings = new OpenAIEmbeddings(env);
@@ -61,7 +65,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   const imageLoader = discordImageLoader();
   const coordinator = new TicketCoordinator({
     store, knowledge, learner, log,
-    agent: new SupportAgent({ model, grounding: createGroundingChecker(learningModel), images: imageLoader, describer, docPages }),
+    agent: new SupportAgent({ model, grounding: createGroundingChecker(groundingModel), images: imageLoader, describer, docPages }),
     describeImages: (urls, context, signal) => describeImages(urls, context, imageLoader, describer, signal),
     delivery: adapter.delivery(),
     staff: adapter.staffChannel(),
@@ -71,7 +75,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     validateAction: validateActionParams,
     serverChannels: () => adapter.channelDirectory(),
     // 結單：AI 判斷能關就請開單機器人請求關閉；AGENT_AUTO_CLOSE=false 可關閉這個功能。
-    ...(env.AGENT_AUTO_CLOSE === "false" ? {} : { closeJudge: createCloseJudge(learningModel) }),
+    ...(env.AGENT_AUTO_CLOSE === "false" ? {} : { closeJudge: createCloseJudge(closeModel) }),
     tools: ticket => Promise.resolve(support.resolveCustomer({ actor: { discordUserId: ticket.customerId }, correlationId: "agent-identity" }))
       .then(() => ({ tools: customerToolsFor(ticket, support, store) }))
       .catch((error: unknown) => ({ tools: null, unavailableReason: publicFailure(error).publicMessage })),
@@ -107,7 +111,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     coordinator.sweepClosable().catch(error => log({ event: "close_sweep_failed", error: error instanceof Error ? error.message : String(error) }));
   }, 10 * 60_000);
   closer.unref();
-  const publicAgent = await attachPublicAgent(client, env, { store, model, knowledge, support, adapter, log, learner, describer, docPages })
+  const publicAgent = await attachPublicAgent(client, env, { store, model, groundingModel, knowledge, support, adapter, log, learner, describer, docPages })
     .catch(error => { log({ event: "public_agent_failed", error: error instanceof Error ? error.message : String(error) }); return undefined; });
 
   return async () => {

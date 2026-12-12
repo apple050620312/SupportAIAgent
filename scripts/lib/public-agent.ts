@@ -35,6 +35,8 @@ interface PublicDependencies {
   learner?: Learner;
   /** 看圖說明（提問者附的圖片先寫成文字）。 */
   describer?: ImageDescriber;
+  /** 依據檢查用的模型；未提供時用回覆模型。 */
+  groundingModel?: LanguageModel;
   /** 官方說明文件所有頁面（給 list_doc_pages）。 */
   docPages?: readonly { title: string; url: string }[];
   random?: () => number;
@@ -51,7 +53,7 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
     else deps.log({ event: "public_channel_unavailable", channelId: id });
   }
   if (!channels.size) return undefined;
-  const agent = new SupportAgent({ model: deps.model, grounding: createGroundingChecker(deps.model), maxSteps: 8, timeoutMs: 90_000, images: discordImageLoader(),
+  const agent = new SupportAgent({ model: deps.model, grounding: createGroundingChecker(deps.groundingModel ?? deps.model), maxSteps: 8, timeoutMs: 180_000, images: discordImageLoader(),
     ...(deps.describer ? { describer: deps.describer } : {}), ...(deps.docPages ? { docPages: deps.docPages } : {}) });
   const lastCasual = new Map<string, number>();
   const busy = new Set<string>();
