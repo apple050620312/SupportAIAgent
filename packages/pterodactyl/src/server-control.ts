@@ -375,6 +375,14 @@ async function applicationServer(http: PanelHttp, server: GameServer, uuid: stri
   return mapping;
 }
 
+/** 欄位不存在時回空物件（面板版本不同，某些欄位可能沒有）。 */
+function optionalRecord(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? record(value) : {}; }
+
+/** 安裝腳本裡看起來像金鑰、密碼的指派值先遮掉。 */
+function redactScript(script: string): string {
+  return script.replace(/((?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|LICENSE)[A-Z0-9_]*\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)/giu, "$1***");
+}
+
 /** Egg 設定欄位：面板可能回字串（JSON）或物件，一律轉成字串。 */
 function configText(value: unknown, limit: number): string | null {
   if (value === null || value === undefined) return null;
@@ -401,25 +409,27 @@ export async function panelConfig(http: PanelHttp, server: GameServer, uuid: str
     const env = text(variable.env_variable, 128) ?? "";
     const raw = variable.server_value ?? environment[env] ?? variable.default_value;
     const value = typeof raw === "string" || typeof raw === "number" || typeof raw === "boolean" ? String(raw) : "";
-    return { env, name: text(variable.name, 191), value: SECRET_NAME.test(env) ? (value ? "（已設定，已隱藏）" : "（未設定）") : text(value, 512),
-      default: SECRET_NAME.test(env) ? undefined : text(variable.default_value, 512), rules: text(variable.rules, 300),
+    // 客戶看不到的變數是管理員內部設定，值一律不交給代理；看起來是機密的也一樣。
+    const hidden = variable.user_viewable !== true || SECRET_NAME.test(env);
+    return { env, name: text(variable.name, 191), value: hidden ? (value ? "（已設定，已隱藏）" : "（未設定）") : text(value, 512),
+      default: hidden ? undefined : text(variable.default_value, 512), rules: text(variable.rules, 300),
       customerCanEdit: variable.user_editable === true, customerCanSee: variable.user_viewable === true };
   });
-  const node = attributes(record(record(mapping.relationships).node));
-  const egg = attributes(record(record(mapping.relationships).egg));
-  const eggConfig = record(egg.config);
-  const script = record(egg.script);
+  const node = optionalRecord(optionalRecord(optionalRecord(mapping.relationships).node).attributes);
+  const egg = optionalRecord(optionalRecord(optionalRecord(mapping.relationships).egg).attributes);
+  const eggConfig = optionalRecord(egg.config);
+  const script = optionalRecord(egg.script);
   const allocations = relationshipList(mapping, "allocations");
   return {
     status: typeof mapping.status === "string" ? mapping.status : "ready",
     startupCommand: text(container.startup_command, 4096), image: text(container.image, 512),
     skipInstallScripts: container.skip_scripts === true, installed: container.installed === 1,
     variables,
-    limits: record(mapping.limits), featureLimits: record(mapping.feature_limits),
+    limits: optionalRecord(mapping.limits), featureLimits: optionalRecord(mapping.feature_limits),
     node: { name: text(node.name, 191), maintenance: node.maintenance_mode === true, alert: text(node.alert, 500) },
     egg: { id: num(egg.id), name: text(egg.name, 191), defaultStartup: text(egg.startup, 4096),
       startupDetection: configText(eggConfig.startup, 1000), stopCommand: configText(eggConfig.stop, 200), logs: configText(eggConfig.logs, 500),
-      installContainer: text(script.container, 300), installScript: typeof script.install === "string" ? script.install.slice(0, 4000) : null },
+      installContainer: text(script.container, 300), installScript: typeof script.install === "string" ? redactScript(script.install).slice(0, 4000) : null },
     allocations: allocations.map(allocation => ({ ip: text(allocation.alias, 191) ?? text(allocation.ip, 64), port: num(allocation.port),
       primary: num(allocation.id) === num(mapping.allocation), notes: text(allocation.notes, 191) }))
   };
@@ -430,9 +440,12 @@ async function patchStartup(http: PanelHttp, server: GameServer, uuid: string,
   change: { startup?: string; environment?: Record<string, string>; skipScripts?: boolean }): Promise<Record<string, unknown>> {
   const mapping = await applicationServer(http, server, uuid, "variables");
   const container = record(mapping.container);
-  const known = new Set(relationshipList(mapping, "variables").map(variable => text(variable.env_variable, 128)));
+  const variables = relationshipList(mapping, "variables");
   for (const key of Object.keys(change.environment ?? {})) {
-    if (!known.has(key)) throw new ProviderReadError("http", 422, `這個 Egg 沒有 ${key} 這個啟動變數，請先用 server_info 的 panel_config 查詢`);
+    const variable = variables.find(item => text(item.env_variable, 128) === key);
+    if (!variable) throw new ProviderReadError("http", 422, `這個 Egg 沒有 ${key} 這個啟動變數，請先用 server_info 的 panel_config 查詢`);
+    // 客戶看不到的變數是管理員內部設定，不讓代理修改。
+    if (variable.user_viewable !== true) throw new ProviderReadError("http", 403, `${key} 是管理員內部設定，不能由 AI 修改，請改問真人`);
   }
   const current = Object.fromEntries(Object.entries(record(container.environment))
     .map(([key, value]) => [key, typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : ""]));

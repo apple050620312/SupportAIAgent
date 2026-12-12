@@ -164,6 +164,17 @@ describe("Pterodactyl 面板操作", () => {
       environment: { SERVER_JARFILE: "server.jar", BOT_TOKEN: "abc" } });
     const unknown = panel(server12());
     await expect(unknown.provider.execute({ operation: "set_startup_environment", serviceRef: "whmcs-service:5", key: "NOPE", value: "1" }, server, actor)).rejects.toThrow();
+    // 客戶看不到的變數：不能改，值也不顯示。
+    const hiddenServer = () => Response.json({ attributes: { id: 12, uuid, external_id: "5", egg: 57, status: null,
+      container: { startup_command: "x", image: "i", environment: { LICENSE_TIER: "gold" } },
+      relationships: { variables: { data: [{ attributes: { env_variable: "LICENSE_TIER", server_value: "gold", user_editable: false, user_viewable: false } }] },
+        node: { attributes: {} }, egg: { attributes: { script: { install: "API_KEY=supersecret ./install.sh" } } }, allocations: { data: [] } } } });
+    const hidden = panel(hiddenServer());
+    await expect(hidden.provider.execute({ operation: "set_startup_environment", serviceRef: "whmcs-service:5", key: "LICENSE_TIER", value: "platinum" }, server, actor)).rejects.toThrow();
+    const hiddenView = panel(hiddenServer());
+    const hv = JSON.stringify(await hiddenView.provider.query(server, { topic: "panel_config" }, actor));
+    expect(hv).not.toContain("gold");
+    expect(hv).not.toContain("supersecret");
     const config = panel(server12());
     const view = await config.provider.query(server, { topic: "panel_config" }, actor) as Record<string, unknown>;
     expect(JSON.stringify(view)).not.toContain("abc");
