@@ -15,7 +15,9 @@ export class ToolFailure extends Error {
 }
 
 /** 回覆涉及政策、價格、期限等事實時的依據檢查。回傳 null 表示沒有問題。 */
-export type GroundingChecker = (input: { reply: string; passages: readonly KnowledgePassage[]; transcript: string; signal?: AbortSignal }) =>
+export type GroundingChecker = (input: { reply: string; passages: readonly KnowledgePassage[]; transcript: string;
+  /** 真人客服實際說過的話（客服單內的客服訊息與這次的內部回覆），只由系統紀錄組成，客戶無法偽造。 */
+  staffStatements?: readonly string[]; signal?: AbortSignal }) =>
   Promise<{ supported: boolean; issue: string } | null>;
 
 export interface AgentOptions {
@@ -69,18 +71,20 @@ export class SupportAgent {
     const images = await this.#loadImages(input, signal);
     let first = await this.#attempt(input, signal, passages, undefined, images);
     let rewrites = 0;
-    // 依據檢查也要看得到真人客服這次的回答：真人說的就是依據，不能因為知識庫沒寫就要求改寫或再問一次真人。
-    const transcriptText = renderTranscript(images.transcript) + (input.staffAnswer
-      ? `\n\n[真人客服的內部回覆（可作為依據）]\n問題：${input.staffAnswer.question}\n回答：${input.staffAnswer.answer}` : "");
+    const transcriptText = renderTranscript(images.transcript);
+    // 依據檢查也要看得到真人客服說過的話：真人說的就是依據，不能因為知識庫沒寫就要求改寫或再問一次真人。
+    // 另外放一個欄位，只取系統紀錄中的客服訊息與真人回覆，客戶在訊息裡自稱客服也不算。
+    const staffStatements = [...images.transcript.filter(message => message.role === "staff").map(message => message.content),
+      ...(input.staffAnswer ? [input.staffAnswer.answer] : [])].map(text => text.slice(0, 2_000)).slice(-20);
     if (first.decision.type === "reply" && this.options.grounding && POLICY_CLAIM.test(first.decision.text)) {
-      const check = await this.options.grounding({ reply: first.decision.text, passages: [...passages.values()], transcript: transcriptText, signal })
+      const check = await this.options.grounding({ reply: first.decision.text, passages: [...passages.values()], transcript: transcriptText, staffStatements, signal })
         .catch(() => ({ supported: false, issue: "無法驗證這段說法的依據" }));
       if (check && !check.supported) {
         rewrites = 1;
         const retry = await this.#attempt(input, signal, passages,
           `你上一版回覆有沒有依據的內容：${check.issue}\n可以再查一次知識庫。仍找不到依據的說法就刪掉或改成不斷言的說法，其餘有用的內容保留，照樣回覆客戶。只有客戶的核心問題本身就取決於這項公司規定時，才改用 ask_staff。`, images);
         const again = retry.decision.type === "reply" && POLICY_CLAIM.test(retry.decision.text)
-          ? await this.options.grounding({ reply: retry.decision.text, passages: [...passages.values()], transcript: transcriptText, signal }).catch(() => ({ supported: false, issue: "無法驗證這段說法的依據" }))
+          ? await this.options.grounding({ reply: retry.decision.text, passages: [...passages.values()], transcript: transcriptText, staffStatements, signal }).catch(() => ({ supported: false, issue: "無法驗證這段說法的依據" }))
           : null;
         first = again && !again.supported
           ? { ...retry, decision: { type: "ask_staff", question: `客戶的問題需要確認公司規定：${again.issue}`,
