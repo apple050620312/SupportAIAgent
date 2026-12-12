@@ -150,10 +150,17 @@ describe("Pterodactyl 1.15.1 read-only provider", () => {
   });
   it.each([
     { ...mapping().attributes, external_id: "2" }, { ...mapping().attributes, suspended: true },
-    { ...mapping().attributes, uuid: "../../another" }, { ...mapping().attributes, status: "installing" }
+    { ...mapping().attributes, uuid: "../../another" }, { ...mapping().attributes, status: "suspended" },
+    { ...mapping().attributes, status: "future-panel-state" }
   ])("rejects wrong mapping or unacceptable server state before client read %#", async (attributes) => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(json({ object: "server", attributes }));
     await expect(new PterodactylGameServerProvider(pteroConfig, fetchMock).findForOwnedService(owned, actor)).rejects.toThrow();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+  it.each(["installing", "install_failed", "reinstall_failed", "restoring_backup"])("安裝或還原中（%s）仍可查到伺服器，狀態取自 Application API，不呼叫會回 409 的用戶端 API", async (status) => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(json({ object: "server", attributes: { ...mapping().attributes, status } }));
+    const result = await new PterodactylGameServerProvider(pteroConfig, fetchMock).findForOwnedService(owned, actor);
+    expect(result?.status).toBe(status);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
   it.each(["future-state", "constructor", "toString"])("preserves unknown runtime state %s and treats zero limits as unlimited", async (state) => {

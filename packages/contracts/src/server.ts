@@ -6,6 +6,11 @@ export const ServerStatusSchema = Type.Union([
   Type.Literal("offline"),
   Type.Literal("starting"),
   Type.Literal("stopping"),
+  // 面板的伺服器狀態（Application API 的 status）：安裝中、安裝失敗、重新安裝失敗、從備份還原中。這些狀態下用戶端 API 會回 409。
+  Type.Literal("installing"),
+  Type.Literal("install_failed"),
+  Type.Literal("reinstall_failed"),
+  Type.Literal("restoring_backup"),
   Type.Literal("unknown")
 ]);
 

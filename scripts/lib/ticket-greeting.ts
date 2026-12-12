@@ -34,6 +34,7 @@ export interface TicketGreetingContext {
 }
 
 const serverStatusLabel: Readonly<Record<ServerStatus, string>> = {
+  installing: "安裝中", install_failed: "安裝失敗", reinstall_failed: "重新安裝失敗", restoring_backup: "從備份還原中",
   running: "運行中", offline: "已離線", starting: "啟動中", stopping: "停止中", unknown: "狀態不明"
 };
 

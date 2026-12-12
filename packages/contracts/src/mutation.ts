@@ -101,7 +101,7 @@ export const MUTATION_OPERATIONS = ["power", "write_file", "move_file", "update_
 /** 伺服器的唯讀查詢（客戶在面板上看得到的資料）。 */
 export const ServerQuerySchema = Type.Union([
   Type.Object({ topic: Type.Union([Type.Literal("details"), Type.Literal("backups"), Type.Literal("databases"), Type.Literal("schedules"),
-    Type.Literal("allocations"), Type.Literal("subusers"), Type.Literal("activity"), Type.Literal("console"), Type.Literal("eggs")]) }, { additionalProperties: false }),
+    Type.Literal("allocations"), Type.Literal("subusers"), Type.Literal("activity"), Type.Literal("console"), Type.Literal("eggs"), Type.Literal("install_status")]) }, { additionalProperties: false }),
   Type.Object({ topic: Type.Literal("schedule"), schedule: numericId }, { additionalProperties: false }),
   Type.Object({ topic: Type.Literal("file_download_link"), path: filePath }, { additionalProperties: false }),
   Type.Object({ topic: Type.Literal("backup_download_link"), backup: uuid }, { additionalProperties: false })

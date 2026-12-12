@@ -1,4 +1,4 @@
-import { isCanonicalDiscordSnowflake } from "@support-ai-agent/contracts";
+import { isCanonicalDiscordSnowflake, type ServerStatus } from "@support-ai-agent/contracts";
 import { WhmcsCustomerIdentityResolver, VerifiedWhmcsCustomerResolver, WhmcsHostingServiceProvider } from "@support-ai-agent/whmcs";
 import { PterodactylGameServerProvider } from "@support-ai-agent/pterodactyl";
 import { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
@@ -11,7 +11,7 @@ export interface SupportProbeObservation {
   readonly stage: "customer" | "services" | "owned-server" | "foreign-service";
   readonly outcome: "success" | "failed";
   readonly code: string | null;
-  readonly status?: "running" | "offline" | "starting" | "stopping" | "unknown";
+  readonly status?: ServerStatus;
   readonly resourcesPresent?: boolean;
 }
 type Environment = Readonly<Record<string, string | undefined>>;

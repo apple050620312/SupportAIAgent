@@ -171,9 +171,13 @@ export type ExtendedOperation = Exclude<MutationOperation, { operation: BasicOpe
 export async function executeExtended(http: PanelHttp, server: GameServer, uuid: string, op: ExtendedOperation): Promise<unknown> {
   const base = `api/client/servers/${uuid}`;
   switch (op.operation) {
-    case "send_command":
+    case "send_command": {
+      // 透過主控台連線送出並收集之後幾秒的輸出，讓代理看到指令結果（例如 list、version、plugins）；連線失敗時改用 API 送出。
+      const session = await consoleSession(http, uuid, { command: op.command }).catch(() => null);
+      if (session) return { sent: op.command, output: session.lines.slice(-60) };
       await panelRequest(http, "POST", `${base}/command`, { command: op.command });
-      return { sent: op.command };
+      return { sent: op.command, output: null, note: "已送出，但讀不到主控台輸出；需要時用 get_server_logs 查看" };
+    }
     case "copy_file":
       await panelRequest(http, "POST", `${base}/files/copy`, { location: op.path });
       return { copied: op.path };
@@ -306,6 +310,23 @@ export async function executeExtended(http: PanelHttp, server: GameServer, uuid:
   }
 }
 
+/**
+ * 安裝狀態：Application API 的 status（installing／install_failed／reinstall_failed／restoring_backup／null）。
+ * 安裝中用戶端 API 都會回 409，只有管理員的金鑰能連主控台；能連上時附上最近的安裝輸出。
+ */
+export async function installStatus(http: PanelHttp, server: GameServer, uuid: string): Promise<unknown> {
+  const mapping = await applicationServer(http, server, uuid);
+  const status = typeof mapping.status === "string" ? mapping.status : null;
+  const labels: Record<string, string> = { installing: "安裝中", install_failed: "安裝失敗", reinstall_failed: "重新安裝失敗", restoring_backup: "從備份還原中" };
+  const output = status === "installing" || status === "install_failed" || status === "reinstall_failed"
+    ? await consoleSession(http, uuid, {}).then(session => session.lines.slice(-60), () => null) : null;
+  return {
+    status: status ?? "ready", label: status ? labels[status] ?? status : "已安裝完成，可以正常使用",
+    installed: record(mapping.container).installed === 1,
+    installOutput: output, note: output === null && status ? "安裝期間面板不開放讀取主控台；請稍後再查" : undefined
+  };
+}
+
 /** 不開放代理切換的 Nest（內部工具類，例如 VPS、管理用機器人）。 */
 const HIDDEN_NESTS = new Set(["Other"]);
 const EGG_CACHE_MS = 10 * 60_000;
@@ -364,7 +385,7 @@ export async function eggOverview(http: PanelHttp, server: GameServer, uuid: str
  * 主控台：連上 Wings 的 websocket。沒有 power 時只讀取最近的主控台輸出；
  * 有 power 時送出電源指令並看到伺服器進入 running、停下來或逾時為止（沿用 PteroAI 的確認方式）。
  */
-export async function consoleSession(http: PanelHttp, uuid: string, options: { power?: "start" | "restart"; timeoutMs?: number }):
+export async function consoleSession(http: PanelHttp, uuid: string, options: { power?: "start" | "restart"; command?: string; timeoutMs?: number }):
 Promise<{ state: string; lines: string[] }> {
   const credentials = record(record(await panelRequest(http, "GET", `api/client/servers/${uuid}/websocket`)).data);
   const socket = credentials.socket;
@@ -401,6 +422,10 @@ Promise<{ state: string; lines: string[] }> {
           if (watch) {
             ws.send(JSON.stringify({ event: "set state", args: [options.power] }));
             started = true;
+          } else if (options.command !== undefined) {
+            // 只收送出指令之後的輸出。
+            output = "";
+            ws.send(JSON.stringify({ event: "send command", args: [options.command] }));
           } else {
             ws.send(JSON.stringify({ event: "send logs", args: [null] }));
           }

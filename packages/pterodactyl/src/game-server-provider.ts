@@ -6,7 +6,7 @@ import {
 } from "@support-ai-agent/contracts";
 import { count, httpsInstallationBase, positiveId, ProviderReadError, readJson, record, safeLabel } from "@support-ai-agent/provider-http";
 import { recentRedactedLogLines } from "./server-log-lines.js";
-import { consoleSession, eggOverview, executeExtended, queryServer, type PanelHttp } from "./server-control.js";
+import { consoleSession, eggOverview, executeExtended, installStatus, queryServer, type PanelHttp } from "./server-control.js";
 
 export interface ReadOnlyPterodactylConfig {
   readonly baseUrl: string;
@@ -21,6 +21,8 @@ const states: Readonly<Record<string, ServerStatus>> = {
   running: "running", offline: "offline", stopped: "offline", starting: "starting", stopping: "stopping"
 };
 const MAX_FILE_BYTES = 262_144;
+/** 面板狀態（Application API 的 status）中仍允許查詢的種類。suspended 不在內。 */
+const PANEL_STATES = new Set(["installing", "install_failed", "reinstall_failed", "restoring_backup"]);
 
 function safePath(value: string): string {
   if (typeof value !== "string" || value.length < 1 || value.length > 512 || !value.startsWith("/") ||
@@ -70,14 +72,24 @@ export class PterodactylGameServerProvider {
     if (envelope.object !== "server") throw new ProviderReadError("response");
     const attributes = record(envelope.attributes);
     const uuid = attributes.uuid;
+    // 停權一律拒絕；安裝中、安裝失敗、還原備份中仍可查詢（用戶端 API 這時會回 409，狀態改用 Application API 的 status）。
+    const panelStatus = attributes.status === null || attributes.status === undefined ? null : attributes.status;
     if (positiveId(attributes.external_id) !== externalId || typeof uuid !== "string" || !UUID.test(uuid) ||
-        attributes.suspended !== false || (attributes.status !== null && attributes.status !== undefined)) {
+        attributes.suspended !== false || (panelStatus !== null && !PANEL_STATES.has(panelStatus as string))) {
       throw new ProviderReadError("policy");
     }
     positiveId(attributes.id);
     const limits = record(attributes.limits);
     const memoryLimitBytes = limitBytes(limits.memory);
     const diskLimitBytes = limitBytes(limits.disk);
+    if (panelStatus !== null) {
+      return {
+        serverRef: `pterodactyl:${uuid}`, serviceRef: service.serviceRef, displayName: safeLabel(attributes.name),
+        status: panelStatus as ServerStatus,
+        resources: { memoryBytes: 0, cpuPercent: 0, diskBytes: 0,
+          ...(memoryLimitBytes === undefined ? {} : { memoryLimitBytes }), ...(diskLimitBytes === undefined ? {} : { diskLimitBytes }) }
+      };
+    }
     const statsEnvelope = record(await readJson(this.#fetch,
       new URL(`api/client/servers/${uuid}/resources`, this.#base), {
         method: "GET", headers: this.headers(this.#clientKey)
@@ -163,6 +175,7 @@ export class PterodactylGameServerProvider {
     this.validateServer(server, actor);
     if (!Value.Check(ServerQuerySchema, query)) throw new ProviderReadError("policy");
     if (query.topic === "eggs") return eggOverview(this.#http(), server, this.uuid(server));
+    if (query.topic === "install_status") return installStatus(this.#http(), server, this.uuid(server));
     return queryServer(this.#http(), this.uuid(server), query);
   }
 

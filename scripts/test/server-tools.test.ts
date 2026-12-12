@@ -131,6 +131,22 @@ describe("Pterodactyl 面板操作", () => {
     await expect(again.provider.execute({ operation: "change_egg", serviceRef: "whmcs-service:5", egg: "88" }, server, actor)).rejects.toThrow();
   });
 
+  it("安裝狀態：取自 Application API；安裝中讀不到主控台時說明稍後再查", async () => {
+    const installing = Response.json({ attributes: { id: 12, uuid, external_id: "5", status: "installing", container: { installed: 0 } } });
+    const { provider } = panel(installing, Response.json({ errors: [{ detail: "This server has not yet completed its installation process" }] }, { status: 409 }));
+    const result = await provider.query(server, { topic: "install_status" }, actor) as Record<string, unknown>;
+    expect(result).toMatchObject({ status: "installing", label: "安裝中", installOutput: null });
+    const ready = panel(Response.json({ attributes: { id: 12, uuid, external_id: "5", status: null, container: { installed: 1 } } }));
+    expect(await ready.provider.query(server, { topic: "install_status" }, actor)).toMatchObject({ status: "ready", installed: true });
+  });
+
+  it("送出指令：讀不到主控台時改用 API 送出", async () => {
+    const { provider, fetchMock } = panel(Response.json({ errors: [] }, { status: 500 }), new Response(null, { status: 204 }));
+    const result = await provider.execute({ operation: "send_command", serviceRef: "whmcs-service:5", command: "list" }, server, actor) as Record<string, unknown>;
+    expect(fetchMock.mock.calls[1]![0]).toBe(`https://panel.example.invalid/api/client/servers/${uuid}/command`);
+    expect(result).toMatchObject({ sent: "list", output: null });
+  });
+
   it("拒絕路徑跳脫與不在結構內的操作", async () => {
     const { provider, fetchMock } = panel();
     await expect(provider.execute({ operation: "delete_files", serviceRef: "whmcs-service:5", root: "/", files: ["../x"] }, server, actor)).rejects.toThrow();
