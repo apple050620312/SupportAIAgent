@@ -58,7 +58,7 @@ Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and comm
 - 原始客服紀錄在 `transcripts/`（Discord HTML 匯出，6143 份，含個資），已列入 `.gitignore`，絕不能提交。
 - 舊的黃金測試集（175 張）擁有者手上沒有；新代理改用保留測試集：`ingest-history` 固定挑出 200 張有客服回覆的單，名單存於 `.agent-data/holdout.json`，永遠不學、供評估使用。若日後找回 `golden_set.json`，以 `--golden` 指定即一併排除。
 - 模型供應商由 `MODEL_PROVIDER` 設定（sub2api／openai），不得寫死；嵌入向量只用官方 OpenAI。
-- 2026-12-10 擁有者授權正式模式：panel 伺服器 fc3f517c 以 `AGENT_DELIVERY_MODE=live` 執行（所有客服單分類直接回覆客戶），模型改用 OpenAI 官方（`MODEL_PROVIDER=openai`，與嵌入向量同一把金鑰）。同日擁有者也授權開啟伺服器寫入操作（`AGENT_ALLOW_SERVER_ACTIONS=true`，依客戶授權方式；只有審核訂單需客服核准）與公開頻道代理（`PUBLIC_CHANNEL_IDS` 沿用 panel.env 的三個頻道）。本機開發與評估仍預設 test。
+- 2026-12-10 擁有者授權正式模式：panel 伺服器 fc3f517c 以 `AGENT_DELIVERY_MODE=live` 執行（所有客服單分類直接回覆客戶），模型改用 OpenAI 官方（`MODEL_PROVIDER=openai`，與嵌入向量同一把金鑰）。2026-12-12 起所有模型推理強度用最高（`MODEL_REASONING_EFFORT=max`，不支援時自動往下一級退；單輪上限放寬到 5 分鐘）。同日擁有者也授權開啟伺服器寫入操作（`AGENT_ALLOW_SERVER_ACTIONS=true`，依客戶授權方式；只有審核訂單需客服核准）與公開頻道代理（`PUBLIC_CHANNEL_IDS` 沿用 panel.env 的三個頻道）。本機開發與評估仍預設 test。
 
 ### 待辦
 

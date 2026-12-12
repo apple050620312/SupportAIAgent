@@ -73,7 +73,8 @@ export class SupportAgent {
   constructor(private readonly options: AgentOptions) {}
 
   async run(input: AgentTurnInput): Promise<AgentTurnResult> {
-    const timeout = AbortSignal.timeout(this.options.timeoutMs ?? 150_000);
+    // 推理強度設到最高時每一步都比較久，單輪上限放寬到 5 分鐘。
+    const timeout = AbortSignal.timeout(this.options.timeoutMs ?? 300_000);
     const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
     const passages = new Map<string, KnowledgePassage>();
     const images = await this.#loadImages(input, signal);
