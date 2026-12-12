@@ -48,7 +48,7 @@ export function disclaimerText(modelLabel: string): string {
     "**__在繼續之前，我們強烈建議您對伺服器進行完整備份。\n\n超大咖託管 (Coffee Host) 不對因 AI 自動操作而衍生的任何結果 (包含但不限於資料遺失、檔案損壞、設定錯誤或服務中斷) 承擔責任。__**",
     "繼續使用本服務，即代表您已閱讀並同意自行承擔上述風險。",
     "請選擇 AI 可以對你的伺服器做什麼：",
-    "🔍 **Read Only（唯讀）**：AI 只能查看日誌、檔案與設定，不會做任何修改。\n✋ **Ask for approval（每次詢問）**：每個修改前，AI 會用白話說明要做什麼並徵求你同意。\n🤖 **Approve for me（交給 AI 審核）**：不再逐一詢問，由審核 AI 判斷操作是否安全合理後直接執行。",
+    "🔍 **唯讀**：AI 只能查看日誌、檔案與設定，不會做任何修改。\n✋ **每次詢問**：每個修改前，AI 會用白話說明要做什麼並徵求你同意。\n🤖 **交給 AI 審核**：不再逐一詢問，由審核 AI 判斷操作是否安全合理後直接執行。",
     "之後想調整，直接在對話中明確告訴 AI 即可（例如「之後改東西前先問我」）。"
   ].join("\n\n");
 }
@@ -238,9 +238,9 @@ export class DiscordAgentAdapter {
       },
       postAccessRequest: async ticket => {
         const buttons = row(
-          button(`ag:perm:read_only:${ticket.channelId}`, "🔍 Read Only", ButtonStyle.Secondary),
-          button(`ag:perm:ask:${ticket.channelId}`, "✋ Ask for approval", ButtonStyle.Primary),
-          button(`ag:perm:auto:${ticket.channelId}`, "🤖 Approve for me", ButtonStyle.Success),
+          button(`ag:perm:read_only:${ticket.channelId}`, "🔍 唯讀", ButtonStyle.Secondary),
+          button(`ag:perm:ask:${ticket.channelId}`, "✋ 每次詢問", ButtonStyle.Primary),
+          button(`ag:perm:auto:${ticket.channelId}`, "🤖 交給 AI 審核", ButtonStyle.Success),
           button(`ag:perm:declined:${ticket.channelId}`, "✖️ 我不同意", ButtonStyle.Danger));
         const body = disclaimerText(this.config.modelLabel ?? "AI");
         if (ticket.mode === "live") {
