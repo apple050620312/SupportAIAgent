@@ -85,7 +85,11 @@ export const ServerOperationSchemas = [
   /** 卡在安裝腳本：暫停再恢復伺服器，讓面板重新整理安裝狀態（沿用 PteroAI 的處理方式）。 */
   op("fix_stuck_install", {}),
   // 切換 Egg（遊戲類型或伺服器核心，例如 Paper → NeoForge、Minecraft → Terraria）。egg 取自 server_info 的 eggs；image 不填時用該 Egg 的第一個映像。
-  op("change_egg", { egg: numericId, image: Type.Optional(Type.String({ minLength: 1, maxLength: 512, pattern: "^[A-Za-z0-9][A-Za-z0-9._/:@-]*$" })) })
+  op("change_egg", { egg: numericId, image: Type.Optional(Type.String({ minLength: 1, maxLength: 512, pattern: "^[A-Za-z0-9][A-Za-z0-9._/:@-]*$" })) }),
+  // 管理員層級的啟動設定（Application API PATCH /startup）：用戶端 API 改不了的啟動指令、不開放客戶修改的變數、是否跳過安裝腳本。
+  op("update_startup_command", { startup: Type.String({ minLength: 1, maxLength: 4096, pattern: "^[^\\u0000\\r\\n]+$" }) }),
+  op("set_startup_environment", { key: Type.String({ minLength: 1, maxLength: 128, pattern: "^[A-Za-z_][A-Za-z0-9_]*$" }), value: Type.String({ maxLength: 4096 }) }),
+  op("set_skip_install_scripts", { skipScripts: Type.Boolean() })
 ] as const;
 
 /** 原本的操作（逐一匯出，供產生指出欄位的錯誤說明）。 */
@@ -101,7 +105,7 @@ export const MUTATION_OPERATIONS = ["power", "write_file", "move_file", "update_
 /** 伺服器的唯讀查詢（客戶在面板上看得到的資料）。 */
 export const ServerQuerySchema = Type.Union([
   Type.Object({ topic: Type.Union([Type.Literal("details"), Type.Literal("backups"), Type.Literal("databases"), Type.Literal("schedules"),
-    Type.Literal("allocations"), Type.Literal("subusers"), Type.Literal("activity"), Type.Literal("console"), Type.Literal("eggs"), Type.Literal("install_status")]) }, { additionalProperties: false }),
+    Type.Literal("allocations"), Type.Literal("subusers"), Type.Literal("activity"), Type.Literal("console"), Type.Literal("eggs"), Type.Literal("install_status"), Type.Literal("panel_config")]) }, { additionalProperties: false }),
   Type.Object({ topic: Type.Literal("schedule"), schedule: numericId }, { additionalProperties: false }),
   Type.Object({ topic: Type.Literal("file_download_link"), path: filePath }, { additionalProperties: false }),
   Type.Object({ topic: Type.Literal("backup_download_link"), backup: uuid }, { additionalProperties: false })

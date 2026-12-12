@@ -147,6 +147,30 @@ describe("Pterodactyl 面板操作", () => {
     expect(result).toMatchObject({ sent: "list", output: null });
   });
 
+  it("管理員層級啟動設定：改啟動指令保留其他設定；未知變數拒絕；panel_config 隱藏機密變數", async () => {
+    const server12 = () => Response.json({ attributes: { id: 12, uuid, external_id: "5", egg: 57, status: null, allocation: 3,
+      container: { startup_command: "java -jar {{SERVER_JARFILE}}", image: "ghcr.io/java:21", skip_scripts: false, installed: 1,
+        environment: { SERVER_JARFILE: "server.jar", BOT_TOKEN: "abc" } },
+      limits: { memory: 4096 }, feature_limits: { backups: 0 },
+      relationships: { variables: { data: [{ attributes: { env_variable: "SERVER_JARFILE", server_value: "server.jar", user_editable: false, user_viewable: true } },
+        { attributes: { env_variable: "BOT_TOKEN", server_value: "abc", user_editable: true, user_viewable: true } }] },
+        node: { attributes: { name: "TW-1", maintenance_mode: false } }, egg: { attributes: { id: 57, name: "NeoForge", config: { startup: "{\"done\":\"Done\"}", stop: "stop" }, script: { container: "alpine", install: "echo hi" } } },
+        allocations: { data: [{ attributes: { id: 3, ip: "1.2.3.4", alias: "a.cfh.tw", port: 25565 } }] } } } });
+    const { provider, fetchMock } = panel(server12(), Response.json({ attributes: {} }));
+    await provider.execute({ operation: "update_startup_command", serviceRef: "whmcs-service:5", startup: "java -Xmx3G -jar {{SERVER_JARFILE}}" }, server, actor);
+    const [url, init] = fetchMock.mock.calls[1]!;
+    expect(url).toBe("https://panel.example.invalid/api/application/servers/12/startup");
+    expect(JSON.parse(init?.body as string)).toEqual({ startup: "java -Xmx3G -jar {{SERVER_JARFILE}}", egg: 57, image: "ghcr.io/java:21", skip_scripts: false,
+      environment: { SERVER_JARFILE: "server.jar", BOT_TOKEN: "abc" } });
+    const unknown = panel(server12());
+    await expect(unknown.provider.execute({ operation: "set_startup_environment", serviceRef: "whmcs-service:5", key: "NOPE", value: "1" }, server, actor)).rejects.toThrow();
+    const config = panel(server12());
+    const view = await config.provider.query(server, { topic: "panel_config" }, actor) as Record<string, unknown>;
+    expect(JSON.stringify(view)).not.toContain("abc");
+    expect(view).toMatchObject({ startupCommand: "java -jar {{SERVER_JARFILE}}", featureLimits: { backups: 0 }, node: { name: "TW-1", maintenance: false },
+      egg: { stopCommand: "stop" }, allocations: [{ ip: "a.cfh.tw", port: 25565, primary: true }] });
+  });
+
   it("拒絕路徑跳脫與不在結構內的操作", async () => {
     const { provider, fetchMock } = panel();
     await expect(provider.execute({ operation: "delete_files", serviceRef: "whmcs-service:5", root: "/", files: ["../x"] }, server, actor)).rejects.toThrow();

@@ -169,7 +169,7 @@ export function ticketGreetingFor(ticket: TicketRecord, support: HostingSupportS
   }, displayName);
 }
 
-const BOOLEAN_PARAMS = new Set(["truncate", "locked", "isActive", "onlyWhenOnline", "continueOnFailure"]);
+const BOOLEAN_PARAMS = new Set(["truncate", "locked", "isActive", "onlyWhenOnline", "continueOnFailure", "skipScripts"]);
 const LIST_PARAMS = new Set(["files", "permissions"]);
 const SERVICE_PLACEHOLDER = "whmcs-service:1";
 

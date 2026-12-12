@@ -39,7 +39,7 @@ interface TurnImages { readonly transcript: AgentTurnInput["transcript"]; readon
 
 /** request_server_action 的操作清單說明。 */
 const ACTION_CATALOG = ACTION_KINDS.map(kind => `- ${kind}：${ACTIONS[kind].label}${ACTIONS[kind].params ? `（${ACTIONS[kind].params}）` : ""}${"staff" in ACTIONS[kind] ? "【客服核准】" : ""}`).join("\n");
-const SERVER_TOPICS = ["details", "backups", "databases", "schedules", "schedule", "allocations", "subusers", "activity", "console", "eggs", "install_status", "file_download_link", "backup_download_link"] as const;
+const SERVER_TOPICS = ["details", "backups", "databases", "schedules", "schedule", "allocations", "subusers", "activity", "console", "eggs", "install_status", "panel_config", "file_download_link", "backup_download_link"] as const;
 const ACCOUNT_TOPICS = ["profile", "services", "invoices", "invoice", "orders", "transactions", "domains", "addons", "credits", "quotes", "emails", "catalog", "payment_methods", "announcements", "contacts", "cancellations"] as const;
 /** 回覆中出現這些內容時，才需要檢查是否有知識庫依據。 */
 const POLICY_CLAIM = /退款|退費|補償|賠償|價格|費用|收費|折扣|優惠|方案|保證|承諾|期限|天內|小時內|工作天|NT\$|\$\s?\d|\d+\s?(?:元|塊|%|％)|政策|規定|條款|終止|刪除|停用|暫停|到期|續費|自動扣款|自動升級|自動開通|補繳|差額|升級|降級|轉移|轉讓|保留|refund|price|guarantee|policy/iu;
@@ -318,7 +318,7 @@ export class SupportAgent {
       get_startup_config: tool({ description: "查詢啟動指令、Docker 映像與啟動變數（含是否可修改）。", inputSchema: serviceOnly,
         execute: ({ serviceRef }) => record("get_startup_config", () => tools.getStartupConfig(serviceRef))() }),
       server_info: tool({
-        description: "查詢伺服器的其他資料（需要客戶已授權）：details（規格、節點、SFTP 連線資訊、連接埠）、backups、databases、schedules、schedule（需 schedule id）、allocations（連接埠）、subusers、activity（面板操作紀錄）、console（主控台最近輸出，已遮蔽個資）、eggs（目前的 Egg 與可切換的 Egg 清單）、install_status（安裝狀態與最近的安裝輸出；重新安裝、切換 Egg 或還原備份後用）、file_download_link（需 path）、backup_download_link（需 backup uuid）。",
+        description: "查詢伺服器的其他資料（需要客戶已授權）：details（規格、節點、SFTP 連線資訊、連接埠）、backups、databases、schedules、schedule（需 schedule id）、allocations（連接埠）、subusers、activity（面板操作紀錄）、console（主控台最近輸出，已遮蔽個資）、eggs（目前的 Egg 與可切換的 Egg 清單）、install_status（安裝狀態與最近的安裝輸出；重新安裝、切換 Egg 或還原備份後用）、panel_config（管理員層級設定：實際啟動指令、所有啟動變數含客戶不能改的、資源與功能上限如備份數、節點是否維護中、Egg 的啟動判斷字串與停止指令、安裝腳本）、file_download_link（需 path）、backup_download_link（需 backup uuid）。",
         inputSchema: jsonSchema<{ topic: typeof SERVER_TOPICS[number]; schedule?: string; path?: string; backup?: string; serviceRef?: string }>({
           type: "object", properties: {
             topic: { type: "string", enum: [...SERVER_TOPICS] },

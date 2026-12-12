@@ -295,6 +295,12 @@ export async function executeExtended(http: PanelHttp, server: GameServer, uuid:
         { startup: target.startup, environment, egg: target.id, image, skip_scripts: false }, "application");
       return { egg: target.name, nest: target.nest, image, note: "已切換 Egg；通常還要用 reinstall 執行新 Egg 的安裝腳本，下載對應的伺服器檔案" };
     }
+    case "update_startup_command":
+      return { ...await patchStartup(http, server, uuid, { startup: op.startup }), note: "下次啟動時生效" };
+    case "set_startup_environment":
+      return { ...await patchStartup(http, server, uuid, { environment: { [op.key]: op.value } }), note: "下次啟動時生效" };
+    case "set_skip_install_scripts":
+      return patchStartup(http, server, uuid, { skipScripts: op.skipScripts });
     case "fix_stuck_install": {
       const externalId = positiveId(server.serviceRef.slice("whmcs-service:".length));
       const mapping = attributes(await panelRequest(http, "GET", `api/application/servers/external/${externalId}`, undefined, "application"));
@@ -362,11 +368,82 @@ export async function switchableEggs(http: PanelHttp): Promise<SwitchableEgg[]> 
 }
 
 /** 這台伺服器在 Application API 的資料（核對 uuid 與 WHMCS 服務 ID，避免對到別台）。 */
-async function applicationServer(http: PanelHttp, server: GameServer, uuid: string): Promise<Record<string, unknown>> {
+async function applicationServer(http: PanelHttp, server: GameServer, uuid: string, include?: string): Promise<Record<string, unknown>> {
   const externalId = positiveId(server.serviceRef.slice("whmcs-service:".length));
-  const mapping = attributes(await panelRequest(http, "GET", `api/application/servers/external/${externalId}`, undefined, "application"));
+  const mapping = attributes(await panelRequest(http, "GET", `api/application/servers/external/${externalId}${include ? `?include=${include}` : ""}`, undefined, "application"));
   if (mapping.uuid !== uuid || positiveId(mapping.external_id) !== externalId) throw new ProviderReadError("policy");
   return mapping;
+}
+
+/** Egg 設定欄位：面板可能回字串（JSON）或物件，一律轉成字串。 */
+function configText(value: unknown, limit: number): string | null {
+  if (value === null || value === undefined) return null;
+  return text(typeof value === "string" ? value : JSON.stringify(value), limit);
+}
+
+/** 看起來是機密的變數名稱：值只標示已設定，不交給代理。 */
+const SECRET_NAME = /TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|LICENSE|PRIVATE/iu;
+
+function relationshipList(mapping: Record<string, unknown>, name: string): Record<string, unknown>[] {
+  const data = record(record(mapping.relationships)[name]).data;
+  return Array.isArray(data) ? data.map(attributes) : [];
+}
+
+/**
+ * 管理員層級的伺服器設定（Application API）：實際啟動指令、所有啟動變數（含客戶看不到或不能改的）、資源與功能上限、
+ * 節點狀態、Egg 的啟動判斷與停止指令、安裝腳本。給代理診斷用；機密變數只標示有沒有設定。
+ */
+export async function panelConfig(http: PanelHttp, server: GameServer, uuid: string): Promise<unknown> {
+  const mapping = await applicationServer(http, server, uuid, "variables,node,egg,allocations");
+  const container = record(mapping.container);
+  const environment = record(container.environment);
+  const variables = relationshipList(mapping, "variables").map(variable => {
+    const env = text(variable.env_variable, 128) ?? "";
+    const raw = variable.server_value ?? environment[env] ?? variable.default_value;
+    const value = typeof raw === "string" || typeof raw === "number" || typeof raw === "boolean" ? String(raw) : "";
+    return { env, name: text(variable.name, 191), value: SECRET_NAME.test(env) ? (value ? "（已設定，已隱藏）" : "（未設定）") : text(value, 512),
+      default: SECRET_NAME.test(env) ? undefined : text(variable.default_value, 512), rules: text(variable.rules, 300),
+      customerCanEdit: variable.user_editable === true, customerCanSee: variable.user_viewable === true };
+  });
+  const node = attributes(record(record(mapping.relationships).node));
+  const egg = attributes(record(record(mapping.relationships).egg));
+  const eggConfig = record(egg.config);
+  const script = record(egg.script);
+  const allocations = relationshipList(mapping, "allocations");
+  return {
+    status: typeof mapping.status === "string" ? mapping.status : "ready",
+    startupCommand: text(container.startup_command, 4096), image: text(container.image, 512),
+    skipInstallScripts: container.skip_scripts === true, installed: container.installed === 1,
+    variables,
+    limits: record(mapping.limits), featureLimits: record(mapping.feature_limits),
+    node: { name: text(node.name, 191), maintenance: node.maintenance_mode === true, alert: text(node.alert, 500) },
+    egg: { id: num(egg.id), name: text(egg.name, 191), defaultStartup: text(egg.startup, 4096),
+      startupDetection: configText(eggConfig.startup, 1000), stopCommand: configText(eggConfig.stop, 200), logs: configText(eggConfig.logs, 500),
+      installContainer: text(script.container, 300), installScript: typeof script.install === "string" ? script.install.slice(0, 4000) : null },
+    allocations: allocations.map(allocation => ({ ip: text(allocation.alias, 191) ?? text(allocation.ip, 64), port: num(allocation.port),
+      primary: num(allocation.id) === num(mapping.allocation), notes: text(allocation.notes, 191) }))
+  };
+}
+
+/** 用 Application API 改啟動設定：沒指定的欄位沿用目前的值（PATCH /startup 要一起送啟動指令、變數、Egg、映像與 skip_scripts）。 */
+async function patchStartup(http: PanelHttp, server: GameServer, uuid: string,
+  change: { startup?: string; environment?: Record<string, string>; skipScripts?: boolean }): Promise<Record<string, unknown>> {
+  const mapping = await applicationServer(http, server, uuid, "variables");
+  const container = record(mapping.container);
+  const known = new Set(relationshipList(mapping, "variables").map(variable => text(variable.env_variable, 128)));
+  for (const key of Object.keys(change.environment ?? {})) {
+    if (!known.has(key)) throw new ProviderReadError("http", 422, `這個 Egg 沒有 ${key} 這個啟動變數，請先用 server_info 的 panel_config 查詢`);
+  }
+  const current = Object.fromEntries(Object.entries(record(container.environment))
+    .map(([key, value]) => [key, typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : ""]));
+  const startup = change.startup ?? (typeof container.startup_command === "string" ? container.startup_command : "");
+  const image = typeof container.image === "string" ? container.image : "";
+  if (!startup || !image) throw new ProviderReadError("response");
+  await panelRequest(http, "PATCH", `api/application/servers/${positiveId(mapping.id)}/startup`, {
+    startup, environment: { ...current, ...change.environment }, egg: num(mapping.egg), image,
+    skip_scripts: change.skipScripts ?? container.skip_scripts === true
+  }, "application");
+  return { startup, ...(change.environment ? { environment: change.environment } : {}), ...(change.skipScripts === undefined ? {} : { skipScripts: change.skipScripts }) };
 }
 
 /** 目前的 Egg 與可切換的 Egg 清單（給代理決定 change_egg 的 egg）。 */

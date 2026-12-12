@@ -54,6 +54,9 @@ export const ACTIONS = {
   update_subuser: { label: "修改子使用者權限", params: "user（子使用者 uuid）、permissions" },
   delete_subuser: { label: "移除子使用者", params: "user（子使用者 uuid）" },
   change_egg: { label: "切換 Egg（遊戲類型或伺服器核心）", params: "egg（Egg id，用 server_info 的 eggs 查）、image（選填，Docker 映像）", destructive: true },
+  update_startup_command: { label: "修改啟動指令（管理員層級）", params: "startup（完整啟動指令，可用 {{變數}}；先用 server_info 的 panel_config 看目前的指令與 Egg 預設）", destructive: true },
+  set_startup_environment: { label: "設定啟動變數（管理員層級，含客戶不能改的變數）", params: "key（變數名稱，例如 SERVER_JARFILE）、value" },
+  set_skip_install_scripts: { label: "設定是否跳過安裝腳本", params: "skipScripts（true／false）" },
   accept_order: { label: "審核（接受）訂單並開通", params: "orderId（訂單 ID，取自 account_info 的 orders）", staff: true }
 } as const satisfies Record<string, ActionSpec>;
 
