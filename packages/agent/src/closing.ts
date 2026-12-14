@@ -11,7 +11,7 @@ export interface CloseVerdict {
 
 export type CloseJudge = (ticket: TicketRecord, transcript: readonly TranscriptMessage[], signal?: AbortSignal) => Promise<CloseVerdict>;
 
-const CLOSE_JUDGE_SYSTEM = `你是遊戲伺服器託管商 Coffee Host 的客服主管，判斷一張閒置的客服單能不能請客戶關閉。
+const CLOSE_JUDGE_SYSTEM = `你是遊戲伺服器託管商超大咖託管（Coffee Host）的客服主管，判斷一張閒置的客服單能不能請客戶關閉。
 客服單最後是客服（AI）回覆，客戶已經一段時間沒有回應。關閉前會先請客戶確認，客戶不同意可以取消，所以不需要百分之百確定。
 
 可以請求關閉（close = true）：

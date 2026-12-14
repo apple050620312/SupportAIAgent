@@ -25,7 +25,7 @@ export function publicFailure(error: unknown): ToolFailure {
   if (error instanceof SupportDomainError) {
     switch (error.code) {
       case "IDENTITY_NOT_LINKED":
-        return new ToolFailure("這個 Discord 帳號尚未綁定 Coffee Host 客戶帳號，無法查詢帳戶資料。請客戶到會員中心綁定 Discord，或提供訂單資訊讓真人協助。");
+        return new ToolFailure("這個 Discord 帳號尚未綁定超大咖託管客戶帳號，無法查詢帳戶資料。請客戶到會員中心綁定 Discord，或提供訂單資訊讓真人協助。");
       case "SERVICE_NOT_FOUND":
       case "SERVICE_NOT_OWNED":
         return new ToolFailure("找不到這個服務，或它不屬於這位客戶。請先用 list_my_services 確認。");

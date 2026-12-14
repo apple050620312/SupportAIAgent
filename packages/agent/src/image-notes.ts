@@ -15,7 +15,7 @@ import { plainText, scrubPersonalData, scrubSecrets } from "./learning.js";
 
 const MAX_NOTE_CHARS = 800;
 
-const NOTE_BASE = `你是 Coffee Host（遊戲伺服器、VPS、網頁主機託管商）客服系統的看圖助手。
+const NOTE_BASE = `你是超大咖託管（Coffee Host，遊戲伺服器、VPS、網頁主機託管商）客服系統的看圖助手。
 客戶或客服在客服單附了一張圖片，請用繁體中文寫成文字說明，讓看不到圖的客服 AI 也能照樣處理。
 
 要寫：

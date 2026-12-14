@@ -66,8 +66,8 @@ export async function collectTicketGreeting(lookups: TicketGreetingLookups,
 /** 以查到的基本資料組成繁體中文問候摘要；不含原始 ID 與內部欄位名稱。 */
 export function buildTicketGreeting(context: TicketGreetingContext): string {
   const lines = [context.displayName
-    ? `你好，${context.displayName}，我是 Coffee Host 的客服 AI，先幫你查好基本資料。`
-    : "你好，我是 Coffee Host 的客服 AI，先幫你查好基本資料。"];
+    ? `你好，${context.displayName}，我是超大咖託管的客服 AI，先幫你查好基本資料。`
+    : "你好，我是超大咖託管的客服 AI，先幫你查好基本資料。"];
   if (!context.linked) {
     lines.push("尚未綁定商店帳號，查不到名下伺服器與帳單資料。");
     return lines.join("\n");

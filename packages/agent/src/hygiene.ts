@@ -54,7 +54,7 @@ const VERDICT_SCHEMA = jsonSchema<KnowledgeVerdict>({
   additionalProperties: false
 });
 
-const JUDGE_SYSTEM = `你負責整理遊戲伺服器託管商 Coffee Host 的 AI 客服知識庫。比較兩筆知識是否講同一件事。
+const JUDGE_SYSTEM = `你負責整理遊戲伺服器託管商超大咖託管（Coffee Host）的 AI 客服知識庫。比較兩筆知識是否講同一件事。
 - duplicate：同一個問題或規定，內容一致（措辭不同也算），而且較新的那筆已經包含較舊那筆所有有用的資訊。較舊的有額外的步驟、條件或細節時，不算 duplicate，選 distinct。
 - conflict：同一個問題或規定，但結論、價格、步驟或規定互相矛盾，不能同時成立。
 - distinct：情況不同（例如不同遊戲、不同方案、不同錯誤），或可以互相補充、並存。

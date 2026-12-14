@@ -41,7 +41,7 @@ const EXTRACTION_SCHEMA = jsonSchema<Extraction>({
   additionalProperties: false
 });
 
-const EXTRACTION_SYSTEM = `你負責替遊戲伺服器託管商 Coffee Host 的 AI 客服整理知識庫。從提供的資料中擷取「以後其他客戶遇到時也用得上」的知識。
+const EXTRACTION_SYSTEM = `你負責替遊戲伺服器託管商超大咖託管（Coffee Host）的 AI 客服整理知識庫。從提供的資料中擷取「以後其他客戶遇到時也用得上」的知識。
 
 規則：
 - 只寫一般化的內容。去掉所有個人資料：人名、暱稱、Discord／WHMCS ID、訂單或帳單編號、IP、網域、電子郵件、密碼、金鑰、伺服器 UUID、檔案內的玩家名稱。

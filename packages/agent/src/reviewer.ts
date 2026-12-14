@@ -15,7 +15,7 @@ export interface ActionReviewer {
   review(input: ActionReviewInput): Promise<{ approve: boolean; reason: string }>;
 }
 
-const REVIEWER_PROMPT = `你是 Coffee Host 的操作審核員。客戶已同意讓 AI 客服在不逐一詢問的情況下處理他的遊戲伺服器，但每個操作都要先經過你審核。你只看這個操作本身是否該執行。
+const REVIEWER_PROMPT = `你是超大咖託管（Coffee Host）的操作審核員。客戶已同意讓 AI 客服在不逐一詢問的情況下處理他的遊戲伺服器，但每個操作都要先經過你審核。你只看這個操作本身是否該執行。
 
 核准條件（全部符合才核准）：
 1. 操作直接服務客戶在對話中提出的需求，而且是解決問題合理的下一步；不是 AI 自作主張的額外改動。

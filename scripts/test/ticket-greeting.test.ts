@@ -21,7 +21,7 @@ describe("ticket greeting summary", () => {
   it("以查到的伺服器狀態與未付帳單組成問候，不重複列出已有伺服器的服務", async () => {
     const text = await fetchTicketGreeting(lookups, "test_customer");
     expect(text).toBe([
-      "你好，test_customer，我是 Coffee Host 的客服 AI，先幫你查好基本資料。",
+      "你好，test_customer，我是超大咖託管的客服 AI，先幫你查好基本資料。",
       "伺服器：",
       "• Test server — 運行中",
       "• Other server — 已離線",
@@ -37,7 +37,7 @@ describe("ticket greeting summary", () => {
     const text = buildTicketGreeting({ linked: true, services: [], servers: [],
       invoice: { status: "paid", amountMinor: 2000, currency: "TWD" } });
     expect(text).toBe([
-      "你好，我是 Coffee Host 的客服 AI，先幫你查好基本資料。",
+      "你好，我是超大咖託管的客服 AI，先幫你查好基本資料。",
       "名下目前沒有伺服器或託管服務。",
       "帳單：最近一張帳單已繳清（NT$20）。"
     ].join("\n"));
@@ -59,7 +59,7 @@ describe("ticket greeting summary", () => {
     });
     expect(context.linked).toBe(false);
     expect(buildTicketGreeting(context)).toBe(
-      "你好，我是 Coffee Host 的客服 AI，先幫你查好基本資料。\n尚未綁定商店帳號，查不到名下伺服器與帳單資料。");
+      "你好，我是超大咖託管的客服 AI，先幫你查好基本資料。\n尚未綁定商店帳號，查不到名下伺服器與帳單資料。");
   });
 
   it("身分查詢失敗但其他查詢成功時，不誤報為未綁定", async () => {
@@ -71,6 +71,6 @@ describe("ticket greeting summary", () => {
   it("已綁定但全部查詢失敗時，只留一行暫時查不到的說明", () => {
     const text = buildTicketGreeting({ linked: true, invoice: "unavailable" });
     expect(text).toBe(
-      "你好，我是 Coffee Host 的客服 AI，先幫你查好基本資料。\n基本資料暫時查不到，稍後由客服協助確認。");
+      "你好，我是超大咖託管的客服 AI，先幫你查好基本資料。\n基本資料暫時查不到，稍後由客服協助確認。");
   });
 });
