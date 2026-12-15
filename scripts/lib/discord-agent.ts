@@ -1,11 +1,12 @@
 import {
-  ButtonStyle, ChannelType, ComponentType, Events, LabelBuilder, ModalBuilder, PermissionFlagsBits, SectionBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle,
+  ButtonStyle, ChannelType, ComponentType, Events, LabelBuilder, MessageFlags, ModalBuilder, PermissionFlagsBits, SectionBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle,
   type ButtonInteraction, type ChatInputCommandInteraction, type Client, type Guild, type GuildMember, type Interaction, type Message, type ModalSubmitInteraction,
   type PartialMessage, type TextChannel, type ThreadChannel
 } from "discord.js";
 import { actionLabel, isAllowedImageUrl, permissionLabel, type StaffChannel, type TicketCoordinator, type TicketDelivery } from "@support-ai-agent/agent";
 import { PERMISSION_MODES, type ActionRecord, type AgentStore, type DeliveryMode, type KnowledgeEntry, type OrderReviewRecord, type PermissionMode, type RelayRecord, type StaffNoticeKind, type TicketRecord } from "@support-ai-agent/store";
 import type { OrderButtonActions, OrderNotifier } from "./order-review.js";
+import { isProgressMessage, ProgressBoard } from "./tool-progress.js";
 import {
   ACCENT, AI_COMMAND, EPHEMERAL_V2, KNOWLEDGE_SOURCES, V2, button, cards, contentChunks, messageText, quote, row, settle, type ComponentJson
 } from "./discord-ui.js";
@@ -344,6 +345,21 @@ export class DiscordAgentAdapter {
       // 結單透過開單機器人（Coffee-Host/ticket 的 events/aiTicketBridge.js）：送出指令訊息，由它貼出請求或關閉，並刪除指令訊息。
       requestClose: async (ticket, reason) => { await this.#ticketBotCommand(ticket, "close-request", reason); },
       forceClose: async (ticket, reason) => { await this.#ticketBotCommand(ticket, "close", reason); },
+      // 工具進度：-# 小字，連續呼叫編輯在同一則（正式模式在客服單，測試模式在審閱討論串）。
+      // 客戶刪掉這輪回應的訊息時，進度訊息也跟著刪（同回覆的 reply_links）。
+      toolProgress: (ticket, sources) => {
+        const target = ticket.mode === "live" ? this.#textChannel(ticket.channelId) : this.#previewThread(ticket);
+        const board = new ProgressBoard({
+          send: async content => {
+            const sent = await (await target).send({ content, allowedMentions: noMentions, flags: MessageFlags.SuppressEmbeds });
+            if (ticket.mode === "live") this.store.linkReplies(ticket.channelId, [sent.id], sources);
+            return sent.id;
+          },
+          edit: async (id, content) => { await (await target).messages.edit(id, { content, allowedMentions: noMentions }); },
+          remove: async id => { await (await target).messages.delete(id); }
+        });
+        return { push: event => board.push(event), finish: discard => board.finish(discard) };
+      },
       closeRequestOpen: async (ticket, since) => {
         const channel = await this.#textChannel(ticket.channelId);
         const recent = await channel.messages.fetch({ limit: 100 });
@@ -782,7 +798,8 @@ export class DiscordAgentAdapter {
         const attached = imageUrls(message);
         if (message.webhookId || (!text.trim() && !attached.length)) continue;
         let role: "customer" | "staff" | "agent" | null = null;
-        if (message.author.id === this.client.user?.id) role = "agent";
+        // 工具進度（只有 -# 小字）不是回覆內容，不放進逐字稿。
+        if (message.author.id === this.client.user?.id) { if (isProgressMessage(text)) continue; role = "agent"; }
         else if (message.author.bot) continue;
         else if (message.author.id === ticket.customerId) role = "customer";
         else {

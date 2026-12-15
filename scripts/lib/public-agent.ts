@@ -1,4 +1,4 @@
-import { ChannelType, Events, type Client, type Message, type TextChannel } from "discord.js";
+import { ChannelType, Events, MessageFlags, type Client, type Message, type TextChannel } from "discord.js";
 import type { LanguageModel } from "ai";
 import { SupportAgent, createGroundingChecker, discordImageLoader, type KnowledgeRetriever, type Learner, type ImageDescriber } from "@support-ai-agent/agent";
 import { isCanonicalDiscordSnowflake } from "@support-ai-agent/contracts";
@@ -6,6 +6,7 @@ import type { AgentStore, TicketRecord, TranscriptMessage } from "@support-ai-ag
 import type { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
 import { imageUrls, type DiscordAgentAdapter } from "./discord-agent.js";
 import { contentChunks, messageText } from "./discord-ui.js";
+import { ProgressBoard } from "./tool-progress.js";
 
 const HOSTING_TERMS = /伺服器|面板|帳單|付款|續費|續約|退款|SFTP|模組|插件|外掛|連線|連不上|錯誤|版本|備份|還原|重啟|開服|延遲|掉線|崩潰|當機|白名單|客服|開單|綁定|帳號|登入|密碼|網域|DNS|IP|端口|port|檔案|上傳|安裝|設定|資料庫|方案|升級|折扣|優惠|server|panel|invoice|billing|sftp|mod|plugin|connect|error|version|backup|restart|lag|crash|ticket|account|domain|upload|install|refund/iu;
 const QUESTION = /[?？]|怎麼|如何|請問|為什麼|怎樣|能不能|是否|可不可以/u;
@@ -91,13 +92,27 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
         categoryId: null, categoryLabel: `公開頻道 #${(message.channel as TextChannel).name}`, state: "AI_ACTIVE", revision: 0, mode: "live",
         serviceRef: null, serviceLabel: null, reviewThreadId: null, permissionMode: null, closeRequestedAt: null, closeReminders: 0, closeRemindedAt: null, createdAt: Date.now(), updatedAt: Date.now() };
       const serverChannels = deps.adapter.channelDirectory();
+      // 工具進度：-# 小字，回覆提問者，連續呼叫編輯在同一則；提問者刪掉提問時一起刪。
+      const progressChannel = message.channel as TextChannel;
+      const board = new ProgressBoard({
+        send: async content => {
+          const sent = await message.reply({ content, allowedMentions: { parse: [], repliedUser: false }, flags: MessageFlags.SuppressEmbeds });
+          deps.store.linkReplies(`public:${message.channelId}`, [sent.id], [message.id]);
+          return sent.id;
+        },
+        edit: async (id, content) => { await progressChannel.messages.edit(id, { content, allowedMentions: { parse: [] } }); },
+        remove: async id => { await progressChannel.messages.delete(id); }
+      });
       const result = await agent.run({ ticket, transcript: await transcriptFor(message), tools: null, knowledge: deps.knowledge,
         ...(serverChannels ? { serverChannels } : {}),
-        channelGuidance: PUBLIC_GUIDANCE });
+        onToolProgress: event => board.push(event),
+        channelGuidance: PUBLIC_GUIDANCE }).catch(async (error: unknown) => { await board.finish(true).catch(() => undefined); throw error; });
       const decision = result.decision;
       // 思考期間客服已經回覆：不搶話。
       const after = await message.channel.messages.fetch({ limit: 10, after: message.id }).catch(() => null);
-      for (const later of after?.values() ?? []) if (!later.author.bot && await deps.adapter.isStaff(later.author.id)) return;
+      for (const later of after?.values() ?? []) {
+        if (!later.author.bot && await deps.adapter.isStaff(later.author.id)) { await board.finish(true).catch(() => undefined); return; }
+      }
       let text: string | null = null;
       if (decision.type === "reply") text = /^NO_REPLY\b/u.test(decision.text.trim()) ? null : decision.text;
       else if (decision.type === "ask_staff") {
@@ -108,7 +123,8 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
         const managementId = await deps.adapter.staffChannel().askStaff(pseudo, relay).catch(() => undefined);
         if (managementId) deps.store.setRelayMessage(relay.id, managementId);
       }
-      if (!text) return;
+      if (!text) { await board.finish(true).catch(() => undefined); return; }
+      await board.finish().catch(() => undefined);
       // 一般訊息內文才有連結預覽；公開頻道的提及只顯示不通知。
       const [first, ...rest] = contentChunks(text.slice(0, 3_900));
       // 回覆提問者並通知他（reply mention）；內文裡的其他提及只顯示不通知。

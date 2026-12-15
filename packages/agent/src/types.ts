@@ -80,6 +80,14 @@ export interface AgentTurnResult {
   readonly rewrites: number;
 }
 
+/** 工具呼叫進度（讓客戶看到 AI 正在查什麼）。同一次呼叫先 running，結束時 ok 或 failed。 */
+export interface ToolProgressEvent {
+  readonly id: string;
+  readonly name: string;
+  readonly args: Readonly<Record<string, unknown>>;
+  readonly status: "running" | "ok" | "failed";
+}
+
 export interface AgentTurnInput {
   readonly ticket: TicketRecord;
   readonly transcript: readonly TranscriptMessage[];
@@ -101,5 +109,7 @@ export interface AgentTurnInput {
   readonly pendingActions?: readonly PendingActionView[];
   /** 送出操作請求前檢查參數；有問題時回傳說明，代理可以修正後再送。 */
   readonly validateAction?: (kind: string, params: Readonly<Record<string, string>>) => string | null;
+  /** 每次工具呼叫開始與結束時通知（顯示進度用；拋錯不影響代理）。 */
+  readonly onToolProgress?: (event: ToolProgressEvent) => void;
   readonly signal?: AbortSignal;
 }

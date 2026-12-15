@@ -259,6 +259,24 @@ export class SupportAgent {
         })
       } : {})
     };
+    // 進度通知：包住每個工具的 execute，開始與結束各通知一次（是否顯示由呼叫端決定）。
+    if (input.onToolProgress) {
+      const notify = input.onToolProgress;
+      let seq = 0;
+      for (const [name, entry] of Object.entries(tools)) {
+        const original = entry.execute;
+        if (!original) continue;
+        entry.execute = async (args: unknown, options: Parameters<typeof original>[1]) => {
+          const id = `${name}#${++seq}`;
+          const shown = args && typeof args === "object" ? args as Record<string, unknown> : {};
+          try { notify({ id, name, args: shown, status: "running" }); } catch { /* 顯示失敗不影響代理 */ }
+          const result: unknown = await original(args, options);
+          const failed = !!result && typeof result === "object" && "error" in result;
+          try { notify({ id, name, args: shown, status: failed ? "failed" : "ok" }); } catch { /* 顯示失敗不影響代理 */ }
+          return result;
+        };
+      }
+    }
     const agent = new ToolLoopAgent({
       model: this.options.model,
       instructions: SYSTEM_PROMPT,

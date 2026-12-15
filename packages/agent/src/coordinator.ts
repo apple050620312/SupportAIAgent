@@ -3,7 +3,7 @@ import { actionLabel, actionSpec, isStaffAction } from "./actions.js";
 import type { SupportAgent } from "./agent.js";
 import type { CloseJudge } from "./closing.js";
 import type { ActionReviewer } from "./reviewer.js";
-import type { AgentDecision, CustomerTools, KnowledgeRetriever, PendingActionView } from "./types.js";
+import type { AgentDecision, CustomerTools, KnowledgeRetriever, PendingActionView, ToolProgressEvent } from "./types.js";
 
 /** 把代理要說的話送到客戶面前（正式模式）或審閱討論串（測試模式）。 */
 export interface TicketDelivery {
@@ -23,6 +23,11 @@ export interface TicketDelivery {
   forceClose?(ticket: TicketRecord, reason: string): Promise<void>;
   /** 開單機器人的請求關閉訊息是否還在（客戶按「取消」會刪除它）。無法判斷時視為還在。 */
   closeRequestOpen?(ticket: TicketRecord, since: number): Promise<boolean>;
+  /**
+   * 這輪的工具進度訊息（-# 小字，連續呼叫編輯在同一則）。sources 同 sendToCustomer：客戶刪掉那些訊息時進度也跟著刪。
+   * 回傳 push 接收進度、finish 在這輪結束時呼叫。
+   */
+  toolProgress?(ticket: TicketRecord, sources: readonly string[]): { push(event: ToolProgressEvent): void; finish(discard?: boolean): Promise<void> };
 }
 
 /** 內部管理頻道。 */
@@ -733,9 +738,11 @@ export class TicketCoordinator {
     try { account = await this.deps.tools(ticket); }
     catch { account = { tools: null, unavailableReason: "帳戶系統暫時無法連線" }; }
     const startedAt = Date.now();
+    const progress = this.deps.delivery.toolProgress?.(ticket, replySources(transcript));
     let result;
     try {
       result = await this.deps.agent.run({
+        ...(progress ? { onToolProgress: (event: ToolProgressEvent) => progress.push(event) } : {}),
         ticket, transcript, tools: account.tools, knowledge: this.deps.knowledge,
         ...(this.deps.serverChannels?.() ? { serverChannels: this.deps.serverChannels()! } : {}),
         ...(extra.staffAnswer ? { staffAnswer: extra.staffAnswer } : {}),
@@ -746,6 +753,7 @@ export class TicketCoordinator {
         ...(this.deps.validateAction ? { validateAction: this.deps.validateAction } : {})
       });
     } catch (error) {
+      await progress?.finish().catch(() => undefined);
       this.#log({ event: "agent_failed", channelId, error: error instanceof Error ? error.message : String(error) });
       const latest = transcript.filter(message => message.role === "customer").at(-1)?.content ?? "";
       await this.#apply(ticket, { type: "ask_staff", customerNotice: FALLBACK_NOTICE,
@@ -753,6 +761,10 @@ export class TicketCoordinator {
       return null;
     }
     const current = this.deps.store.getTicket(channelId);
+    const changed = !current || current.revision !== ticket.revision;
+    // 這輪不會有訊息給客戶（結果作廢，或客戶只回「好的」而 AI 不回覆）：進度訊息也刪掉，避免留下沒有下文的進度。
+    const silent = result.decision.type === "reply" && /^NO_REPLY\b/u.test(result.decision.text.trim()) && !result.decision.resolved;
+    await progress?.finish(changed || silent).catch(() => undefined);
     // 代理思考期間被真人接手或關閉：丟棄這次結果。
     if (!current || current.revision !== ticket.revision) {
       this.#log({ event: "turn_discarded", channelId, reason: "ticket_changed" });
