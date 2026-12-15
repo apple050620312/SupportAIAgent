@@ -100,8 +100,8 @@ export class OrderReviewService {
       else if (!this.#autoModules.has(item.module)) problems.push({ issue: "product", reason: `${label} 需要人工開通（${item.module || "沒有開通模組"}）` });
     }
     if (!context.items.length) problems.push({ issue: "product", reason: "訂單沒有任何項目" });
-    // 帳戶狀態。
-    if (context.client.status !== "Active") problems.push({ issue: "account", reason: `客戶帳戶狀態是 ${context.client.status ?? "未知"}` });
+    // 帳戶狀態：WHMCS 會把沒有啟用中服務的客戶自動改成 Inactive，第一次下單的新客戶也是，所以 Inactive 可以審。
+    if (context.client.status !== "Active" && context.client.status !== "Inactive") problems.push({ issue: "account", reason: `客戶帳戶狀態是 ${context.client.status ?? "未知"}` });
     // 帳號資料完整性。
     const missing = REQUIRED_ADDRESS.filter(([key]) => !context.client[key]).map(([, label]) => label);
     if (!context.client.hasPhone) missing.push("電話");
