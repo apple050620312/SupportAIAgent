@@ -64,6 +64,8 @@ function money(value: unknown): number {
 export class WhmcsOrderDesk {
   readonly #api: WhmcsReadApi;
   #products: { at: number; byName: Map<string, { productId: string | null; module: string | null }> } | null = null;
+  /** 最近 200 筆訂單（同 IP 檢查用），同一輪巡查共用，快取 5 分鐘。 */
+  #recent: { at: number; orders: Record<string, unknown>[] } | null = null;
 
   constructor(config: WhmcsAdapterConfig, fetchImpl: typeof fetch = fetch, private readonly now: () => number = Date.now) {
     this.#api = new WhmcsReadApi(config, fetchImpl);
@@ -153,7 +155,10 @@ export class WhmcsOrderDesk {
     const ip = text(order.ipaddress);
     let sameIpOtherClients = 0;
     if (ip) {
-      const recent = rows(await this.#api.read("GetOrders", { limitstart: "0", limitnum: String(RECENT_ORDERS) }, BIG), "orders", "order");
+      if (!this.#recent || this.now() - this.#recent.at >= 5 * 60_000) {
+        this.#recent = { at: this.now(), orders: rows(await this.#api.read("GetOrders", { limitstart: "0", limitnum: String(RECENT_ORDERS) }, BIG), "orders", "order") };
+      }
+      const recent = this.#recent.orders;
       sameIpOtherClients = new Set(recent.filter(item => text(item.ipaddress) === ip && text(item.userid) !== summary.clientId).map(item => text(item.userid))).size;
     }
     const profile = {
