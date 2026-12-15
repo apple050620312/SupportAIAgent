@@ -108,16 +108,22 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   // 補查離線期間被刪掉的訊息（背景執行，不擋啟動）。
   void cleanup?.reconcile().then(result => log({ event: "reply_cleanup_reconciled", ...result }))
     .catch(error => log({ event: "reply_cleanup_failed", error: error instanceof Error ? error.message : String(error) }));
-  // 每分鐘檢查太久沒人回答的提問，提醒管理頻道。
-  const reminder = setInterval(() => {
+  // 每分鐘檢查太久沒人回答的提問，提醒管理頻道。啟動時先跑一次，不等第一個週期。
+  const remind = () => {
     coordinator.remindStaleQuestions().catch(error => log({ event: "remind_failed", error: error instanceof Error ? error.message : String(error) }));
     coordinator.resumeIdleHuman().catch(error => log({ event: "human_idle_failed", error: error instanceof Error ? error.message : String(error) }));
-  }, 60_000);
+  };
+  remind();
+  const reminder = setInterval(remind, 60_000);
   reminder.unref();
-  // 每 10 分鐘巡查閒置與等待關閉的客服單（請求關閉、每天提醒、3 天沒回應直接關閉）。
-  const closer = setInterval(() => {
-    coordinator.sweepClosable().catch(error => log({ event: "close_sweep_failed", error: error instanceof Error ? error.message : String(error) }));
-  }, 10 * 60_000);
+  // 每 10 分鐘巡查閒置與等待關閉的客服單（請求關閉、每天提醒、3 天沒回應直接關閉）；啟動時先巡查一次。
+  const sweep = (startup = false) => {
+    const started = Date.now();
+    coordinator.sweepClosable().then(() => { if (startup) log({ event: "close_sweep_done", startup, ms: Date.now() - started }); })
+      .catch(error => log({ event: "close_sweep_failed", error: error instanceof Error ? error.message : String(error) }));
+  };
+  sweep(true);
+  const closer = setInterval(() => sweep(), 10 * 60_000);
   closer.unref();
   const publicAgent = await attachPublicAgent(client, env, { store, model, groundingModel, knowledge, support, adapter, log, learner, describer, docPages })
     .catch(error => { log({ event: "public_agent_failed", error: error instanceof Error ? error.message : String(error) }); return undefined; });

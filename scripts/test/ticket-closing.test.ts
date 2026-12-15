@@ -22,7 +22,9 @@ function harness(options: { mode?: "test" | "live"; decisions?: AgentDecision[];
     forceClose: (_ticket, reason) => { forced.push(reason); return Promise.resolve(); },
     closeRequestOpen: () => Promise.resolve(options.requestOpen ?? true)
   };
-  const staff: StaffChannel = { askStaff: () => Promise.resolve("m"), requestApproval: () => Promise.resolve() };
+  const followUps: string[] = [];
+  const staff: StaffChannel = { askStaff: () => Promise.resolve("m"), requestApproval: () => Promise.resolve(),
+    followUpNeeded: (_ticket, hours, reason) => { followUps.push(`${hours}:${reason}`); return Promise.resolve(); } };
   const decisions = [...(options.decisions ?? [])];
   const next = (): AgentDecision => decisions.shift() ?? { type: "reply", text: "已處理好了。", resolved: false };
   const coordinator = new TicketCoordinator({
@@ -38,7 +40,7 @@ function harness(options: { mode?: "test" | "live"; decisions?: AgentDecision[];
     coordinator.customerMessage({ channelId: "c1", messageId: `m${++n}`, authorId: "cust", content, createdAt: clock.value });
     await coordinator.idle();
   };
-  return { store, coordinator, clock, sent, replies, previews, requests, forced, say };
+  return { store, coordinator, clock, sent, replies, previews, requests, forced, followUps, say };
 }
 
 describe("AI 結單", () => {
@@ -234,5 +236,69 @@ describe("回覆並通知客戶（reply mention）", () => {
     } finally { vi.useRealTimers(); }
     await h.say("問題三");
     expect(h.replies.at(-1)).toMatchObject({ ping: true });
+  });
+});
+
+describe("結單缺口（2026-12-15）", () => {
+  const HOUR = 60 * 60_000;
+
+  it("真人接手的客服單：客服最後回覆後閒置 24 小時才判斷，客服再發言就取消關閉請求", async () => {
+    const contexts: unknown[] = [];
+    const h = harness({ judge: (_t, _m, _s, context) => { contexts.push(context); return Promise.resolve({ close: true, reason: "已說明" }); } });
+    await h.say("怎麼加購？");
+    h.coordinator.staffMessage({ channelId: "c1", messageId: "s1", authorId: "staff", content: "請重新開售後單", createdAt: h.clock.value });
+    h.clock.value += 13 * HOUR;
+    await h.coordinator.sweepClosable(h.clock.value);
+    expect(contexts).toHaveLength(0);
+    h.clock.value += 12 * HOUR;
+    await h.coordinator.sweepClosable(h.clock.value);
+    expect(contexts).toEqual([expect.objectContaining({ humanHandled: true })]);
+    expect(h.requests).toEqual(["已說明"]);
+    expect(h.store.getTicket("c1")?.state).toBe("HUMAN");
+    h.coordinator.staffMessage({ channelId: "c1", messageId: "s2", authorId: "staff", content: "還有問題嗎", createdAt: h.clock.value });
+    expect(h.store.getTicket("c1")?.closeRequestedAt).toBeNull();
+  });
+
+  it("客戶一直沒回應：閒置時判斷一次、超過 48 小時再判斷一次，結果記在事件", async () => {
+    const hours: number[] = [];
+    const h = harness({ judge: (_t, _m, _s, context) => { hours.push(context!.idleHours); return Promise.resolve({ close: hours.length > 1, reason: "超過兩天沒有收到回覆" }); } });
+    await h.say("連不上");
+    h.clock.value += 13 * HOUR;
+    await h.coordinator.sweepClosable(h.clock.value);
+    h.clock.value += 20 * HOUR;
+    await h.coordinator.sweepClosable(h.clock.value);
+    expect(hours).toHaveLength(1);
+    h.clock.value += 16 * HOUR;
+    await h.coordinator.sweepClosable(h.clock.value);
+    await h.coordinator.sweepClosable(h.clock.value);
+    expect(hours).toHaveLength(2);
+    expect(hours[1]).toBeGreaterThanOrEqual(48);
+    expect(h.requests).toEqual(["超過兩天沒有收到回覆"]);
+    expect(h.store.eventsFor("c1").filter(event => event.type === "close_judged").map(event => event.data?.stage)).toEqual(["idle", "silent"]);
+  });
+
+  it("客戶最後只回好的、AI 不回覆時，也會進結單判斷", async () => {
+    let calls = 0;
+    const h = harness({ decisions: [{ type: "reply", text: "先買方案再開售後單。", resolved: false }, { type: "reply", text: "NO_REPLY", resolved: false }],
+      judge: () => { calls++; return Promise.resolve({ close: true, reason: "已說明購買方式" }); } });
+    await h.say("要怎麼買？");
+    await h.say("okk");
+    h.clock.value += 13 * HOUR;
+    await h.coordinator.sweepClosable(h.clock.value);
+    expect(calls).toBe(1);
+    expect(h.requests).toEqual(["已說明購買方式"]);
+  });
+
+  it("答應會再回覆卻閒置超過 24 小時，提醒客服跟進一次", async () => {
+    const h = harness({ judge: () => Promise.resolve({ close: false, reason: "等上游回覆維護狀態", followUp: true }) });
+    await h.say("VPS 什麼時候好？");
+    h.clock.value += 13 * HOUR;
+    await h.coordinator.sweepClosable(h.clock.value);
+    expect(h.followUps).toEqual([]);
+    h.clock.value += 12 * HOUR;
+    await h.coordinator.sweepClosable(h.clock.value);
+    await h.coordinator.sweepClosable(h.clock.value + HOUR);
+    expect(h.followUps).toEqual(["25:等上游回覆維護狀態"]);
+    expect(h.requests).toEqual([]);
   });
 });

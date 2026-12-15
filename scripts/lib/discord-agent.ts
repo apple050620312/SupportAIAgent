@@ -428,6 +428,11 @@ export class DiscordAgentAdapter {
         await this.#post("relayLog", { accent: ACCENT.info, header: `🔄 **客戶等了 ${waitedMinutes} 分鐘沒有客服回覆，AI 已接回處理**${where(ticket, "")}`,
           note: "要繼續親自處理就直接在客服單發言，AI 會再次停手。" });
       },
+      followUpNeeded: async (ticket, idleHours, reason) => {
+        await this.#post("ask", { accent: ACCENT.handoff, header: `⏰ **答應客戶會再回覆，但已經 ${idleHours} 小時沒有進度**${where(ticket, "")}`,
+          body: reason ? `**目前狀況：**${reason.slice(0, 300)}` : "",
+          note: "請到客服單跟進客戶（在客服單發言 AI 會停手，處理完可用 /ai 交還給ai）。" });
+      },
       actionFinished: async (ticket, action, who) => {
         const params = Object.entries(action.params).map(([key, value]) => `${key}: ${String(value).slice(0, 300)}`).join("\n");
         const outcome = action.status === "executed" ? "✅ 已執行" : action.status === "failed" ? "❌ 執行失敗" : "🧪 測試模式模擬";

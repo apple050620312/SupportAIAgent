@@ -151,7 +151,8 @@ export interface FeedbackRecord {
 export type AgentEventType =
   | "ticket_opened" | "turn" | "reply" | "ask_staff" | "staff_answered" | "handoff" | "human_takeover" | "returned_to_ai" | "reply_corrected"
   | "action_requested" | "action_executed" | "action_rejected" | "action_reviewed" | "permission_set" | "ticket_closed" | "learned" | "knowledge_revoked" | "knowledge_approved" | "knowledge_rejected" | "error"
-  | "close_requested" | "close_request_cancelled" | "close_forced" | "ticket_reopened" | "reply_skipped" | "reply_deleted";
+  | "close_requested" | "close_request_cancelled" | "close_forced" | "ticket_reopened" | "reply_skipped" | "reply_deleted"
+  | "close_judged" | "follow_up_reminded";
 
 /** 客服單代理每輪呼叫工具的統計（來自 turn 事件）。 */
 export interface ToolUsage {

@@ -39,6 +39,8 @@ export interface StaffChannel {
   actionFinished?(ticket: TicketRecord, action: ActionRecord, who: string): Promise<void>;
   /** 真人接手後客戶等太久沒人回，AI 自動接回：通知客服。 */
   autoReturned?(ticket: TicketRecord, waitedMinutes: number): Promise<void>;
+  /** 公司答應客戶會再回覆，但已經很久沒有進度（也沒有等待中的問真人）：提醒客服跟進。 */
+  followUpNeeded?(ticket: TicketRecord, idleHours: number, reason: string): Promise<void>;
 }
 
 /** 提醒時間點（從提問起算的分鐘數）；超過最後一個後依最後間隔重複，最多提醒 MAX_REMINDERS 次。 */
@@ -113,6 +115,15 @@ function normalizeQuote(text: string): string { return text.replace(/[\s\p{P}\p{
 const FALLBACK_NOTICE = "我這邊處理時遇到一點狀況，已經請同事接手，會盡快回覆你。";
 /** 結單預設時間：AI 最後回覆後閒置 12 小時判斷；請求關閉後每天提醒，3 天沒回應直接關閉（擁有者 2026-12-10 指定）。 */
 const CLOSE_DEFAULTS = { idleMs: 12 * 60 * 60_000, remindMs: 24 * 60 * 60_000, closeAfterMs: 3 * 24 * 60 * 60_000 } as const;
+/**
+ * 2026-12-15 擁有者決定：真人接手的客服單在客服最後回覆後閒置 24 小時也交給結單判斷；
+ * 客戶超過 48 小時沒回應時再判斷一次（等客戶補資料卻沒回的單可以請求關閉）；
+ * 公司答應會再回覆卻閒置超過 24 小時，提醒客服跟進。
+ */
+const HUMAN_IDLE_MS = 24 * 60 * 60_000;
+const SILENT_MS = 48 * 60 * 60_000;
+const FOLLOW_UP_MS = 24 * 60 * 60_000;
+const CLOSABLE_STATES = new Set(["AI_ACTIVE", "HUMAN"]);
 
 /**
  * 客戶實際看得到的最後一則訊息。正式模式下，測試模式時只貼在預覽討論串的 AI 回覆（delivered=false）客戶沒看到，不算已回覆；
@@ -136,8 +147,6 @@ export class TicketCoordinator {
   readonly #queues = new Map<string, Promise<void>>();
   /** 等客戶選擇授權方式時，記住代理原本想做的操作（選完後提醒它）。 */
   readonly #intents = new Map<string, string>();
-  /** 已判斷過不能關閉的客服單（記住當時最後一則訊息，有新訊息才再判斷）。 */
-  readonly #closeJudged = new Map<string, string>();
   #disposed = false;
 
   constructor(private readonly deps: CoordinatorDependencies) {}
@@ -269,6 +278,10 @@ export class TicketCoordinator {
       // 客服直接在客服單處理：AI 先前的提問不再等待（否則交還後會一直卡在等真人回答）。
       this.deps.store.cancelRelays(message.channelId);
       this.deps.store.logEvent("human_takeover", message.channelId, { staffId: message.authorId });
+    } else if (ticket.closeRequestedAt !== null) {
+      // 真人接手中的客服單也可能在等客戶同意關閉；客服再發言就取消。
+      this.deps.store.clearCloseRequest(message.channelId);
+      this.deps.store.logEvent("close_request_cancelled", message.channelId, { by: "staff" });
     }
   }
 
@@ -376,7 +389,7 @@ export class TicketCoordinator {
   /** 請求關閉（已有等待中的請求就不重複）。測試模式只在審閱討論串預覽。 */
   async #requestClose(ticket: TicketRecord, reason: string): Promise<void> {
     const current = this.deps.store.getTicket(ticket.channelId);
-    if (!current || current.state !== "AI_ACTIVE" || current.closeRequestedAt !== null) return;
+    if (!current || !CLOSABLE_STATES.has(current.state) || current.closeRequestedAt !== null) return;
     if (current.mode === "live") {
       if (!this.deps.delivery.requestClose) return;
       await this.deps.delivery.requestClose(current, reason);
@@ -395,7 +408,7 @@ export class TicketCoordinator {
    */
   async sweepClosable(now = Date.now()): Promise<void> {
     const timing = { ...CLOSE_DEFAULTS, ...this.deps.closeTiming };
-    for (const ticket of this.deps.store.listTickets(["AI_ACTIVE"])) {
+    for (const ticket of this.deps.store.listTickets(["AI_ACTIVE", "HUMAN"])) {
       if (this.#disposed) return;
       await this.#enqueue(ticket.channelId, () => this.#sweepTicket(ticket.channelId, now, timing));
     }
@@ -404,7 +417,8 @@ export class TicketCoordinator {
   async #sweepTicket(channelId: string, now: number, timing: { idleMs: number; remindMs: number; closeAfterMs: number }): Promise<void> {
     const { store, delivery } = this.deps;
     const ticket = store.getTicket(channelId);
-    if (!ticket || ticket.state !== "AI_ACTIVE") return;
+    if (!ticket || !CLOSABLE_STATES.has(ticket.state)) return;
+    const human = ticket.state === "HUMAN";
     if (ticket.closeRequestedAt !== null) {
       const live = ticket.mode === "live";
       if (live && delivery.closeRequestOpen && !await delivery.closeRequestOpen(ticket, ticket.closeRequestedAt).catch(() => true)) {
@@ -435,23 +449,46 @@ export class TicketCoordinator {
     }
     if (store.openRelays(channelId).length || store.pendingActions(channelId).length) return;
     // AI 負責但從來沒有回覆過客戶（例如真人處理到一半交還）：先接續回覆一次，不直接進結單判斷。
-    if (this.#neverReplied(ticket) && lastVisible(ticket, store.transcript(channelId, 20))?.role !== "customer") {
+    if (!human && this.#neverReplied(ticket) && lastVisible(ticket, store.transcript(channelId, 20))?.role !== "customer") {
       await this.#runTurn(channelId, { systemNote: FIRST_REPLY_NOTE });
       return;
     }
     if (!this.deps.closeJudge) return;
     const transcript = store.transcript(channelId, 120);
-    // 最後是客服或 AI（客戶看得到的）回覆、客戶閒置夠久才判斷；最後是客戶的話代表還沒人回，不是閒置。
+    // 最後是客服或 AI（客戶看得到的）回覆、客戶閒置夠久才判斷。最後是客戶的話代表還沒人回，不是閒置；
+    // 例外：客戶只回「好的」之類、AI 判斷不需要回覆（reply_skipped 記了那則訊息）。
     const last = lastVisible(ticket, transcript);
-    if (!last || last.role === "customer" || now - last.createdAt < timing.idleMs) return;
-    if (this.#closeJudged.get(channelId) === last.id) return;
-    const verdict = await this.deps.closeJudge(ticket, transcript, AbortSignal.timeout(120_000)).catch(error => {
+    if (!last) return;
+    const events = store.eventsFor(channelId);
+    if (last.role === "customer" && (human || !events.some(event => event.type === "reply_skipped" && event.data?.messageId === last.id))) return;
+    const idle = now - last.createdAt;
+    if (idle < (human ? HUMAN_IDLE_MS : timing.idleMs)) return;
+    // 公司答應會再回覆卻一直沒有進度：提醒客服跟進（同一則最後訊息只提醒一次）。
+    const judged = events.filter(event => event.type === "close_judged" && event.data?.messageId === last.id);
+    if (idle >= FOLLOW_UP_MS && judged.some(event => event.data?.followUp === true) &&
+      !events.some(event => event.type === "follow_up_reminded" && event.data?.messageId === last.id)) {
+      await this.deps.staff.followUpNeeded?.(ticket, Math.round(idle / 3_600_000), (typeof judged.at(-1)?.data?.reason === "string" ? judged.at(-1)!.data!.reason as string : "")).catch(() => undefined);
+      store.logEvent("follow_up_reminded", channelId, { messageId: last.id, idleHours: Math.round(idle / 3_600_000) });
+    }
+    // 同一則最後訊息判斷兩次：閒置剛滿時，以及客戶超過 48 小時沒回應時（判斷結果記在事件，重新啟動後不重判）。
+    const stage = idle >= SILENT_MS ? "silent" : "idle";
+    if (judged.some(event => event.data?.stage === stage)) return;
+    const idleHours = idle / 3_600_000;
+    const verdict = await this.deps.closeJudge(ticket, transcript, AbortSignal.timeout(120_000), { idleHours, humanHandled: human }).catch(error => {
       this.#log({ event: "close_judge_failed", channelId, error: error instanceof Error ? error.message : String(error) });
       return null;
     });
     if (!verdict) return;
-    this.#closeJudged.set(channelId, last.id);
-    if (verdict.close) await this.#requestClose(ticket, verdict.reason);
+    store.logEvent("close_judged", channelId, { messageId: last.id, stage, close: verdict.close, followUp: verdict.followUp === true,
+      reason: verdict.reason, idleHours: Math.round(idleHours), human });
+    if (verdict.close) {
+      await this.#requestClose(ticket, verdict.reason);
+      return;
+    }
+    if (verdict.followUp && idle >= FOLLOW_UP_MS && !events.some(event => event.type === "follow_up_reminded" && event.data?.messageId === last.id)) {
+      await this.deps.staff.followUpNeeded?.(ticket, Math.round(idleHours), verdict.reason).catch(() => undefined);
+      store.logEvent("follow_up_reminded", channelId, { messageId: last.id, idleHours: Math.round(idleHours) });
+    }
   }
 
   async remindStaleQuestions(now = Date.now()): Promise<void> {
@@ -711,7 +748,8 @@ export class TicketCoordinator {
       case "reply": {
         // 客戶只是回「好的」「了解」、而目前沒有新進度可說時，代理用 NO_REPLY 表示不發訊息（避免一直回客套話）。
         if (/^NO_REPLY\b/u.test(decision.text.trim()) && !decision.resolved) {
-          store.logEvent("reply_skipped", ticket.channelId);
+          const skipped = lastVisible(ticket, store.transcript(ticket.channelId, 20));
+          store.logEvent("reply_skipped", ticket.channelId, skipped?.role === "customer" ? { messageId: skipped.id } : undefined);
           return null;
         }
         // 以回覆客戶最新訊息的方式通知他：代理要求時，或客戶的訊息已經等了 5 分鐘以上（多半已經離開）。
