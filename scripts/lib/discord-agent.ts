@@ -190,21 +190,29 @@ export class DiscordAgentAdapter {
     };
   }
 
-  #lastOrderChannelSweep = 0;
+  #lastChannelSweep = 0;
 
   /**
-   * 訂單審核頻道只放還要人處理的訂單：每 10 分鐘把頻道裡 bot 發的、已經沒有在追蹤的訊息刪掉
-   * （例如舊版留下的卡片、刪除失敗的卡片），讓所有訂單處理完時頻道是空的。客服自己的訊息不動。
+   * 詢問真人與訂單審核頻道只放還要人處理的事：每 10 分鐘把頻道裡 bot 發的、已經沒有在追蹤的訊息刪掉
+   * （舊版留下的卡片、刪除失敗的卡片），讓事情都處理完時頻道是空的。客服自己的訊息不動；
+   * 剛發出 2 分鐘內的不動（追蹤紀錄可能還沒寫入）。
    */
-  async #sweepOrderChannel(): Promise<void> {
-    if (!this.#orderActions || Date.now() - this.#lastOrderChannelSweep < 10 * 60_000) return;
-    this.#lastOrderChannelSweep = Date.now();
-    const channel = await this.#staffChannel("order");
-    const tracked = new Set(this.store.staffNotices().filter(notice => notice.kind === "order").map(notice => notice.messageId));
-    const messages = await channel.messages.fetch({ limit: 100 });
-    for (const message of messages.values()) {
-      if (message.author.id !== this.client.user?.id || tracked.has(message.id)) continue;
-      await message.delete().catch(() => undefined);
+  async #sweepStaffChannels(): Promise<void> {
+    if (Date.now() - this.#lastChannelSweep < 10 * 60_000) return;
+    this.#lastChannelSweep = Date.now();
+    const kinds: StaffChannelKind[] = this.#orderActions ? ["ask", "order"] : ["ask"];
+    const ids = new Set<string>();
+    for (const kind of kinds) {
+      const channel = await this.#staffChannel(kind);
+      // 沒有專用頻道時（發到總管理頻道）不清，避免刪到其他紀錄。
+      if (channel.id === this.config.managementChannelId || ids.has(channel.id)) continue;
+      ids.add(channel.id);
+      const tracked = new Set(this.store.staffNotices().map(notice => notice.messageId));
+      const messages = await channel.messages.fetch({ limit: 100 });
+      for (const message of messages.values()) {
+        if (message.author.id !== this.client.user?.id || tracked.has(message.id) || Date.now() - message.createdTimestamp < 2 * 60_000) continue;
+        await message.delete().catch(() => undefined);
+      }
     }
   }
 
@@ -462,7 +470,7 @@ export class DiscordAgentAdapter {
       // 訊息已不存在（10008）或已刪除才移除紀錄；暫時失敗下一輪再試。
       if (deleted || !channel) this.store.removeStaffNotice(notice.messageId);
     }
-    await this.#sweepOrderChannel().catch(error => this.#fail("sweep_order_channel", error));
+    await this.#sweepStaffChannels().catch(error => this.#fail("sweep_staff_channels", error));
   }
 
   /** 同一個問題只保留最新一則提醒。 */
