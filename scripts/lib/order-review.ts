@@ -1,6 +1,6 @@
 import type { AgentStore, OrderReviewRecord } from "@support-ai-agent/store";
 import { reminderDueMinutes } from "@support-ai-agent/agent";
-import type { OrderReviewResult, OrderReviewService } from "../../apps/support-core/dist/src/services/order-review-service.js";
+import { ORDER_RULES_VERSION, type OrderReviewResult, type OrderReviewService } from "../../apps/support-core/dist/src/services/order-review-service.js";
 
 /**
  * 訂單全自動審核的巡查（2026-12-15 擁有者決定）：
@@ -14,6 +14,8 @@ export interface OrderNotifier {
   /** 貼出（或提醒時重新貼出）審核卡；同一張訂單只保留最新一則。 */
   postReview(review: OrderReviewRecord, options: { readonly emailButton: boolean; readonly reminder: boolean }): Promise<void>;
   autoAccepted(review: OrderReviewRecord): Promise<void>;
+  /** 刪掉這張訂單的審核卡（訂單不需要人看了）。 */
+  clear(orderId: string): Promise<void>;
 }
 
 /** 審核卡按鈕的動作（Discord 介接呼叫）。 */
@@ -59,14 +61,15 @@ export class OrderReviewRunner {
         if (existing?.outcome) continue;
         const paidNow = existing?.verdict === "unpaid" && (order.paymentStatus === "Paid" || Number.parseFloat(order.amount ?? "0") <= 0);
         const profileRecheck = existing?.issue === "profile" && this.#now() - existing.reviewedAt >= PROFILE_RECHECK_MS;
-        if (existing && !paidNow && !profileRecheck) continue;
+        const rulesChanged = !!existing && existing.rulesVersion < ORDER_RULES_VERSION;
+        if (existing && !paidNow && !profileRecheck && !rulesChanged) continue;
         const result = await service.review(order.orderId, AbortSignal.timeout(90_000)).catch((error: unknown) => {
           this.deps.log({ event: "order_review_failed", orderId: order.orderId, error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) });
           return null;
         });
         if (!result || result.verdict === "not_pending") continue;
         // 帳號資料沒變的重審不算（避免每兩小時重貼同一張卡）。
-        if (profileRecheck && existing && result.profileHash === existing.profileHash && result.verdict !== "accept") continue;
+        if (profileRecheck && !rulesChanged && existing && result.profileHash === existing.profileHash && result.verdict !== "accept") continue;
         reviewed++;
         if (await this.#handle(result)) accepted++;
       }
@@ -82,10 +85,13 @@ export class OrderReviewRunner {
     const { store, service, notifier, log, emailTemplate } = this.deps;
     const verdict = result.verdict === "accept" ? "accept" : result.verdict === "unpaid" ? "unpaid" : "manual";
     let record = store.saveOrderReview({ orderId: result.orderId, clientId: result.clientId, number: result.number, verdict, issue: result.issue,
-      reasons: result.reasons, summary: result.summary, mode: this.#auto ? "auto" : "suggest", profileHash: result.profileHash });
+      reasons: result.reasons, summary: result.summary, mode: this.#auto ? "auto" : "suggest", profileHash: result.profileHash, rulesVersion: ORDER_RULES_VERSION });
     store.logEvent("order_reviewed", null, { orderId: result.orderId, verdict, issue: result.issue, mode: record.mode });
     log({ event: "order_reviewed", orderId: result.orderId, verdict, issue: result.issue, mode: record.mode });
-    if (verdict === "unpaid") return false;
+    if (verdict === "unpaid") {
+      await notifier.clear(result.orderId).catch(() => undefined);
+      return false;
+    }
     if (verdict === "accept" && this.#auto) {
       try {
         await service.accept(result.orderId);
@@ -95,7 +101,7 @@ export class OrderReviewRunner {
         return true;
       } catch (error) {
         log({ event: "order_accept_failed", orderId: result.orderId, error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) });
-        record = store.saveOrderReview({ ...record, verdict: "manual", issue: "other", reasons: [...record.reasons, "自動接受失敗，請人工處理"] });
+        record = store.saveOrderReview({ ...record, verdict: "manual", issue: "other", reasons: [...record.reasons, "自動接受失敗，請人工處理"], rulesVersion: ORDER_RULES_VERSION });
       }
     }
     if (record.issue === "profile" && this.#auto && emailTemplate && record.emailSentAt === null) {

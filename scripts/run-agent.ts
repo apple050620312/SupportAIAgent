@@ -109,7 +109,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   // 主控台除錯指令（WHMCS 只有 panel 打得到；唯讀、不含個資，見 scripts/lib/console-commands.ts）。
   // 訂單全自動審核（ORDER_REVIEW_MODE；2026-12-15 擁有者決定，先用 suggest 統計一致率再切 auto）。
   const reviewModel = env.REVIEW_MODEL_ID || env.JUDGE_MODEL_ID ? createAgentModel(env, { modelId: (env.REVIEW_MODEL_ID || env.JUDGE_MODEL_ID)! }) : learningModel;
-  const orderService = new OrderReviewService(orderDesk, createOrderJudge(reviewModel), {
+  const orderService = new OrderReviewService(orderDesk, createOrderJudge(reviewModel), { moduleOf: name => orderDesk.moduleOf(name),
     manualProductIds: new Set((env.ORDER_MANUAL_PRODUCT_IDS ?? "").split(",").map(id => id.trim()).filter(Boolean)) });
   const detachConsole = attachConsole(accounts, log, process.stdin, orderService);
   let orderTimer: NodeJS.Timeout | undefined;

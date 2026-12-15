@@ -90,6 +90,7 @@ export interface OrderReviewRecord {
   readonly summary: { readonly amount: string | null; readonly paymentStatus: string | null; readonly items: readonly string[]; readonly date: string | null };
   readonly mode: "suggest" | "auto"; readonly profileHash: string; readonly emailSentAt: number | null; readonly reminders: number;
   readonly outcome: OrderOutcome | null; readonly outcomeBy: string | null; readonly reviewedAt: number; readonly createdAt: number;
+  readonly rulesVersion: number;
 }
 export interface OrderReviewStats {
   readonly reviewed: number; readonly suggestedAccept: number; readonly manual: number; readonly autoAccepted: number; readonly emailsSent: number;
@@ -263,7 +264,7 @@ CREATE TABLE IF NOT EXISTS staff_notices (
 CREATE TABLE IF NOT EXISTS order_reviews (
   order_id TEXT PRIMARY KEY, client_id TEXT NOT NULL, number TEXT, verdict TEXT NOT NULL, issue TEXT, reasons TEXT NOT NULL,
   summary TEXT NOT NULL, mode TEXT NOT NULL, profile_hash TEXT NOT NULL, email_sent_at INTEGER, reminders INTEGER NOT NULL DEFAULT 0,
-  outcome TEXT, outcome_by TEXT, reviewed_at INTEGER NOT NULL, created_at INTEGER NOT NULL
+  outcome TEXT, outcome_by TEXT, reviewed_at INTEGER NOT NULL, created_at INTEGER NOT NULL, rules_version INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS order_reviews_outcome ON order_reviews(outcome);
 `;
@@ -284,7 +285,7 @@ function orderReviewFrom(row: Row): OrderReviewRecord {
     reasons: JSON.parse(str(row, "reasons")) as string[], summary: JSON.parse(str(row, "summary")) as OrderReviewRecord["summary"],
     mode: str(row, "mode") as OrderReviewRecord["mode"], profileHash: str(row, "profile_hash"), emailSentAt: optNum(row, "email_sent_at"),
     reminders: num(row, "reminders"), outcome: optStr(row, "outcome") as OrderOutcome | null, outcomeBy: optStr(row, "outcome_by"),
-    reviewedAt: num(row, "reviewed_at"), createdAt: num(row, "created_at")
+    reviewedAt: num(row, "reviewed_at"), createdAt: num(row, "created_at"), rulesVersion: num(row, "rules_version")
   };
 }
 
@@ -386,6 +387,8 @@ export class AgentStore {
     if (!messageColumns.includes("images")) this.#db.exec("ALTER TABLE messages ADD COLUMN images TEXT");
     if (!messageColumns.includes("image_notes")) this.#db.exec("ALTER TABLE messages ADD COLUMN image_notes TEXT");
     if (!messageColumns.includes("deleted")) this.#db.exec("ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0");
+    const orderColumns = (this.#db.prepare("PRAGMA table_info(order_reviews)").all() as { name: string }[]).map(column => column.name);
+    if (!orderColumns.includes("rules_version")) this.#db.exec("ALTER TABLE order_reviews ADD COLUMN rules_version INTEGER NOT NULL DEFAULT 1");
     const knowledgeColumns = (this.#db.prepare("PRAGMA table_info(knowledge)").all() as { name: string }[]).map(column => column.name);
     const relayColumns = (this.#db.prepare("PRAGMA table_info(relays)").all() as { name: string }[]).map(column => column.name);
     if (!relayColumns.includes("urgent")) {
@@ -631,14 +634,14 @@ export class AgentStore {
 
   /** 儲存（或重審後覆寫）審核結果；重審會清掉提醒次數，但保留寄信時間與建立時間。 */
   saveOrderReview(review: { orderId: string; clientId: string; number: string | null; verdict: OrderReviewRecord["verdict"]; issue: string | null;
-    reasons: readonly string[]; summary: OrderReviewRecord["summary"]; mode: OrderReviewRecord["mode"]; profileHash: string }): OrderReviewRecord {
+    reasons: readonly string[]; summary: OrderReviewRecord["summary"]; mode: OrderReviewRecord["mode"]; profileHash: string; rulesVersion?: number }): OrderReviewRecord {
     const now = this.#now();
-    this.#db.prepare(`INSERT INTO order_reviews (order_id, client_id, number, verdict, issue, reasons, summary, mode, profile_hash, reviewed_at, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    this.#db.prepare(`INSERT INTO order_reviews (order_id, client_id, number, verdict, issue, reasons, summary, mode, profile_hash, reviewed_at, created_at, rules_version)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(order_id) DO UPDATE SET verdict = excluded.verdict, issue = excluded.issue, reasons = excluded.reasons, summary = excluded.summary,
-        mode = excluded.mode, profile_hash = excluded.profile_hash, reminders = 0, reviewed_at = excluded.reviewed_at`)
+        mode = excluded.mode, profile_hash = excluded.profile_hash, reminders = 0, reviewed_at = excluded.reviewed_at, rules_version = excluded.rules_version`)
       .run(review.orderId, review.clientId, review.number, review.verdict, review.issue, JSON.stringify(review.reasons), JSON.stringify(review.summary),
-        review.mode, review.profileHash, now, now);
+        review.mode, review.profileHash, now, now, review.rulesVersion ?? 1);
     return this.getOrderReview(review.orderId)!;
   }
 

@@ -106,6 +106,7 @@ export interface PendingOrderProvider {
   orderStatus(orderId: string): Promise<string | null>;
   acceptPendingOrder(orderId: string): Promise<{ orderId: string; status: string | null }>;
   sendTemplateEmail(orderId: string, template: string): Promise<void>;
+  moduleOf?(productName: string): Promise<string | null>;
 }
 
 export interface OrderReviewProvider {

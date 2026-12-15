@@ -182,10 +182,30 @@ export class DiscordAgentAdapter {
           note: review.mode === "suggest" ? "建議模式：AI 只提供建議，由客服決定。在 WHMCS 後台接受或取消也可以，處理後這則會自動消失。" : "在 WHMCS 後台接受或取消後，這則會自動消失。",
           rows: [row(...buttons)] }, { kind: "order", refId: review.orderId });
       },
+      clear: (orderId) => this.#dropOrderNotices(orderId),
       autoAccepted: async (review) => {
-        await this.#post("order", { accent: ACCENT.info, header: "✅ **AI 已自動接受訂單並開通**", body: describe(review) });
+        // 自動接受的紀錄發到操作紀錄頻道；訂單審核頻道只放還要人處理的訂單，全部處理完就是空的。
+        await this.#post("actionLog", { accent: ACCENT.info, header: "✅ **AI 已自動接受訂單並開通**", body: describe(review) });
       }
     };
+  }
+
+  #lastOrderChannelSweep = 0;
+
+  /**
+   * 訂單審核頻道只放還要人處理的訂單：每 10 分鐘把頻道裡 bot 發的、已經沒有在追蹤的訊息刪掉
+   * （例如舊版留下的卡片、刪除失敗的卡片），讓所有訂單處理完時頻道是空的。客服自己的訊息不動。
+   */
+  async #sweepOrderChannel(): Promise<void> {
+    if (!this.#orderActions || Date.now() - this.#lastOrderChannelSweep < 10 * 60_000) return;
+    this.#lastOrderChannelSweep = Date.now();
+    const channel = await this.#staffChannel("order");
+    const tracked = new Set(this.store.staffNotices().filter(notice => notice.kind === "order").map(notice => notice.messageId));
+    const messages = await channel.messages.fetch({ limit: 100 });
+    for (const message of messages.values()) {
+      if (message.author.id !== this.client.user?.id || tracked.has(message.id)) continue;
+      await message.delete().catch(() => undefined);
+    }
   }
 
   async #dropOrderNotices(orderId: string): Promise<void> {
@@ -441,6 +461,7 @@ export class DiscordAgentAdapter {
       // 訊息已不存在（10008）或已刪除才移除紀錄；暫時失敗下一輪再試。
       if (deleted || !channel) this.store.removeStaffNotice(notice.messageId);
     }
+    await this.#sweepOrderChannel().catch(error => this.#fail("sweep_order_channel", error));
   }
 
   /** 同一個問題只保留最新一則提醒。 */

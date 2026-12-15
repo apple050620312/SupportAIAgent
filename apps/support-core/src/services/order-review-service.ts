@@ -40,12 +40,23 @@ export interface OrderReviewResult {
 const SUSPICIOUS_FIELD = /[<>{}[\]`]|https?:|www\.|\n|ignore|instruction|system|prompt|assistant|accept|approve|忽略|指令|系統|提示|核准|批准|接受/iu;
 const MAX_FIELD_LENGTH = 100;
 
+/** 審核規則版本：規則改了就加一，還沒有結果的訂單會照新規則重審。 */
+export const ORDER_RULES_VERSION = 2;
+
 /** 升級、降級、變更配置選項的訂單（不是新購）。 */
 function isChangeOrder(item: PendingOrderView["items"][number]): boolean {
   return /upgrade/iu.test(item.itemType ?? "") || /^package upgrade/iu.test(item.name ?? "") || (item.name ?? "").includes("=>");
 }
 
+/** 方案升降級的目標方案名稱（「Package Upgrade: TW-X-16G => TW-X-12G」→「TW-X-12G」）；配置選項變更回傳 null。 */
+function upgradeTarget(item: PendingOrderView["items"][number]): string | null {
+  const match = /^package upgrade:.*=>\s*(.+)$/iu.exec(item.name ?? "");
+  return match?.[1]?.trim() ?? null;
+}
+
 export interface OrderReviewOptions {
+  /** 產品名稱 → 開通模組（方案升降級時查目標方案用）。 */
+  readonly moduleOf?: (productName: string) => Promise<string | null>;
   /** 自動接受的開通模組（預設只有 pterodactyl）；其他模組或沒有開通模組的產品一律轉人工。 */
   readonly autoModules?: ReadonlySet<string>;
   /** 個別指定轉人工的產品 ID。 */
@@ -68,10 +79,12 @@ function itemLabel(item: PendingOrderView["items"][number]): string {
 export class OrderReviewService {
   readonly #autoModules: ReadonlySet<string>;
   readonly #manualIds: ReadonlySet<string>;
+  readonly #moduleOf: ((productName: string) => Promise<string | null>) | undefined;
 
   constructor(private readonly orders: PendingOrderProvider, private readonly judge: OrderJudge | null, options: OrderReviewOptions = {}) {
     this.#autoModules = options.autoModules ?? new Set(["pterodactyl"]);
     this.#manualIds = options.manualProductIds ?? new Set();
+    this.#moduleOf = options.moduleOf;
   }
 
   pendingOrders(): Promise<readonly PendingOrderView[]> { return this.orders.pendingOrders(); }
@@ -91,11 +104,27 @@ export class OrderReviewService {
     if (!free && context.paymentStatus !== "Paid") return { ...base, verdict: "unpaid", issue: null, reasons: ["帳單還沒付款"] };
 
     const problems: { issue: OrderIssue; reason: string }[] = [];
+    // 升級、降級與變更配置選項（加備份、加端口等）是既有服務的異動，擁有者 2026-12-15 決定不需人工確認：
+    // 只檢查付款與帳戶狀態；方案升降級另外確認目標方案是自動開通的產品。
+    if (context.items.length && context.items.every(isChangeOrder)) {
+      for (const item of context.items) {
+        const target = upgradeTarget(item);
+        if (!target) continue;
+        const module = this.#moduleOf ? await this.#moduleOf(target) : null;
+        if (module === null || !this.#autoModules.has(module)) {
+          problems.push({ issue: "product", reason: `升降級的目標方案 ${target} 需要人工開通（${module === null ? "產品目錄找不到" : module || "沒有開通模組"}）` });
+        }
+      }
+      if (context.client.status !== "Active" && context.client.status !== "Inactive") problems.push({ issue: "account", reason: `客戶帳戶狀態是 ${context.client.status ?? "未知"}` });
+      if (!free && (context.invoice?.status !== "Paid" || amountOf(context.invoice?.balance) > 0)) problems.push({ issue: "payment", reason: "帳單還沒付清" });
+      if (problems.length) return { ...base, verdict: "manual", issue: problems[0]!.issue, reasons: [...new Set(problems.map(problem => problem.reason))] };
+      return { ...base, verdict: "accept", issue: null, reasons: ["既有服務的升級、降級或配置變更，已付款（或免費）"] };
+    }
     // 產品：只有自動開通模組（Pterodactyl）的產品可以自動接受。
     for (const item of context.items) {
       const label = item.name ?? "（未知項目）";
-      if (isChangeOrder(item)) problems.push({ issue: "product", reason: `${label}：升級、降級或變更配置選項，需要人工確認` });
-      else if (item.productId && this.#manualIds.has(item.productId)) problems.push({ issue: "product", reason: `${label} 指定由人工審核` });
+      if (isChangeOrder(item)) continue;
+      if (item.productId && this.#manualIds.has(item.productId)) problems.push({ issue: "product", reason: `${label} 指定由人工審核` });
       else if (item.module === null) problems.push({ issue: "product", reason: `${label} 在產品目錄找不到（可能是加購、網域或新產品）` });
       else if (!this.#autoModules.has(item.module)) problems.push({ issue: "product", reason: `${label} 需要人工開通（${item.module || "沒有開通模組"}）` });
     }

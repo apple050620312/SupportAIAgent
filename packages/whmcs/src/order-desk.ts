@@ -89,6 +89,11 @@ export class WhmcsOrderDesk {
     return byName;
   }
 
+  /** 產品名稱 → 開通模組（找不到回傳 null；沒有開通模組回傳空字串）。 */
+  async moduleOf(productName: string): Promise<string | null> {
+    return WhmcsOrderDesk.matchProduct(await this.#productIndex(), productName)?.module ?? null;
+  }
+
   /** 訂單項目的產品名稱常帶群組前綴（「群組 - 產品」），取最長的相符產品名稱。 */
   static matchProduct(index: ReadonlyMap<string, { productId: string | null; module: string | null }>, name: string | null) {
     if (!name) return null;
