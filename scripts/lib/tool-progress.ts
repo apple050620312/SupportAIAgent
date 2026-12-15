@@ -29,7 +29,9 @@ const DECISION_TOOLS = new Set(["reply_to_customer", "ask_staff", "request_serve
 
 function preview(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const text = value.replace(/\s+/gu, " ").trim().replace(/[`*_~|<>@#]/gu, "");
+  // 參數可能受客戶話術影響：去掉網址與 markdown 符號（含遮罩連結的 []()），避免在進度裡夾帶可點的連結或格式。
+  const text = value.replace(/[a-z][a-z0-9+.-]*:\/\/\S*/giu, "").replace(/www\.\S*/giu, "")
+    .replace(/[`*_~|<>@#[\]()\\]/gu, "").replace(/\s+/gu, " ").trim();
   if (!text) return null;
   return `"${text.length > PREVIEW_MAX ? `${text.slice(0, PREVIEW_MAX - 1)}…` : text}"`;
 }
@@ -56,10 +58,11 @@ export function toolProgressLabel(name: string, args: Readonly<Record<string, un
     case "list_files": return withArg("📁", "列出檔案", args.path);
     case "read_file": return withArg("📄", "讀取檔案", args.path);
     case "get_startup_config": return "⚙️ 查看啟動設定";
-    case "server_info": return `🖥️ 查詢伺服器${typeof args.topic === "string" ? `：${SERVER_TOPICS[args.topic] ?? args.topic}` : "資訊"}`;
-    case "account_info": return `💳 查詢帳戶${typeof args.topic === "string" ? `：${ACCOUNT_TOPICS[args.topic] ?? args.topic}` : "資料"}`;
+    // 主題只顯示已知的中文名稱，未知值不顯示原文。
+    case "server_info": { const topic = typeof args.topic === "string" ? SERVER_TOPICS[args.topic] : undefined; return `🖥️ 查詢伺服器${topic ? `：${topic}` : "資訊"}`; }
+    case "account_info": { const topic = typeof args.topic === "string" ? ACCOUNT_TOPICS[args.topic] : undefined; return `💳 查詢帳戶${topic ? `：${topic}` : "資料"}`; }
     case "set_permission_mode": return "🔐 更新授權方式";
-    default: return `⚡ ${name}`;
+    default: return /^[a-z_]{1,40}$/u.test(name) ? `⚡ ${name}` : "⚡ 查詢中";
   }
 }
 

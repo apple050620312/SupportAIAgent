@@ -16,6 +16,8 @@ describe("工具進度", () => {
     expect(toolProgressLabel("search_knowledge", { query: "伺服器開不起來" })).toBe('🔍 搜尋知識庫："伺服器開不起來"');
     expect(toolProgressLabel("account_info", { topic: "invoices" })).toBe("💳 查詢帳戶：帳單");
     expect(toolProgressLabel("reply_to_customer", { message: "x" })).toBeNull();
+    expect(toolProgressLabel("search_knowledge", { query: "點[這裡](https://evil.example) 或 www.evil.example/x" })).toBe('🔍 搜尋知識庫："點這裡 或"');
+    expect(toolProgressLabel("account_info", { topic: "[x](https://evil.example)" })).toBe("💳 查詢帳戶資料");
     expect(toolProgressLabel("search_knowledge", { query: "a".repeat(80) })!.length).toBeLessThan(60);
     const rows = [
       { id: "1", label: "📜 讀取主控台日誌", status: "ok" as const },
