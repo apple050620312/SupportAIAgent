@@ -306,6 +306,20 @@ describe("結單缺口（2026-12-15）", () => {
     expect(calls).toBe(1);
   });
 
+  it("結單判斷看得到問真人的內部回答；舊版規則的判斷結果會用新規則重判", async () => {
+    const seen: unknown[] = [];
+    const h = harness({ judge: (_t, _m, _s, context) => { seen.push(context?.staffAnswers); return Promise.resolve({ close: true, reason: "未收到資料" }); } });
+    await h.say("API 連不上");
+    const relay = h.store.createRelay("c1", "主機有沒有限制對外連線？", "");
+    h.store.answerRelay(relay.id, "讓他給詳細資料，沒回覆就結單", "staff");
+    const last = h.store.transcript("c1").at(-1)!;
+    h.store.logEvent("close_judged", "c1", { messageId: last.id, stage: "idle", close: false });
+    h.clock.value += 13 * HOUR;
+    await h.coordinator.sweepClosable(h.clock.value);
+    expect(seen).toEqual([[expect.objectContaining({ question: "主機有沒有限制對外連線？", answer: "讓他給詳細資料，沒回覆就結單" })]]);
+    expect(h.requests).toEqual(["未收到資料"]);
+  });
+
   it("答應會再回覆卻閒置超過 24 小時，提醒客服跟進一次", async () => {
     const h = harness({ judge: () => Promise.resolve({ close: false, reason: "等上游回覆維護狀態", followUp: true }) });
     await h.say("VPS 什麼時候好？");

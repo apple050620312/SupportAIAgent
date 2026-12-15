@@ -80,7 +80,7 @@ export interface RelayRecord {
 }
 
 /** 管理群裡有時效的訊息：問真人（含補充）、提醒、操作核准。 */
-export type StaffNoticeKind = "relay" | "relay_reminder" | "action";
+export type StaffNoticeKind = "relay" | "relay_reminder" | "action" | "follow_up";
 export interface StaffNotice {
   readonly messageId: string;
   readonly channelId: string;
@@ -567,6 +567,12 @@ export class AgentStore {
 
   openRelays(channelId: string): RelayRecord[] {
     return (this.#db.prepare("SELECT * FROM relays WHERE channel_id = ? AND status = 'open' ORDER BY created_at").all(channelId) as Row[]).map(relayFrom);
+  }
+
+  /** 這張客服單已回答的問真人（依時間排序，最多 limit 筆最新的）。 */
+  answeredRelays(channelId: string, limit = 10): RelayRecord[] {
+    return (this.#db.prepare("SELECT * FROM relays WHERE channel_id = ? AND status = 'answered' ORDER BY created_at DESC LIMIT ?").all(channelId, limit) as Row[])
+      .map(relayFrom).reverse();
   }
 
   setRelayMessage(id: string, messageId: string): void {

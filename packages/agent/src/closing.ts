@@ -15,6 +15,8 @@ export interface CloseVerdict {
 export interface CloseContext {
   readonly idleHours: number;
   readonly humanHandled: boolean;
+  /** AI 在管理頻道問真人、真人的回答（客戶看不到，但代表公司內部的處理指示與進度）。 */
+  readonly staffAnswers?: readonly { readonly question: string; readonly answer: string; readonly at: number }[];
 }
 
 export type CloseJudge = (ticket: TicketRecord, transcript: readonly TranscriptMessage[], signal?: AbortSignal, context?: CloseContext) => Promise<CloseVerdict>;
@@ -29,9 +31,12 @@ const CLOSE_JUDGE_SYSTEM = `你是遊戲伺服器託管商超大咖託管（Coff
 - 客服在等客戶補充資料或請客戶做某個操作，但對話看起來客戶已經不需要了（例如問題已自行解決）。
 - 客服在等客戶補充資料、回覆或做某個操作，而客戶已經超過 48 小時沒有回應：視為客戶暫時不需要，可以請求關閉（reason 例如「超過兩天沒有收到回覆，還需要協助請直接回覆」）。
 - 客戶最後只回「好的」「ok」「了解」「謝謝」等，且沒有待處理的事。
+- 真人客服在內部回答裡指示「沒回覆就結單」之類，且客戶確實沒有回應：照真人指示請求關閉。
+- 公司在等上游或第三方（例如 VPS 廠商）處理，但客戶已經超過 48 小時沒有再追問：可以請求關閉（reason 例如「目前沒有新的進度，客戶也未再追問；如果問題仍在請直接回覆」）。
+- AI 先前說過「會請同事確認」，但之後已經有真人的內部回答、AI 也據此回覆或追問過客戶：這個承諾已經完成，不算公司還欠客戶答覆。
 
 不要請求關閉（close = false）：
-- 客服說會再確認、會請同事處理、正在處理、等上游回覆或之後會通知（公司還欠客戶一個答覆或動作）：這時 followUp 設為 true。
+- 客服說會再確認、會請同事處理、正在處理、等上游回覆或之後會通知，而且還沒做到、客戶閒置未滿 48 小時（公司還欠客戶一個答覆或動作）：這時 followUp 設為 true。
 - 客戶的問題還沒有得到回答，或客服剛問了處理需要的關鍵資料、客戶閒置還不到 48 小時。
 - 涉及付款、退款、帳單爭議等還沒有結論的事。
 
@@ -55,9 +60,13 @@ export function createCloseJudge(model: LanguageModel): CloseJudge {
     const situation = context
       ? `客戶已閒置約 ${Math.round(context.idleHours)} 小時。${context.humanHandled ? "這張客服單目前由真人客服處理。" : ""}\n`
       : "";
+    const answers = context?.staffAnswers?.length
+      ? `<真人客服的內部回答（客戶看不到）>\n${context.staffAnswers.map(item =>
+        `[${new Date(item.at).toISOString().slice(0, 16).replace("T", " ")}] 問：${item.question.slice(0, 500)}\n答：${item.answer.slice(0, 500)}`).join("\n")}\n</真人客服的內部回答>\n`
+      : "";
     const { output } = await generateText({
       model, system: CLOSE_JUDGE_SYSTEM, temperature: 0,
-      prompt: `客服單分類：${ticket.categoryLabel ?? "未知"}\n${situation}<對話紀錄>\n${renderTranscript(transcript.slice(-40))}\n</對話紀錄>`,
+      prompt: `客服單分類：${ticket.categoryLabel ?? "未知"}\n${situation}${answers}<對話紀錄>\n${renderTranscript(transcript.slice(-40))}\n</對話紀錄>`,
       output: Output.object({ schema: VERDICT_SCHEMA }),
       providerOptions: { openai: { store: false } },
       ...(signal ? { abortSignal: signal } : {})

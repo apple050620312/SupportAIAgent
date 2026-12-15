@@ -366,7 +366,13 @@ export class DiscordAgentAdapter {
     const now = Date.now();
     for (const notice of this.store.staffNotices()) {
       let obsolete = now - notice.createdAt > NOTICE_MAX_AGE_MS;
-      if (!obsolete && notice.kind === "action") {
+      if (!obsolete && notice.kind === "follow_up") {
+        // 跟進提醒：客服單有新訊息（有人跟進）、正在請求結單或已結單就刪除。
+        const [ticketChannelId = "", messageId = ""] = notice.refId.split(":");
+        const ticket = this.store.getTicket(ticketChannelId);
+        obsolete = !ticket || ticket.state === "CLOSED" || ticket.closeRequestedAt !== null ||
+          this.store.transcript(ticketChannelId, 1).at(-1)?.id !== messageId;
+      } else if (!obsolete && notice.kind === "action") {
         const action = this.store.getAction(notice.refId);
         obsolete = !action || !["pending_customer", "pending_staff", "pending_review"].includes(action.status);
       } else if (!obsolete) {
@@ -430,10 +436,11 @@ export class DiscordAgentAdapter {
         await this.#post("relayLog", { accent: ACCENT.info, header: `🔄 **客戶等了 ${waitedMinutes} 分鐘沒有客服回覆，AI 已接回處理**${where(ticket, "")}`,
           note: "要繼續親自處理就直接在客服單發言，AI 會再次停手。" });
       },
-      followUpNeeded: async (ticket, idleHours, reason) => {
+      followUpNeeded: async (ticket, idleHours, reason, messageId) => {
         await this.#post("ask", { accent: ACCENT.handoff, header: `⏰ **答應客戶會再回覆，但已經 ${idleHours} 小時沒有進度**${where(ticket, "")}`,
           body: reason ? `**目前狀況：**${reason.slice(0, 300)}` : "",
-          note: "請到客服單跟進客戶（在客服單發言 AI 會停手，處理完可用 /ai 交還給ai）。" });
+          note: "請到客服單跟進客戶（在客服單發言 AI 會停手，處理完可用 /ai 交還給ai）。客服單有新訊息或結單後，這則提醒會自動消失。" },
+        { kind: "follow_up", refId: `${ticket.channelId}:${messageId}` });
       },
       actionFinished: async (ticket, action, who) => {
         const params = Object.entries(action.params).map(([key, value]) => `${key}: ${String(value).slice(0, 300)}`).join("\n");

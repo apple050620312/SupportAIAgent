@@ -40,7 +40,7 @@ export interface StaffChannel {
   /** 真人接手後客戶等太久沒人回，AI 自動接回：通知客服。 */
   autoReturned?(ticket: TicketRecord, waitedMinutes: number): Promise<void>;
   /** 公司答應客戶會再回覆，但已經很久沒有進度（也沒有等待中的問真人）：提醒客服跟進。 */
-  followUpNeeded?(ticket: TicketRecord, idleHours: number, reason: string): Promise<void>;
+  followUpNeeded?(ticket: TicketRecord, idleHours: number, reason: string, messageId: string): Promise<void>;
 }
 
 /**
@@ -138,6 +138,8 @@ const HUMAN_IDLE_MS = 24 * 60 * 60_000;
 const SILENT_MS = 48 * 60 * 60_000;
 const FOLLOW_UP_MS = 24 * 60 * 60_000;
 const CLOSABLE_STATES = new Set(["AI_ACTIVE", "HUMAN"]);
+/** 結單判斷規則的版本：規則改了就換號碼，讓已判斷過的客服單用新規則重判一次。 */
+const CLOSE_JUDGE_VERSION = 2;
 
 /**
  * 客戶實際看得到的最後一則訊息。正式模式下，測試模式時只貼在預覽討論串的 AI 回覆（delivered=false）客戶沒看到，不算已回覆；
@@ -485,29 +487,30 @@ export class TicketCoordinator {
     const idle = now - last.createdAt;
     if (idle < (human ? HUMAN_IDLE_MS : timing.idleMs)) return;
     // 公司答應會再回覆卻一直沒有進度：提醒客服跟進（同一則最後訊息只提醒一次）。
-    const judged = events.filter(event => event.type === "close_judged" && event.data?.messageId === last.id);
+    const judged = events.filter(event => event.type === "close_judged" && event.data?.messageId === last.id && event.data?.v === CLOSE_JUDGE_VERSION);
     if (idle >= FOLLOW_UP_MS && judged.some(event => event.data?.followUp === true) &&
       !events.some(event => event.type === "follow_up_reminded" && event.data?.messageId === last.id)) {
-      await this.deps.staff.followUpNeeded?.(ticket, Math.round(idle / 3_600_000), (typeof judged.at(-1)?.data?.reason === "string" ? judged.at(-1)!.data!.reason as string : "")).catch(() => undefined);
+      await this.deps.staff.followUpNeeded?.(ticket, Math.round(idle / 3_600_000), (typeof judged.at(-1)?.data?.reason === "string" ? judged.at(-1)!.data!.reason as string : ""), last.id).catch(() => undefined);
       store.logEvent("follow_up_reminded", channelId, { messageId: last.id, idleHours: Math.round(idle / 3_600_000) });
     }
     // 同一則最後訊息判斷兩次：閒置剛滿時，以及客戶超過 48 小時沒回應時（判斷結果記在事件，重新啟動後不重判）。
     const stage = idle >= SILENT_MS ? "silent" : "idle";
     if (judged.some(event => event.data?.stage === stage)) return;
     const idleHours = idle / 3_600_000;
-    const verdict = await this.deps.closeJudge(ticket, transcript, AbortSignal.timeout(120_000), { idleHours, humanHandled: human }).catch(error => {
+    const staffAnswers = store.answeredRelays(channelId).map(relay => ({ question: relay.question, answer: relay.answer ?? "", at: relay.answeredAt ?? relay.createdAt }));
+    const verdict = await this.deps.closeJudge(ticket, transcript, AbortSignal.timeout(120_000), { idleHours, humanHandled: human, staffAnswers }).catch(error => {
       this.#log({ event: "close_judge_failed", channelId, error: error instanceof Error ? error.message : String(error) });
       return null;
     });
     if (!verdict) return;
-    store.logEvent("close_judged", channelId, { messageId: last.id, stage, close: verdict.close, followUp: verdict.followUp === true,
+    store.logEvent("close_judged", channelId, { v: CLOSE_JUDGE_VERSION, messageId: last.id, stage, close: verdict.close, followUp: verdict.followUp === true,
       reason: verdict.reason, idleHours: Math.round(idleHours), human });
     if (verdict.close) {
       await this.#requestClose(ticket, verdict.reason);
       return;
     }
     if (verdict.followUp && idle >= FOLLOW_UP_MS && !events.some(event => event.type === "follow_up_reminded" && event.data?.messageId === last.id)) {
-      await this.deps.staff.followUpNeeded?.(ticket, Math.round(idleHours), verdict.reason).catch(() => undefined);
+      await this.deps.staff.followUpNeeded?.(ticket, Math.round(idleHours), verdict.reason, last.id).catch(() => undefined);
       store.logEvent("follow_up_reminded", channelId, { messageId: last.id, idleHours: Math.round(idleHours) });
     }
   }
