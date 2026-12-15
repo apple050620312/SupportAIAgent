@@ -41,14 +41,18 @@ describe("verified WHMCS client candidate", () => {
     expect(body.has("stats")).toBe(false);
     expect(JSON.stringify(result)).not.toContain("email");
   });
-  it.each(["Closed", "Inactive", "Unknown", undefined])("rejects non-Active client state %s", async (status) => {
+  it("未啟用（Inactive）的客戶取得唯讀身分", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(json({ result: "success", client: { id: 1, status: "Inactive" } }));
+    expect(await new VerifiedWhmcsCustomerResolver(candidates, config, fetchMock).resolveActor(actor)).toEqual({ ...customer, access: "read_only" });
+  });
+  it.each(["Closed", "Unknown", undefined])("rejects non-Active client state %s", async (status) => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(json({ result: "success", client: { id: 1, status } }));
     await expect(new VerifiedWhmcsCustomerResolver(candidates, config, fetchMock).resolveActor(actor)).rejects.toThrow();
   });
   it("帳戶不是啟用中時附上可以告訴代理的原因", async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(json({ result: "success", client: { id: 1, status: "Inactive" } }));
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(json({ result: "success", client: { id: 1, status: "Closed" } }));
     await expect(new VerifiedWhmcsCustomerResolver(candidates, config, fetchMock).resolveActor(actor))
-      .rejects.toMatchObject({ reason: "policy", detail: expect.stringContaining("未啟用（Inactive）") as unknown });
+      .rejects.toMatchObject({ reason: "policy", detail: expect.stringContaining("已關閉（Closed）") as unknown });
   });
   it.each([
     { result: "success", client: { id: 2, status: "Active" } },

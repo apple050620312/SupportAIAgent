@@ -41,6 +41,8 @@ export function publicFailure(error: unknown): ToolFailure {
         return new ToolFailure("找不到這個服務，或它不屬於這位客戶。請先用 list_my_services 確認。");
       case "SERVER_NOT_FOUND":
         return new ToolFailure("這個服務目前沒有可用的遊戲伺服器（可能未啟用、已暫停或不是遊戲伺服器）。");
+      case "ACCOUNT_READ_ONLY":
+        return new ToolFailure("這位客戶的帳戶目前未啟用（常見原因是服務都已到期或停用），只能查帳單、訂單與服務狀態；伺服器內容（日誌、檔案、設定）與任何操作都不開放。需要取回檔案、恢復服務或其他處理時請改問真人。");
       case "INVOICE_PERMISSION_DENIED":
         return new ToolFailure("帳單系統目前沒有開放查詢權限，請改問真人客服。");
       case "MUTATION_RATE_LIMITED":

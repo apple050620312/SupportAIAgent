@@ -9,7 +9,8 @@ export type SupportErrorCode =
   | "MUTATION_RATE_LIMITED"
   | "UPSTREAM_UNAVAILABLE"
   | "UPSTREAM_REJECTED"
-  | "PROVIDER_PERMISSION_DENIED";
+  | "PROVIDER_PERMISSION_DENIED"
+  | "ACCOUNT_READ_ONLY";
 
 export abstract class SupportDomainError extends Error {
   abstract readonly code: SupportErrorCode;
@@ -17,6 +18,15 @@ export abstract class SupportDomainError extends Error {
   protected constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = new.target.name;
+  }
+}
+
+/** 帳戶不是啟用中：只開放帳單、訂單與服務狀態的唯讀查詢。 */
+export class AccountReadOnlyError extends SupportDomainError {
+  readonly code = "ACCOUNT_READ_ONLY" as const;
+
+  constructor() {
+    super("此客戶帳戶未啟用，只能查詢帳單、訂單與服務狀態");
   }
 }
 

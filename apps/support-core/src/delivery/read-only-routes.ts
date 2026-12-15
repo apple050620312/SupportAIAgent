@@ -84,7 +84,7 @@ export function registerReadOnlyRoutes(app: FastifyInstance, delivery: ReadOnlyD
     if (error instanceof SupportDomainError) {
       if (error.code === "SERVICE_NOT_OWNED") return reply.code(404).send({ code: "SERVICE_NOT_FOUND", message: "找不到指定的託管服務" });
       const status = error.code === "UPSTREAM_UNAVAILABLE" || error.code === "INVOICE_PERMISSION_DENIED" ? 503
-        : error.code === "MUTATION_NOT_ALLOWED" ? 403 : error.code === "MUTATION_RATE_LIMITED" ? 429 : 404;
+        : error.code === "MUTATION_NOT_ALLOWED" || error.code === "ACCOUNT_READ_ONLY" ? 403 : error.code === "MUTATION_RATE_LIMITED" ? 429 : 404;
       return reply.code(status).send({ code: error.code, message: error.message });
     }
     if (typeof error === "object" && error !== null && "validation" in error) {

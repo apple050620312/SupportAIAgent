@@ -19,6 +19,7 @@ import {
 } from "@support-ai-agent/contracts";
 import { Value } from "@sinclair/typebox/value";
 import {
+  AccountReadOnlyError,
   IdentityNotLinkedError,
   ServerNotFoundError,
   ServiceNotFoundError,
@@ -119,6 +120,8 @@ export class HostingSupportService {
     serviceRef: string
   ): Promise<GameServer> {
     const customer = await this.resolveCustomer(actorContext);
+    // 未啟用的帳戶不能查看伺服器內容或操作伺服器（日誌、檔案、啟動設定、查詢與所有變更都經過這裡）。
+    if (customer.access === "read_only") throw new AccountReadOnlyError();
     const service = await this.callUpstream("託管服務介接器", () =>
       this.dependencies.hostingServices.findByReference(serviceRef, actorContext)
     );
@@ -222,6 +225,7 @@ export class HostingSupportService {
   async acceptMyOrder(actorContext: ActorContext, orderId: string): Promise<{ orderId: string; status: string | null }> {
     if (!this.dependencies.orderReview) throw new MutationNotAllowedError();
     const customer = await this.resolveCustomer(actorContext);
+    if (customer.access === "read_only") throw new AccountReadOnlyError();
     return this.callUpstream("帳務系統", () => this.dependencies.orderReview!.acceptOrder(customer, orderId));
   }
 

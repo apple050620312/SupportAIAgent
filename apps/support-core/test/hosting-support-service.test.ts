@@ -7,6 +7,7 @@ import type {
 } from "@support-ai-agent/contracts";
 import { describe, expect, it, vi } from "vitest";
 import {
+  AccountReadOnlyError,
   IdentityNotLinkedError,
   ServerNotFoundError,
   ServiceNotFoundError,
@@ -188,6 +189,23 @@ describe("HostingSupportService", () => {
     expect((failure as UpstreamUnavailableError).code).toBe("UPSTREAM_UNAVAILABLE");
     expect((failure as Error).message).not.toContain("sensitive detail");
     expect(failure).not.toHaveProperty("cause");
+  });
+
+  it("未啟用帳戶可以查服務清單，但不能查看伺服器內容或操作", async () => {
+    let mutations = 0;
+    const subject = new HostingSupportService({
+      identityResolver: new FakeCustomerIdentityResolver(new Map([[actor.actor.discordUserId, { ...customer, access: "read_only" as const }]])),
+      hostingServices: new FakeHostingServiceProvider([ownedService]),
+      gameServers: { findForOwnedService: () => Promise.resolve(ownedServer) },
+      gameServerMutations: { restart: () => { mutations++; return Promise.resolve(); }, execute: () => { mutations++; return Promise.resolve(); } }
+    });
+
+    expect(await subject.listMyServices(actor)).toHaveLength(1);
+    await expect(subject.getMyServer(actor, ownedService.serviceRef)).rejects.toBeInstanceOf(AccountReadOnlyError);
+    await expect(subject.restartMyServer(actor, ownedService.serviceRef)).rejects.toBeInstanceOf(AccountReadOnlyError);
+    await expect(subject.executeApprovedMutation(actor, { operation: "power", serviceRef: ownedService.serviceRef, action: "stop" },
+      { customerRef: customer.customerRef, serverRef: ownedServer.serverRef })).rejects.toThrow();
+    expect(mutations).toBe(0);
   });
 
   it("does not report a restart when the post-operation status readback is unknown", async () => {
