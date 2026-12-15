@@ -37,7 +37,7 @@ export interface OrderReviewResult {
 }
 
 /** 名字與地址是客戶自己填的：太長、含網址、標記或像指令的內容，一律交給人工，不交給模型判斷（防提示注入）。 */
-const SUSPICIOUS_FIELD = /[<>{}\[\]`]|https?:|www\.|\n|ignore|instruction|system|prompt|assistant|accept|approve|忽略|指令|系統|提示|核准|批准|接受/iu;
+const SUSPICIOUS_FIELD = /[<>{}[\]`]|https?:|www\.|\n|ignore|instruction|system|prompt|assistant|accept|approve|忽略|指令|系統|提示|核准|批准|接受/iu;
 const MAX_FIELD_LENGTH = 100;
 
 /** 升級、降級、變更配置選項的訂單（不是新購）。 */
