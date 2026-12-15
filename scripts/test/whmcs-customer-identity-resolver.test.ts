@@ -111,8 +111,23 @@ describe("provisional WHMCS identity adapter", () => {
 
   it.each([401, 403, 429, 500, 302])("rejects HTTP %s without retry", async (status) => {
     const { resolver, fetchMock } = withResponse(json({ result: "success", clientid: 1 }, status));
-    await expect(resolver.resolveActor(actor)).rejects.toMatchObject({ reason: "http" });
+    await expect(resolver.resolveActor(actor)).rejects.toMatchObject({ reason: "http", diagnostic: { httpStatus: status } });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("WHMCS 回傳 error 時只記下 result 類型，不保留訊息內容", async () => {
+    const { resolver } = withResponse(json({ result: "error", message: `Client Not Found ${actor.actor.discordUserId}` }));
+    const failure = await resolver.resolveActor(actor).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ reason: "response", diagnostic: { result: "error" } });
+    expect(JSON.stringify(failure)).not.toContain("Not Found");
+  });
+
+  it("連線失敗時只記下錯誤類型與代碼", async () => {
+    const fetchMock = vi.fn<WhmcsIdentityFetch>().mockRejectedValue(
+      Object.assign(new TypeError(`fetch failed ${config.apiSecret}`), { cause: { code: "ECONNRESET", message: config.apiSecret } }));
+    const failure = await new WhmcsCustomerIdentityResolver(config, fetchMock).resolveActor(actor).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ reason: "transport", diagnostic: { errorName: "TypeError", errorCode: "ECONNRESET" } });
+    expect(JSON.stringify(failure)).not.toContain(config.apiSecret);
   });
 
   it.each([

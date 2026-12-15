@@ -582,10 +582,14 @@ export class DiscordAgentAdapter {
         const days = interaction.options.getInteger("days") ?? 7;
         const metrics = this.store.metrics(Date.now() - days * 86_400_000);
         const rate = (part: number, whole: number) => whole ? `${Math.round(part / whole * 100)}%` : "—";
+        const usage = this.store.toolUsage(Date.now() - days * 86_400_000);
+        const topTools = usage.tools.slice(0, 8).map(tool => `\`${tool.name}\` ${tool.calls}${tool.failures ? `（失敗 ${rate(tool.failures, tool.calls)}）` : ""}`).join("、");
         return reply({ accent: ACCENT.info, header: `📊 **最近 ${days} 天**`, body: [
           `客服單：開 ${metrics.ticketsOpened}、結 ${metrics.ticketsClosed}，其中沒有真人接手 ${metrics.closedWithoutHuman}（${rate(metrics.closedWithoutHuman, metrics.ticketsClosed)}，目標 80%）`,
           `└ AI 完全自己處理 ${metrics.closedAiOnly}（${rate(metrics.closedAiOnly, metrics.ticketsClosed)}）、AI 問過真人後處理 ${metrics.closedStaffAssisted}（${rate(metrics.closedStaffAssisted, metrics.ticketsClosed)}）、真人接手 ${metrics.closedHumanTakeover}（${rate(metrics.closedHumanTakeover, metrics.ticketsClosed)}）`,
           `AI 回覆 ${metrics.replies}、問真人 ${metrics.askStaff}、轉人工 ${metrics.handoffs}`,
+          `工具：${usage.turns} 輪，平均每輪 ${usage.turns ? (usage.calls / usage.turns).toFixed(1) : "—"} 次；完全沒查 ${rate(usage.noTool, usage.turns)}、有查帳戶或伺服器 ${rate(usage.accountTurns, usage.turns)}`,
+          ...(topTools ? [`└ ${topTools}`] : []),
           `測試模式評分：👍 ${metrics.feedbackGood}、👎 ${metrics.feedbackBad}（好評率 ${rate(metrics.feedbackGood, metrics.feedbackGood + metrics.feedbackBad)}）`,
           `學到 ${metrics.learned} 筆知識，撤銷 ${metrics.revoked} 筆；目前生效 ${this.store.activeKnowledge().length} 筆`
         ].join("\n") });

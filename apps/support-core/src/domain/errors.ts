@@ -60,13 +60,37 @@ export class ServerNotFoundError extends SupportDomainError {
   }
 }
 
+/** 上游失敗原因的安全摘要：只有短代碼與 HTTP 狀態碼，不含原始訊息、回應內文或憑證。 */
+export type UpstreamDiagnostic = Readonly<Record<string, string | number>>;
+
+const SAFE_TOKEN = /^[A-Za-z][A-Za-z0-9_]{0,39}$/u;
+
+/** 從介接器的錯誤挑出固定的安全欄位（錯誤類型、失敗階段、HTTP 狀態碼、result 類型、連線錯誤代碼）。 */
+export function upstreamDiagnostic(error: unknown): UpstreamDiagnostic | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const source = error as Record<string, unknown>;
+  const extra = (source.diagnostic && typeof source.diagnostic === "object" ? source.diagnostic : {}) as Record<string, unknown>;
+  const token = (value: unknown) => typeof value === "string" && SAFE_TOKEN.test(value) ? value : undefined;
+  const status = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value >= 100 && value < 600 ? value : undefined;
+  const picked: Record<string, string | number | undefined> = {
+    name: token(source.name), reason: token(source.reason),
+    httpStatus: status(source.httpStatus) ?? status(extra.httpStatus),
+    result: token(extra.result), errorName: token(extra.errorName), errorCode: token(extra.errorCode)
+  };
+  const entries = Object.entries(picked).filter((entry): entry is [string, string | number] => entry[1] !== undefined);
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
 export class UpstreamUnavailableError extends SupportDomainError {
   readonly code = "UPSTREAM_UNAVAILABLE" as const;
   readonly provider: string;
+  /** 排查用的安全摘要（見 upstreamDiagnostic）；不保留原始錯誤。 */
+  readonly diagnostic: UpstreamDiagnostic | undefined;
 
-  constructor(provider: string, options?: ErrorOptions) {
-    super(`目前無法使用${provider}`, options);
+  constructor(provider: string, diagnostic?: UpstreamDiagnostic) {
+    super(`目前無法使用${provider}`);
     this.provider = provider;
+    this.diagnostic = diagnostic;
   }
 }
 

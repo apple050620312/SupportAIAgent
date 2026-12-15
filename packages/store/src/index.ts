@@ -153,6 +153,20 @@ export type AgentEventType =
   | "action_requested" | "action_executed" | "action_rejected" | "action_reviewed" | "permission_set" | "ticket_closed" | "learned" | "knowledge_revoked" | "knowledge_approved" | "knowledge_rejected" | "error"
   | "close_requested" | "close_request_cancelled" | "close_forced" | "ticket_reopened" | "reply_skipped" | "reply_deleted";
 
+/** 客服單代理每輪呼叫工具的統計（來自 turn 事件）。 */
+export interface ToolUsage {
+  readonly turns: number;
+  /** 完全沒呼叫工具的輪數。 */
+  readonly noTool: number;
+  /** 有用到帳戶或伺服器工具（不只是搜尋知識或文件）的輪數。 */
+  readonly accountTurns: number;
+  readonly calls: number;
+  /** 依呼叫次數由多到少。 */
+  readonly tools: readonly { readonly name: string; readonly calls: number; readonly failures: number }[];
+}
+
+const KNOWLEDGE_TOOLS = new Set(["search_knowledge", "read_article", "list_doc_pages"]);
+
 export interface AgentMetrics {
   readonly ticketsOpened: number;
   readonly ticketsClosed: number;
@@ -749,5 +763,33 @@ export class AgentStore {
       replies: count("reply"), handoffs: count("handoff"), askStaff: count("ask_staff"),
       feedbackGood: rating("good"), feedbackBad: rating("bad"), learned: count("learned"), revoked: count("knowledge_revoked")
     };
+  }
+
+  /** since 之後客服單代理呼叫工具的統計；工具名稱結尾的 ! 表示那次呼叫失敗。 */
+  toolUsage(since: number): ToolUsage {
+    const rows = this.#db.prepare("SELECT data FROM events WHERE type = 'turn' AND at >= ?").all(since) as Row[];
+    const tools = new Map<string, { calls: number; failures: number }>();
+    let noTool = 0, accountTurns = 0, calls = 0;
+    for (const row of rows) {
+      let used: string[] = [];
+      try {
+        const data = JSON.parse(str(row, "data")) as { tools?: unknown };
+        if (Array.isArray(data.tools)) used = data.tools.filter((item): item is string => typeof item === "string");
+      } catch { /* 格式不符的事件略過 */ }
+      if (!used.length) noTool++;
+      calls += used.length;
+      let account = false;
+      for (const raw of used) {
+        const name = raw.replace(/!$/u, "");
+        if (!KNOWLEDGE_TOOLS.has(name)) account = true;
+        const entry = tools.get(name) ?? { calls: 0, failures: 0 };
+        entry.calls++;
+        if (raw.endsWith("!")) entry.failures++;
+        tools.set(name, entry);
+      }
+      if (account) accountTurns++;
+    }
+    return { turns: rows.length, noTool, accountTurns, calls,
+      tools: [...tools].map(([name, entry]) => ({ name, ...entry })).sort((left, right) => right.calls - left.calls || left.name.localeCompare(right.name)) };
   }
 }

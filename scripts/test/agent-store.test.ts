@@ -97,6 +97,17 @@ describe("AgentStore 指標", () => {
   });
 });
 
+describe("AgentStore 工具使用統計", () => {
+  it("計算沒查的輪數、有查帳戶的輪數與各工具的失敗次數", () => {
+    const { db } = store();
+    db.logEvent("turn", "c1", { decision: "reply", tools: [] });
+    db.logEvent("turn", "c1", { decision: "reply", tools: ["search_knowledge"] });
+    db.logEvent("turn", "c1", { decision: "reply", tools: ["get_server_logs!", "get_server_logs", "search_knowledge"] });
+    expect(db.toolUsage(0)).toEqual({ turns: 3, noTool: 1, accountTurns: 1, calls: 4, tools: [
+      { name: "get_server_logs", calls: 2, failures: 1 }, { name: "search_knowledge", calls: 2, failures: 0 }] });
+  });
+});
+
 describe("AgentStore 管理群即時訊息", () => {
   it("記錄、列出與移除有時效的訊息；同一則訊息不重複記錄", () => {
     const { db } = store();

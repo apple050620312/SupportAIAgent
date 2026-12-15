@@ -13,10 +13,28 @@ export type WhmcsIdentityFailure = "configuration" | "actor" | "transport" |
 
 /** No raw upstream data or potentially credential-bearing cause is retained. */
 export class WhmcsIdentityResolutionError extends Error {
-  constructor(readonly reason: WhmcsIdentityFailure) {
+  /**
+   * 排查用的安全摘要：只有 HTTP 狀態碼、WHMCS 的 result 欄位類型（success／error／other）、
+   * 連線錯誤的類型與代碼（例如 TimeoutError、ECONNRESET）。不含回應內文、網址或憑證。
+   */
+  readonly diagnostic: { httpStatus?: number; result?: "success" | "error" | "other"; errorName?: string; errorCode?: string };
+  constructor(readonly reason: WhmcsIdentityFailure, diagnostic: WhmcsIdentityResolutionError["diagnostic"] = {}) {
     super(`WHMCS identity resolution failed (${reason})`);
     this.name = "WhmcsIdentityResolutionError";
+    this.diagnostic = diagnostic;
   }
+}
+
+/** 只保留像錯誤類型或代碼的短字串（字母、數字、底線），其他一律丟掉。 */
+function safeToken(value: unknown): string | undefined {
+  return typeof value === "string" && /^[A-Za-z][A-Za-z0-9_]{0,39}$/u.test(value) ? value : undefined;
+}
+
+function transportDiagnostic(error: unknown): WhmcsIdentityResolutionError["diagnostic"] {
+  const name = safeToken((error as { name?: unknown } | null)?.name);
+  const cause = (error as { cause?: unknown } | null)?.cause;
+  const code = safeToken((cause as { code?: unknown } | null)?.code) ?? safeToken((error as { code?: unknown } | null)?.code);
+  return { ...(name ? { errorName: name } : {}), ...(code ? { errorCode: code } : {}) };
 }
 
 export type WhmcsIdentityFetch = typeof fetch;
@@ -74,7 +92,8 @@ function customerFrom(response: unknown): CustomerIdentity {
   // Extra fields are uncharacterized, including possible ambiguity indicators.
   if (fields.result !== "success" ||
       Object.keys(fields).some((key) => key !== "result" && key !== "clientid")) {
-    throw new WhmcsIdentityResolutionError("response");
+    throw new WhmcsIdentityResolutionError("response",
+      { result: fields.result === "success" ? "success" : fields.result === "error" ? "error" : "other" });
   }
   const id = fields.clientid;
   let canonical: string;
@@ -132,7 +151,7 @@ export class WhmcsCustomerIdentityResolver {
       });
       if (!response.ok || response.redirected) {
         await response.body?.cancel().catch(() => undefined);
-        throw new WhmcsIdentityResolutionError("http");
+        throw new WhmcsIdentityResolutionError("http", { httpStatus: response.status });
       }
       let parsed: unknown;
       try {
@@ -143,7 +162,7 @@ export class WhmcsCustomerIdentityResolver {
       return customerFrom(parsed);
     } catch (error: unknown) {
       if (error instanceof WhmcsIdentityResolutionError) throw error;
-      throw new WhmcsIdentityResolutionError("transport");
+      throw new WhmcsIdentityResolutionError("transport", transportDiagnostic(error));
     }
   }
 }

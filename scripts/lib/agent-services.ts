@@ -16,11 +16,21 @@ import { fetchTicketGreeting } from "./ticket-greeting.js";
 let failureLogger: ((event: Record<string, unknown>) => void) | null = null;
 export function setFailureLogger(logger: ((event: Record<string, unknown>) => void) | null): void { failureLogger = logger; }
 
+/** 上游失敗原因的安全摘要（Support Core 已挑過欄位；這裡再檢查一次型別，只收短代碼與數字）。 */
+export function failureCause(error: unknown): Record<string, string | number> | undefined {
+  const diagnostic = (error as { diagnostic?: unknown } | null)?.diagnostic;
+  if (!diagnostic || typeof diagnostic !== "object") return undefined;
+  const entries = Object.entries(diagnostic as Record<string, unknown>).filter((entry): entry is [string, string | number] =>
+    (typeof entry[1] === "string" && /^[A-Za-z][A-Za-z0-9_]{0,39}$/u.test(entry[1])) || (typeof entry[1] === "number" && Number.isInteger(entry[1])));
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
 export function publicFailure(error: unknown): ToolFailure {
   if (error instanceof ToolFailure) return error;
   try {
+    const cause = failureCause(error);
     failureLogger?.({ event: "tool_failure", code: error instanceof SupportDomainError ? error.code : null,
-      error: (error instanceof Error ? `${error.name}: ${error.message}` : String(error)).slice(0, 400) });
+      error: (error instanceof Error ? `${error.name}: ${error.message}` : String(error)).slice(0, 400), ...(cause ? { cause } : {}) });
   } catch { /* 紀錄失敗不影響處理 */ }
   if (error instanceof SupportDomainError) {
     switch (error.code) {

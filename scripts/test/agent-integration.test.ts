@@ -3,7 +3,8 @@ import { ToolFailure } from "@support-ai-agent/agent";
 import type { GameServer, HostingService, MutationOperation } from "@support-ai-agent/contracts";
 import { AgentStore } from "@support-ai-agent/store";
 import { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
-import { coreActionExecutor, validateActionParams, customerToolsFor, mutationFor, publicFailure, stripDocImages } from "../lib/agent-services.js";
+import { UpstreamUnavailableError, upstreamDiagnostic } from "../../apps/support-core/dist/src/domain/errors.js";
+import { coreActionExecutor, validateActionParams, customerToolsFor, failureCause, mutationFor, publicFailure, stripDocImages } from "../lib/agent-services.js";
 import { chunkText, isClosedNotice, parseOpening } from "../lib/discord-agent.js";
 import { PUBLIC_CASUAL_PROBABILITY, isHostingQuestion } from "../lib/public-agent.js";
 
@@ -76,6 +77,15 @@ describe("客戶帳戶工具", () => {
     const tools = customerToolsFor(ticketIn(store, "999999999999999999"), support, store);
     await expect(tools.listServices()).rejects.toThrow(/尚未綁定/u);
     expect(publicFailure(new Error("secret")).publicMessage).not.toContain("secret");
+  });
+
+  it("排查紀錄只挑安全的失敗原因欄位", () => {
+    const upstream = Object.assign(new Error("secret body"), { name: "WhmcsIdentityResolutionError", reason: "response",
+      diagnostic: { result: "error", errorCode: "secret value with spaces" } });
+    const failure = new UpstreamUnavailableError("客戶身分介接器", upstreamDiagnostic(upstream));
+    expect(failure).not.toHaveProperty("cause");
+    expect(failureCause(failure)).toEqual({ name: "WhmcsIdentityResolutionError", reason: "response", result: "error" });
+    expect(failureCause(new Error("x"))).toBeUndefined();
   });
 });
 

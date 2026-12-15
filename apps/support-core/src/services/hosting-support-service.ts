@@ -27,6 +27,7 @@ import {
   MutationNotAllowedError,
   MutationRateLimitedError,
   UpstreamUnavailableError,
+  upstreamDiagnostic,
   UpstreamRejectedError,
   ProviderPermissionDeniedError
 } from "../domain/errors.js";
@@ -307,7 +308,8 @@ export class HostingSupportService {
       }
 
       // An arbitrary port failure may contain raw credentials/customer information.
-      throw new UpstreamUnavailableError(provider);
+      // 不保留原始錯誤，只留下挑過的安全摘要給排查紀錄。
+      throw new UpstreamUnavailableError(provider, upstreamDiagnostic(error));
     }
   }
 }

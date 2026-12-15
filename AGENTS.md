@@ -52,7 +52,7 @@ Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and comm
 - 圖片：客服單裡客戶與客服附的圖片，一收到就由看圖模型（`IMAGE_MODEL_ID`→`LEARNING_MODEL_ID`）寫成文字說明存在訊息上（Discord 圖片網址約一天後過期）。說明分兩層：即時客服單保留帳單編號、IP、email 等處理需要的資料，只隱藏密碼、金鑰、卡號等機密；歷史客服單學習用的說明個資一律隱藏，學到的知識存檔時也會再去除個資。之後的回覆、學習與審核都用這段文字，不限張數；只有客戶最新一批訊息另附原圖（`packages/agent/src/image-notes.ts`）。
 - Discord 功能：哪個新功能好就用哪個，但用之前要查官方 API 文件（或專案相依的 discord.js 型別／formatters）確認能用（2026-12-12 擁有者規則）。AI 回覆要善用 Discord 訊息格式：markdown（粗體、條列、程式碼、小標題、-# 小字）、遮罩連結 `[文字](網址)`、不預覽的 `[文字](<網址>)`、`<#頻道ID>`、`<@使用者ID>`、時間戳 `<t:秒數:R>`。
 - 介面：一律用斜線指令（`/ai 客服指標｜待批准知識｜查看知識｜撤銷知識｜教ai新規則｜交還給ai`；基本名稱為英文 stats／pending／knowledge／revoke／teach／return，繁中用戶端顯示中文名稱，名稱不可只有一個字）與 Discord Components V2，不使用文字指令、content 或 embeds（`scripts/lib/discord-ui.ts`）；例外：給客戶的回覆（客服單與公開頻道）用一般訊息內文，Discord 才會顯示連結預覽（Components V2 訊息不會產生預覽），網址後面緊接中文時自動補空白。bot 邀請需含 `applications.commands` 範圍。
-- 指標：`/ai 客服指標 [統計天數]` 顯示沒有真人接手的結案率（目標 80%），並拆成「AI 完全自己處理」「AI 問過真人後處理」「真人接手」三類、評分好評率、學習與撤銷數。
+- 指標：`/ai 客服指標 [統計天數]` 顯示沒有真人接手的結案率（目標 80%），並拆成「AI 完全自己處理」「AI 問過真人後處理」「真人接手」三類、評分好評率、學習與撤銷數，以及工具使用（每輪平均呼叫次數、完全沒查與有查帳戶或伺服器的比例、各工具呼叫次數與失敗率）。工具失敗時 log 的 `tool_failure` 附 `cause` 安全摘要（錯誤類型、失敗階段、HTTP 狀態碼、WHMCS result 類型、連線錯誤代碼；不含原始訊息），用來排查上游為什麼連不上。
 
 ### 規則
 
