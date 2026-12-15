@@ -62,7 +62,8 @@ export class WhmcsReadApi {
     const accountRead = (WHMCS_ACCOUNT_ACTIONS as readonly string[]).includes(action);
     const result = record(await readJson(this.#fetch, this.#endpoint, {
       method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body
-    }, false, maxBytes).catch((error: unknown) => {
+    // 大型清單與接受訂單（會同時開通服務）比較慢，給 60 秒；其他維持 10 秒。
+    }, false, maxBytes, maxBytes !== undefined || action === "AcceptOrder" ? 60_000 : 10_000).catch((error: unknown) => {
       if (invoiceRead && error instanceof ProviderReadError && (error.httpStatus === 401 || error.httpStatus === 403)) {
         throw new WhmcsInvoicePermissionError(action);
       }

@@ -54,11 +54,11 @@ export function safeLabel(value: unknown): string {
 }
 
 export async function readJson(
-  fetchImpl: typeof fetch, url: URL, init: RequestInit, allowNotFound = false, maxBytes = 524_288
+  fetchImpl: typeof fetch, url: URL, init: RequestInit, allowNotFound = false, maxBytes = 524_288, timeoutMs = 10_000
 ): Promise<unknown> {
   try {
     const response = await fetchImpl(url.href, {
-      ...init, redirect: "error", signal: AbortSignal.timeout(10_000)
+      ...init, redirect: "error", signal: AbortSignal.timeout(timeoutMs)
     });
     if (!response.ok || response.redirected) {
       await response.body?.cancel().catch(() => undefined);
