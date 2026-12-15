@@ -27,8 +27,8 @@ WHMCS 的待審（Pending）訂單原本全靠客服手動檢查後按接受。A
 **模式**（`ORDER_REVIEW_MODE`）：
 
 - `off`（預設）：不巡查。
-- `suggest`：每張已付款訂單在核准頻道貼審核卡（建議接受或轉人工、理由、WHMCS 後台連結），附「接受訂單並開通」按鈕；帳號資料問題附「寄送更新帳戶資訊信」按鈕。由客服決定。
-- `auto`：可自動接受的直接 `AcceptOrder`（接受前重查仍是 Pending 且已付款），在操作紀錄頻道記一筆；帳號資料問題自動寄信；其他貼審核卡。另外需要 `AGENT_DELIVERY_MODE=live` 與 `AGENT_ALLOW_SERVER_ACTIONS=true`，否則退回建議模式。
+- `suggest`：每張已付款訂單在訂單審核頻道（`ORDER_REVIEW_CHANNEL_ID`，沒設定時用核准頻道）貼審核卡（建議接受或轉人工、理由、WHMCS 後台連結），附「接受訂單並開通」按鈕；帳號資料問題附「寄送更新帳戶資訊信」按鈕。由客服決定。
+- `auto`：可自動接受的直接 `AcceptOrder`（接受前重查仍是 Pending 且已付款），在訂單審核頻道記一筆；帳號資料問題自動寄信；其他貼審核卡。另外需要 `AGENT_DELIVERY_MODE=live` 與 `AGENT_ALLOW_SERVER_ACTIONS=true`，否則退回建議模式。
 
 **結果追蹤**：已審過、還沒有結果的訂單，一旦不在 Pending 清單就查實際狀態（Active／Cancelled／Fraud），記為客服的決定；審核卡隨即自動刪除。等人工的訂單比照問真人提醒（15／60／180 分鐘，之後每天）。
 

@@ -36,7 +36,7 @@ export interface DiscordAgentConfig {
 }
 
 /** 管理群訊息類別：新知識、詢問真人、操作核准、轉述紀錄、操作紀錄。 */
-export type StaffChannelKind = "knowledge" | "ask" | "approval" | "relayLog" | "actionLog";
+export type StaffChannelKind = "knowledge" | "ask" | "approval" | "relayLog" | "actionLog" | "order";
 
 /** 詢問真人與操作核准的訊息最多保留這麼久；處理完會更早刪除。 */
 const NOTICE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -178,12 +178,12 @@ export class DiscordAgentAdapter {
         const header = `${options.reminder ? "⏰ " : ""}${suggestAccept ? "🤖 **AI 建議接受這張訂單**" : "🙋 **訂單需要人工審核**"}${options.reminder ? "（還沒有人處理）" : ""}`;
         const buttons = [button(`ag:ord:acc:${review.orderId}`, "接受訂單並開通", suggestAccept ? ButtonStyle.Success : ButtonStyle.Secondary)];
         if (options.emailButton) buttons.push(button(`ag:ord:mail:${review.orderId}`, "寄送更新帳戶資訊信", ButtonStyle.Primary));
-        await this.#post("approval", { accent: suggestAccept ? ACCENT.learned : ACCENT.approval, header, body: describe(review),
+        await this.#post("order", { accent: suggestAccept ? ACCENT.learned : ACCENT.approval, header, body: describe(review),
           note: review.mode === "suggest" ? "建議模式：AI 只提供建議，由客服決定。在 WHMCS 後台接受或取消也可以，處理後這則會自動消失。" : "在 WHMCS 後台接受或取消後，這則會自動消失。",
           rows: [row(...buttons)] }, { kind: "order", refId: review.orderId });
       },
       autoAccepted: async (review) => {
-        await this.#post("actionLog", { accent: ACCENT.info, header: "✅ **AI 已自動接受訂單並開通**", body: describe(review) });
+        await this.#post("order", { accent: ACCENT.info, header: "✅ **AI 已自動接受訂單並開通**", body: describe(review) });
       }
     };
   }
@@ -394,7 +394,9 @@ export class DiscordAgentAdapter {
   async #management(): Promise<TextChannel> { return this.#textChannel(this.config.managementChannelId); }
 
   async #staffChannel(kind: StaffChannelKind): Promise<TextChannel> {
-    return this.#textChannel(this.config.staffChannels?.[kind] ?? this.config.managementChannelId);
+    // 訂單審核頻道沒設定時發到核准頻道。
+    const channels = this.config.staffChannels;
+    return this.#textChannel(channels?.[kind] ?? (kind === "order" ? channels?.approval : undefined) ?? this.config.managementChannelId);
   }
 
   /**

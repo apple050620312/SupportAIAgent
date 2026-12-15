@@ -40,7 +40,7 @@ function optionalSnowflake(env: Environment, name: string): string | undefined {
 /** 管理群分頻道（沒設定的類別發到 AGENT_MANAGEMENT_CHANNEL_ID）。 */
 const STAFF_CHANNEL_ENV = {
   knowledge: "AGENT_KNOWLEDGE_CHANNEL_ID", ask: "AGENT_ASK_CHANNEL_ID", approval: "AGENT_APPROVAL_CHANNEL_ID",
-  relayLog: "AGENT_RELAY_LOG_CHANNEL_ID", actionLog: "AGENT_ACTION_LOG_CHANNEL_ID"
+  relayLog: "AGENT_RELAY_LOG_CHANNEL_ID", actionLog: "AGENT_ACTION_LOG_CHANNEL_ID", order: "ORDER_REVIEW_CHANNEL_ID"
 } as const;
 
 function snowflakes(env: Environment, ...names: string[]): Set<string> {
