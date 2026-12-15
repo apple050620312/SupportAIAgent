@@ -12,6 +12,7 @@ import { DiscordAgentAdapter } from "./lib/discord-agent.js";
 import { attachPublicAgent } from "./lib/public-agent.js";
 import { DEFAULT_REPLY_TRACK_DAYS, ReplyCleanup } from "./lib/reply-cleanup.js";
 import { loadTicketKnowledge } from "./lib/ticket-support-setup.js";
+import { attachConsole } from "./lib/console-commands.js";
 
 // 推理模型不支援 temperature，AI SDK 每次呼叫都會警告；這不影響結果，關掉以免洗版。
 (globalThis as { AI_SDK_LOG_WARNINGS?: boolean }).AI_SDK_LOG_WARNINGS = false;
@@ -102,6 +103,8 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   await adapter.registerCommands().catch(error => log({ event: "commands_register_failed", error: error instanceof Error ? error.message : String(error),
     hint: "請用含 applications.commands 範圍的邀請連結重新授權 bot" }));
   // WHMCS API 角色開放了哪些動作（只用不存在的 ID 檢查，不讀客戶資料）。
+  // 主控台除錯指令（WHMCS 只有 panel 打得到；唯讀、不含個資，見 scripts/lib/console-commands.ts）。
+  const detachConsole = attachConsole(accounts, log);
   void accounts.permissionReport().then(report => log({ event: "whmcs_permissions", ...report }))
     .catch(error => log({ event: "whmcs_permissions_failed", error: error instanceof Error ? error.message : String(error) }));
   await adapter.scan().catch(error => log({ event: "scan_failed", error: error instanceof Error ? error.message : String(error) }));
@@ -133,6 +136,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     clearInterval(closer);
     publicAgent?.();
     detachCleanup?.();
+    detachConsole();
     detach();
     coordinator.dispose();
     await client.destroy();

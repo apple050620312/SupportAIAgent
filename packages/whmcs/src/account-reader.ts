@@ -218,6 +218,28 @@ export class WhmcsAccountReader {
     return { orderId: after.orderId, status: after.status };
   }
 
+  /**
+   * 全部產品（含隱藏與停售），給擁有者確認服務種類與訂單審核分類用。只有產品目錄，不含任何客戶資料。
+   * module 是開通模組（例如 pterodactyl、virtualizor、directadmin），空字串代表手動開通。
+   */
+  async allProducts(): Promise<{ productId: string | null; groupId: string | null; group: string | null; type: string | null; name: string | null;
+    module: string | null; payType: string | null; hidden: boolean; retired: boolean }[]> {
+    const response = await this.#api.read("GetProducts", {});
+    const flag = (value: unknown) => value === true || value === 1 || value === "1" || value === "on";
+    return rows(response, "products", "product").map(p => ({
+      productId: text(p.pid), groupId: text(p.gid), group: text(p.groupname), type: text(p.type), name: text(p.name),
+      module: text(p.module), payType: text(p.paytype), hidden: flag(p.hidden), retired: flag(p.retired)
+    }));
+  }
+
+  /** 信件範本名稱（只列名稱與類型，不含內容）。 */
+  async emailTemplates(type = "general"): Promise<{ id: string | null; name: string | null; subject: string | null; custom: boolean }[]> {
+    const response = await this.#api.read("GetEmailTemplates", { type });
+    return rows(response, "emailtemplates", "emailtemplate").map(t => ({
+      id: text(t.id), name: text(t.name), subject: text(t.subject), custom: t.custom === true || t.custom === 1 || t.custom === "1"
+    }));
+  }
+
   /** 啟動時檢查 API 角色開放了哪些動作。只用不存在的 ID 呼叫，不讀取任何客戶資料。 */
   async permissionReport(): Promise<Record<string, "allowed" | "denied" | "error">> {
     const probes: [string, Record<string, string>][] = [
