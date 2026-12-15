@@ -488,10 +488,11 @@ export class TicketCoordinator {
     if (idle < (human ? HUMAN_IDLE_MS : timing.idleMs)) return;
     // 公司答應會再回覆卻一直沒有進度：提醒客服跟進（同一則最後訊息只提醒一次）。
     const judged = events.filter(event => event.type === "close_judged" && event.data?.messageId === last.id && event.data?.v === CLOSE_JUDGE_VERSION);
-    if (idle >= FOLLOW_UP_MS && judged.some(event => event.data?.followUp === true) &&
-      !events.some(event => event.type === "follow_up_reminded" && event.data?.messageId === last.id)) {
-      await this.deps.staff.followUpNeeded?.(ticket, Math.round(idle / 3_600_000), (typeof judged.at(-1)?.data?.reason === "string" ? judged.at(-1)!.data!.reason as string : ""), last.id).catch(() => undefined);
-      store.logEvent("follow_up_reminded", channelId, { messageId: last.id, idleHours: Math.round(idle / 3_600_000) });
+    // 舊版只貼提醒卡（沒有 relay 標記）的也改成問真人。
+    const followedUp = events.some(event => event.type === "follow_up_reminded" && event.data?.messageId === last.id && event.data?.relay === true);
+    if (idle >= FOLLOW_UP_MS && judged.some(event => event.data?.followUp === true) && !followedUp) {
+      await this.#followUp(ticket, Math.round(idle / 3_600_000), typeof judged.at(-1)?.data?.reason === "string" ? judged.at(-1)!.data!.reason as string : "", last.id);
+      return;
     }
     // 同一則最後訊息判斷兩次：閒置剛滿時，以及客戶超過 48 小時沒回應時（判斷結果記在事件，重新啟動後不重判）。
     const stage = idle >= SILENT_MS ? "silent" : "idle";
@@ -509,10 +510,25 @@ export class TicketCoordinator {
       await this.#requestClose(ticket, verdict.reason);
       return;
     }
-    if (verdict.followUp && idle >= FOLLOW_UP_MS && !events.some(event => event.type === "follow_up_reminded" && event.data?.messageId === last.id)) {
-      await this.deps.staff.followUpNeeded?.(ticket, Math.round(idleHours), verdict.reason, last.id).catch(() => undefined);
-      store.logEvent("follow_up_reminded", channelId, { messageId: last.id, idleHours: Math.round(idleHours) });
-    }
+    if (verdict.followUp && idle >= FOLLOW_UP_MS && !followedUp) await this.#followUp(ticket, Math.round(idleHours), verdict.reason, last.id);
+  }
+
+  /**
+   * 公司答應會再回覆卻一直沒有進度：AI 接回這張單（真人接手的也一樣），向管理頻道問真人，
+   * 客服按按鈕告訴 AI 要怎麼回覆客戶（2026-12-15 擁有者決定，取代只貼提醒卡）。
+   */
+  async #followUp(ticket: TicketRecord, idleHours: number, reason: string, messageId: string): Promise<void> {
+    const { store } = this.deps;
+    const current = store.getTicket(ticket.channelId);
+    if (!current || current.state === "CLOSED" || store.openRelays(ticket.channelId).length) return;
+    const question = [`跟進：之前答應客戶會再回覆，但已經 ${idleHours} 小時沒有進度。`, reason ? `目前狀況：${reason.slice(0, 300)}` : "",
+      "請告訴我要怎麼回覆客戶（例如目前進度、處理結果），或告訴我這張單可以結束。"].filter(Boolean).join("\n");
+    const relay = store.createRelay(ticket.channelId, question, this.#context(current), { urgent: false });
+    if (!store.updateTicket(ticket.channelId, { state: "WAITING_STAFF" }, current.revision)) return;
+    store.logEvent("ask_staff", ticket.channelId, { relayId: relay.id, followUp: true });
+    store.logEvent("follow_up_reminded", ticket.channelId, { messageId, idleHours, relay: true, relayId: relay.id, wasHuman: current.state === "HUMAN" });
+    const messageId2 = await this.deps.staff.askStaff(store.getTicket(ticket.channelId)!, relay).catch(() => undefined);
+    if (messageId2) store.setRelayMessage(relay.id, messageId2);
   }
 
   async remindStaleQuestions(now = Date.now()): Promise<void> {

@@ -443,7 +443,8 @@ export class DiscordAgentAdapter {
         // 跟進提醒：客服單有新訊息（有人跟進）、正在請求結單或已結單就刪除。
         const [ticketChannelId = "", messageId = ""] = notice.refId.split(":");
         const ticket = this.store.getTicket(ticketChannelId);
-        obsolete = !ticket || ticket.state === "CLOSED" || ticket.closeRequestedAt !== null ||
+        // 已經改成問真人（有開著的提問）也刪掉舊的提醒卡。
+        obsolete = !ticket || ticket.state === "CLOSED" || ticket.closeRequestedAt !== null || this.store.openRelays(ticketChannelId).length > 0 ||
           this.store.transcript(ticketChannelId, 1).at(-1)?.id !== messageId;
       } else if (!obsolete && notice.kind === "order") {
         // 訂單審核卡：訂單已有結果（接受、取消、標為詐騙）就刪除。

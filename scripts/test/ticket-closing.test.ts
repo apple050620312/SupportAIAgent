@@ -23,7 +23,8 @@ function harness(options: { mode?: "test" | "live"; decisions?: AgentDecision[];
     closeRequestOpen: () => Promise.resolve(options.requestOpen ?? true)
   };
   const followUps: string[] = [];
-  const staff: StaffChannel = { askStaff: () => Promise.resolve("m"), requestApproval: () => Promise.resolve(),
+  const asked: string[] = [];
+  const staff: StaffChannel = { askStaff: (_ticket, relay) => { asked.push(relay.question); return Promise.resolve("m"); }, requestApproval: () => Promise.resolve(),
     followUpNeeded: (_ticket, hours, reason) => { followUps.push(`${hours}:${reason}`); return Promise.resolve(); } };
   const decisions = [...(options.decisions ?? [])];
   const next = (): AgentDecision => decisions.shift() ?? { type: "reply", text: "已處理好了。", resolved: false };
@@ -40,7 +41,7 @@ function harness(options: { mode?: "test" | "live"; decisions?: AgentDecision[];
     coordinator.customerMessage({ channelId: "c1", messageId: `m${++n}`, authorId: "cust", content, createdAt: clock.value });
     await coordinator.idle();
   };
-  return { store, coordinator, clock, sent, replies, previews, requests, forced, followUps, say };
+  return { store, coordinator, clock, sent, replies, previews, requests, forced, followUps, asked, say };
 }
 
 describe("AI 結單", () => {
@@ -320,7 +321,7 @@ describe("結單缺口（2026-12-15）", () => {
     expect(h.requests).toEqual(["未收到資料"]);
   });
 
-  it("答應會再回覆卻閒置超過 24 小時，提醒客服跟進一次", async () => {
+  it("答應會再回覆卻閒置超過 24 小時：AI 接回並問真人一次（真人接手的也一樣）", async () => {
     const h = harness({ judge: () => Promise.resolve({ close: false, reason: "等上游回覆維護狀態", followUp: true }) });
     await h.say("VPS 什麼時候好？");
     h.clock.value += 13 * HOUR;
@@ -329,7 +330,10 @@ describe("結單缺口（2026-12-15）", () => {
     h.clock.value += 12 * HOUR;
     await h.coordinator.sweepClosable(h.clock.value);
     await h.coordinator.sweepClosable(h.clock.value + HOUR);
-    expect(h.followUps).toEqual(["25:等上游回覆維護狀態"]);
+    expect(h.asked).toHaveLength(1);
+    expect(h.asked[0]).toContain("等上游回覆維護狀態");
+    expect(h.store.getTicket("c1")?.state).toBe("WAITING_STAFF");
+    expect(h.store.openRelays("c1")).toHaveLength(1);
     expect(h.requests).toEqual([]);
   });
 });
