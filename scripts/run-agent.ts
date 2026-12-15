@@ -6,7 +6,7 @@ import {
   type Embedder, type KnowledgeRetriever, createImageDescriber, describeImages } from "@support-ai-agent/agent";
 import { AgentStore, type TicketRecord } from "@support-ai-agent/store";
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
-import { AgentSetupError, agentPaths, loadAgentDiscordConfig, orderReviewMode, prepareAgentProviders } from "./lib/agent-setup.js";
+import { AgentSetupError, agentPaths, demoServiceConfig, loadAgentDiscordConfig, orderReviewMode, prepareAgentProviders } from "./lib/agent-setup.js";
 import { coreActionExecutor, validateActionParams, customerToolsFor, docsRetriever, loadDocPages, publicFailure, setFailureLogger, ticketGreetingFor } from "./lib/agent-services.js";
 import { DiscordAgentAdapter } from "./lib/discord-agent.js";
 import { attachPublicAgent } from "./lib/public-agent.js";
@@ -100,6 +100,9 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   await client.login(config.botToken);
   await ready;
   if (!client.isReady()) throw new AgentSetupError("Discord 連線未就緒");
+  // 演示用服務還開著時每次啟動都提醒（演示完要移除 DEMO_SERVICE_* 環境變數）。
+  const demo = demoServiceConfig(env);
+  if (demo) log({ event: "demo_service_enabled", externalId: demo.externalId });
   log({ event: "agent_ready", mode: config.mode, liveCategories: [...config.liveCategoryIds], serverActions: allowWrites,
     docs: !!docs, embeddings: !!embedder, knowledge: store.activeKnowledge().length });
   // 斜線指令需要 bot 邀請時含 applications.commands 範圍；失敗不影響客服單處理。

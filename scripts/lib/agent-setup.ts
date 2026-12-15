@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { isCanonicalDiscordSnowflake } from "@support-ai-agent/contracts";
+import { isCanonicalDiscordSnowflake, type ActorContext, type CustomerIdentity, type HostingService } from "@support-ai-agent/contracts";
 import type { DeliveryMode } from "@support-ai-agent/store";
 import {
   VerifiedWhmcsCustomerResolver, WhmcsAccountReader, WhmcsCustomerIdentityResolver, WhmcsHostingServiceProvider, WhmcsInvoicePermissionError, WhmcsInvoiceProvider,
@@ -85,6 +85,46 @@ export function loadAgentDiscordConfig(env: Environment): DiscordAgentConfig & {
   };
 }
 
+/** 演示用服務的對應（DEMO_SERVICE_USER_ID＋DEMO_SERVICE_EXTERNAL_ID）。 */
+export interface DemoService { readonly discordUserId: string; readonly externalId: string; readonly name: string }
+
+export function demoServiceConfig(env: Environment): DemoService | undefined {
+  const user = optionalSnowflake(env, "DEMO_SERVICE_USER_ID");
+  const externalId = env.DEMO_SERVICE_EXTERNAL_ID?.trim();
+  if (!user && !externalId) return undefined;
+  // 外部 ID 要遠大於 WHMCS 服務 ID，避免和真實客戶的服務撞號。
+  if (!user || !externalId || !/^9\d{8,15}$/u.test(externalId)) {
+    throw new AgentSetupError("DEMO_SERVICE_USER_ID 與 DEMO_SERVICE_EXTERNAL_ID 要一起設定，外部 ID 需為 9 開頭的 9～16 位數字");
+  }
+  return { discordUserId: user, externalId, name: env.DEMO_SERVICE_NAME?.trim().slice(0, 100) || "演示用伺服器" };
+}
+
+/**
+ * 演示用服務（2026-12-16 擁有者決定，向指導老師實機演示用）：指定的 Discord 帳號名下多一個服務，
+ * 對應到面板上 External ID 為 DEMO_SERVICE_EXTERNAL_ID 的伺服器（不在 WHMCS 裡）。
+ * 這會跳過「歸屬一律由 WHMCS 核對」的規則，只對這一個帳號、這一台伺服器生效；演示完要移除這兩個環境變數。
+ */
+export function withDemoService<T extends { listForCustomer(customer: CustomerIdentity, actor: ActorContext): Promise<readonly HostingService[]>;
+  findByReference(serviceRef: string, actor: ActorContext): Promise<HostingService | null> }>(
+  provider: T, demo: DemoService, resolveActor: (actor: ActorContext) => Promise<CustomerIdentity | null>) {
+  const ref = `whmcs-service:${demo.externalId}`;
+  const service = (customer: CustomerIdentity): HostingService =>
+    ({ serviceRef: ref, customerRef: customer.customerRef, displayName: demo.name, status: "active", runtimeProvider: "pterodactyl" });
+  const isDemo = (actor: ActorContext) => actor.actor.discordUserId === demo.discordUserId;
+  return {
+    async listForCustomer(customer: CustomerIdentity, actor: ActorContext): Promise<readonly HostingService[]> {
+      const services = await provider.listForCustomer(customer, actor);
+      return isDemo(actor) && !services.some(item => item.serviceRef === ref) ? [...services, service(customer)] : services;
+    },
+    async findByReference(serviceRef: string, actor: ActorContext): Promise<HostingService | null> {
+      if (serviceRef !== ref) return provider.findByReference(serviceRef, actor);
+      if (!isDemo(actor)) return null;
+      const customer = await resolveActor(actor);
+      return customer ? service(customer) : null;
+    }
+  };
+}
+
 /**
  * WHMCS 與 Pterodactyl 介接器。只有正式模式且 AGENT_ALLOW_SERVER_ACTIONS=true 時，
  * Panel 介面才允許非 GET 請求；否則所有寫入在網路層就被擋下。
@@ -93,6 +133,7 @@ export function prepareAgentProviders(env: Environment, fetchImpl: typeof fetch 
   const whmcs = { baseUrl: required(env, "WHMCS_BASE_URL"), apiIdentifier: required(env, "WHMCS_API_IDENTIFIER"), apiSecret: required(env, "WHMCS_API_SECRET") };
   const identities = new VerifiedWhmcsCustomerResolver(new WhmcsCustomerIdentityResolver(whmcs, fetchImpl), whmcs, fetchImpl);
   const allowWrites = deliveryMode(env) === "live" && env.AGENT_ALLOW_SERVER_ACTIONS === "true";
+  const demo = demoServiceConfig(env);
   const panelFetch: typeof fetch = (url, init) => {
     if (!allowWrites && (init?.method ?? "GET") !== "GET") return Promise.reject(new AgentSetupError("伺服器寫入操作未啟用"));
     return fetchImpl(url, init);
@@ -104,7 +145,9 @@ export function prepareAgentProviders(env: Environment, fetchImpl: typeof fetch 
   const accounts = new WhmcsAccountReader(whmcs, fetchImpl);
   const support = new HostingSupportService({
     identityResolver: identities,
-    hostingServices: new WhmcsHostingServiceProvider(whmcs, identities, fetchImpl),
+    hostingServices: demo
+      ? withDemoService(new WhmcsHostingServiceProvider(whmcs, identities, fetchImpl), demo, actor => identities.resolveActor(actor))
+      : new WhmcsHostingServiceProvider(whmcs, identities, fetchImpl),
     invoices: {
       async find(ref, actor) {
         try { return await invoices.find(ref, actor); }
