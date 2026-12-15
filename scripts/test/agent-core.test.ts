@@ -297,6 +297,23 @@ describe("TicketCoordinator", () => {
     expect(h.sent.at(-1)).toContain("還在跟同事確認");
   });
 
+  it("提醒用完後改成每天提醒一次，不會停", async () => {
+    const h = harness({ mode: "live", steps: [call("ask_staff", { question: "退款？", customer_notice: "我請同事確認。" })] });
+    h.say("我要退款");
+    await h.coordinator.idle();
+    const start = h.store.openRelays("c1")[0]!.createdAt;
+    // 15、60、180、300、420、540 分鐘六次之後，每 24 小時一次。
+    for (const minute of [15, 60, 180, 300, 420, 540]) await h.coordinator.remindStaleQuestions(start + minute * 60_000);
+    expect(h.reminders).toHaveLength(6);
+    await h.coordinator.remindStaleQuestions(start + 20 * 60 * 60_000);
+    expect(h.reminders).toHaveLength(6);
+    await h.coordinator.remindStaleQuestions(start + (540 + 1440) * 60_000);
+    await h.coordinator.remindStaleQuestions(start + (540 + 1441) * 60_000);
+    expect(h.reminders).toHaveLength(7);
+    await h.coordinator.remindStaleQuestions(start + (540 + 2880) * 60_000);
+    expect(h.reminders).toHaveLength(8);
+  });
+
   it("代理發生錯誤時改為問真人，不丟下客戶", async () => {
     const h = harness({ mode: "live", steps: () => { throw new Error("模型掛了"); } });
     h.say("伺服器開不起來");

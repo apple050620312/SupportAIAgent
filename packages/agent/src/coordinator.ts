@@ -43,9 +43,23 @@ export interface StaffChannel {
   followUpNeeded?(ticket: TicketRecord, idleHours: number, reason: string): Promise<void>;
 }
 
-/** 提醒時間點（從提問起算的分鐘數）；超過最後一個後依最後間隔重複，最多提醒 MAX_REMINDERS 次。 */
+/**
+ * 提醒時間點（從提問起算的分鐘數）；超過最後一個後依最後間隔重複，共 MAX_REMINDERS 次；
+ * 之後改成每天提醒一次，直到有人回答（2026-12-15 擁有者決定：不能讓提問沒人管）。
+ */
 const REMIND_AFTER_MINUTES = { normal: [15, 60, 180], urgent: [5, 15, 30] } as const;
 const MAX_REMINDERS = 6;
+const DAILY_MINUTES = 24 * 60;
+/** 第 n 次（從 0 起算）提醒的時間點。 */
+export function reminderDueMinutes(urgent: boolean, n: number): number {
+  const schedule = REMIND_AFTER_MINUTES[urgent ? "urgent" : "normal"];
+  const last = schedule[schedule.length - 1]!;
+  const step = last - (schedule[schedule.length - 2] ?? 0);
+  const frequent = (index: number) => index < schedule.length ? schedule[index]! : last + (index - schedule.length + 1) * step;
+  return n < MAX_REMINDERS ? frequent(n) : frequent(MAX_REMINDERS - 1) + (n - MAX_REMINDERS + 1) * DAILY_MINUTES;
+}
+/** 等客戶確認的操作超過這段時間沒有回應就失效（2026-12-15 擁有者決定），之後照一般閒置規則判斷結單。 */
+const CUSTOMER_CONFIRM_TTL_MS = 24 * 60 * 60_000;
 /** 第幾次提醒時順便告訴客戶還在確認中。 */
 const CUSTOMER_UPDATE_AT_REMINDER = 2;
 /** 問題連同後來的補充資料（給代理看的完整脈絡）。 */
@@ -447,6 +461,13 @@ export class TicketCoordinator {
       }
       return;
     }
+    // 等客戶確認的操作放太久：失效（客戶之後按按鈕會看到已失效），不讓它擋住結單判斷。
+    for (const action of store.pendingActions(channelId)) {
+      if (action.status !== "pending_customer" || now - action.createdAt < CUSTOMER_CONFIRM_TTL_MS) continue;
+      if (store.transitionAction(action.id, ["pending_customer"], "expired")) {
+        store.logEvent("action_expired", channelId, { actionId: action.id, kind: action.kind, waitedHours: Math.round((now - action.createdAt) / 3_600_000) });
+      }
+    }
     if (store.openRelays(channelId).length || store.pendingActions(channelId).length) return;
     // AI 負責但從來沒有回覆過客戶（例如真人處理到一半交還）：先接續回覆一次，不直接進結單判斷。
     if (!human && this.#neverReplied(ticket) && lastVisible(ticket, store.transcript(channelId, 20))?.role !== "customer") {
@@ -493,12 +514,7 @@ export class TicketCoordinator {
 
   async remindStaleQuestions(now = Date.now()): Promise<void> {
     for (const relay of this.deps.store.allOpenRelays()) {
-      if (relay.reminders >= MAX_REMINDERS) continue;
-      const schedule = REMIND_AFTER_MINUTES[relay.urgent ? "urgent" : "normal"];
-      const last = schedule[schedule.length - 1]!;
-      const dueMinutes = relay.reminders < schedule.length
-        ? schedule[relay.reminders]!
-        : last + (relay.reminders - schedule.length + 1) * (last - (schedule[schedule.length - 2] ?? 0));
+      const dueMinutes = reminderDueMinutes(relay.urgent, relay.reminders);
       const waited = Math.floor((now - relay.createdAt) / 60_000);
       if (waited < dueMinutes) continue;
       const ticket = this.deps.store.getTicket(relay.channelId);

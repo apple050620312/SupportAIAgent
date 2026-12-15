@@ -289,6 +289,23 @@ describe("結單缺口（2026-12-15）", () => {
     expect(h.requests).toEqual(["已說明購買方式"]);
   });
 
+  it("等客戶確認的操作超過 24 小時就失效，不再擋住結單判斷", async () => {
+    let calls = 0;
+    const h = harness({ judge: () => { calls++; return Promise.resolve({ close: true, reason: "超過兩天沒有收到回覆" }); } });
+    await h.say("幫我重開");
+    const action = h.store.createAction({ channelId: "c1", kind: "restart", serviceRef: "whmcs-service:1", params: {}, risk: "low",
+      reason: "卡住", status: "pending_customer", ticketRevision: h.store.getTicket("c1")!.revision });
+    h.clock.value += 13 * HOUR;
+    await h.coordinator.sweepClosable(h.clock.value);
+    expect(calls).toBe(0);
+    expect(h.store.getAction(action.id)?.status).toBe("pending_customer");
+    h.clock.value += 12 * HOUR;
+    await h.coordinator.sweepClosable(h.clock.value);
+    expect(h.store.getAction(action.id)?.status).toBe("expired");
+    expect(h.store.eventsFor("c1").some(event => event.type === "action_expired")).toBe(true);
+    expect(calls).toBe(1);
+  });
+
   it("答應會再回覆卻閒置超過 24 小時，提醒客服跟進一次", async () => {
     const h = harness({ judge: () => Promise.resolve({ close: false, reason: "等上游回覆維護狀態", followUp: true }) });
     await h.say("VPS 什麼時候好？");

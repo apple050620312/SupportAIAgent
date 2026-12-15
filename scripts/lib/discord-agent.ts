@@ -411,7 +411,9 @@ export class DiscordAgentAdapter {
         await this.#postQuestion(ticket, relay, `📎 **${relay.urgent ? "緊急提問" : "提問"}有新的補充資料**`);
       },
       remindQuestion: async (ticket, relay, waitedMinutes) => {
-        await this.#postQuestion(ticket, relay, `⏰ **${relay.urgent ? "緊急提問" : "提問"}已等待 ${waitedMinutes} 分鐘，客戶還在等**`);
+        const waited = waitedMinutes >= 2 * 24 * 60 ? `${Math.floor(waitedMinutes / (24 * 60))} 天`
+          : waitedMinutes >= 120 ? `${Math.floor(waitedMinutes / 60)} 小時` : `${waitedMinutes} 分鐘`;
+        await this.#postQuestion(ticket, relay, `⏰ **${relay.urgent ? "緊急提問" : "提問"}已等待 ${waited}，客戶還在等**`);
       },
       relayReplied: async (ticket, relay, reply) => {
         await this.#post("relayLog", { accent: ACCENT.info, header: `🤖 **AI 已依 <@${relay.answeredBy ?? ""}> 的回答${reply.delivered ? "回覆客戶" : "產生回覆（測試模式，未送出）"}**${where(ticket, "")}`,
