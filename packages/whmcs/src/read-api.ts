@@ -53,7 +53,8 @@ export class WhmcsReadApi {
     this.#fetch = fetchImpl;
   }
 
-  async read(action: "GetClientsDetails" | "GetClientsProducts" | InvoiceReadAction | WhmcsAccountAction, parameters: Record<string, string>) {
+  /** maxBytes：回應大小上限（預設 512 KB；產品目錄含所有產品的說明與價格，需要較大）。 */
+  async read(action: "GetClientsDetails" | "GetClientsProducts" | InvoiceReadAction | WhmcsAccountAction, parameters: Record<string, string>, maxBytes?: number) {
     const body = new URLSearchParams({
       ...parameters, action, identifier: this.#identifier, secret: this.#secret, responsetype: "json"
     });
@@ -61,7 +62,7 @@ export class WhmcsReadApi {
     const accountRead = (WHMCS_ACCOUNT_ACTIONS as readonly string[]).includes(action);
     const result = record(await readJson(this.#fetch, this.#endpoint, {
       method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body
-    }).catch((error: unknown) => {
+    }, false, maxBytes).catch((error: unknown) => {
       if (invoiceRead && error instanceof ProviderReadError && (error.httpStatus === 401 || error.httpStatus === 403)) {
         throw new WhmcsInvoicePermissionError(action);
       }

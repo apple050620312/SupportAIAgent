@@ -54,7 +54,7 @@ export function safeLabel(value: unknown): string {
 }
 
 export async function readJson(
-  fetchImpl: typeof fetch, url: URL, init: RequestInit, allowNotFound = false
+  fetchImpl: typeof fetch, url: URL, init: RequestInit, allowNotFound = false, maxBytes = 524_288
 ): Promise<unknown> {
   try {
     const response = await fetchImpl(url.href, {
@@ -80,7 +80,7 @@ export async function readJson(
         const { done, value } = await reader.read();
         if (done) break;
         size += value.byteLength;
-        if (size > 524_288) throw new ProviderReadError("response");
+        if (size > maxBytes) throw new ProviderReadError("response");
         body += decoder.decode(value, { stream: true });
       }
       try {

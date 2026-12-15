@@ -224,9 +224,13 @@ export class WhmcsAccountReader {
    */
   async allProducts(): Promise<{ productId: string | null; groupId: string | null; group: string | null; type: string | null; name: string | null;
     module: string | null; payType: string | null; hidden: boolean; retired: boolean }[]> {
-    const response = await this.#api.read("GetProducts", {});
+    const response = await this.#api.read("GetProducts", {}, 16 * 1024 * 1024);
     const flag = (value: unknown) => value === true || value === 1 || value === "1" || value === "on";
-    return rows(response, "products", "product").map(p => ({
+    // 一般是 { products: { product: [...] } }；保險起見也接受以 ID 為鍵的物件。
+    const wrapper = response.products;
+    const inner = wrapper && typeof wrapper === "object" ? (wrapper as Record<string, unknown>).product : undefined;
+    const items = Array.isArray(inner) ? inner : inner && typeof inner === "object" ? Object.values(inner) : [];
+    return items.filter((item): item is Record<string, unknown> => !!item && typeof item === "object").map(p => ({
       productId: text(p.pid), groupId: text(p.gid), group: text(p.groupname), type: text(p.type), name: text(p.name),
       module: text(p.module), payType: text(p.paytype), hidden: flag(p.hidden), retired: flag(p.retired)
     }));
