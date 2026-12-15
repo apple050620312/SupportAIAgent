@@ -155,7 +155,9 @@ export class WhmcsOrderDesk {
     const ip = text(order.ipaddress);
     let sameIpOtherClients = 0;
     if (ip) {
-      if (!this.#recent || this.now() - this.#recent.at >= 5 * 60_000) {
+      // 快取裡沒有這張訂單（快取之後才下的單），就重新讀取，避免漏掉之後才出現的同 IP 訂單。
+      const cachedThisOrder = this.#recent?.orders.some(item => text(item.id) === summary.orderId) ?? false;
+      if (!this.#recent || !cachedThisOrder || this.now() - this.#recent.at >= 5 * 60_000) {
         this.#recent = { at: this.now(), orders: rows(await this.#api.read("GetOrders", { limitstart: "0", limitnum: String(RECENT_ORDERS) }, BIG), "orders", "order") };
       }
       const recent = this.#recent.orders;
