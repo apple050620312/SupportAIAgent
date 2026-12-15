@@ -45,6 +45,11 @@ describe("verified WHMCS client candidate", () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(json({ result: "success", client: { id: 1, status } }));
     await expect(new VerifiedWhmcsCustomerResolver(candidates, config, fetchMock).resolveActor(actor)).rejects.toThrow();
   });
+  it("帳戶不是啟用中時附上可以告訴代理的原因", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(json({ result: "success", client: { id: 1, status: "Inactive" } }));
+    await expect(new VerifiedWhmcsCustomerResolver(candidates, config, fetchMock).resolveActor(actor))
+      .rejects.toMatchObject({ reason: "policy", detail: expect.stringContaining("未啟用（Inactive）") as unknown });
+  });
   it.each([
     { result: "success", client: { id: 2, status: "Active" } },
     { result: "success", client: { id: 1, userid: 2, status: "Active" } },
