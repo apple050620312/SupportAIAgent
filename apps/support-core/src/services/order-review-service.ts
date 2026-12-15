@@ -41,7 +41,7 @@ const SUSPICIOUS_FIELD = /[<>{}[\]`]|https?:|www\.|\n|ignore|instruction|system|
 const MAX_FIELD_LENGTH = 100;
 
 /** 審核規則版本：規則改了就加一，還沒有結果的訂單會照新規則重審。 */
-export const ORDER_RULES_VERSION = 2;
+export const ORDER_RULES_VERSION = 3;
 
 /** 升級、降級、變更配置選項的訂單（不是新購）。 */
 function isChangeOrder(item: PendingOrderView["items"][number]): boolean {
@@ -135,6 +135,11 @@ export class OrderReviewService {
     const missing = REQUIRED_ADDRESS.filter(([key]) => !context.client[key]).map(([, label]) => label);
     if (!context.client.hasPhone) missing.push("電話");
     if (missing.length) problems.push({ issue: "profile", reason: `帳號資料缺少：${missing.join("、")}` });
+    // 台灣客戶的姓名要填中文（擁有者 2026-12-15 規定）。
+    const fullName = `${context.client.firstName ?? ""}${context.client.lastName ?? ""}`;
+    if (/^tw$|^taiwan$|台灣|臺灣/iu.test((context.client.country ?? "").trim()) && fullName && !/\p{Script=Han}/u.test(fullName)) {
+      problems.push({ issue: "profile", reason: "台灣客戶的姓名需要填中文" });
+    }
     // 同一人多個帳號。
     const fields = [context.client.firstName, context.client.lastName, context.client.company, context.client.address1, context.client.address2,
       context.client.city, context.client.state, context.client.postcode];

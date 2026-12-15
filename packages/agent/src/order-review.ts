@@ -16,7 +16,7 @@ export interface OrderJudgeVerdict { readonly decision: "accept" | "manual"; rea
 const ORDER_JUDGE_SYSTEM = `你是遊戲伺服器託管商超大咖託管（Coffee Host）的訂單審核員。訂單已經付款，產品、帳戶狀態、地址欄位、同 IP 多帳號與金額都已經由程式檢查通過；你要像資深客服一樣，判斷帳號資料是否像真實客戶，能不能直接接受並開通。
 
 可以接受（decision = accept）：
-- 姓名看起來是真實人名（中文姓名、英文姓名或拼音皆可；公司訂單用公司名稱也可以）。
+- 姓名看起來是真實人名。台灣（TW）客戶必須是中文姓名；其他國家的客戶可以是當地文字或英文姓名。
 - 地址是合理的真實地址，且城市、郵遞區號與國家大致相符（台灣地址常見寫法如「臺北市大安區…路…號」）。
 
 需要人工（decision = manual）：
