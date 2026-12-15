@@ -40,7 +40,7 @@ describe("訂單審核規則（Support Core）", () => {
     expect(judge).toHaveBeenCalledWith(expect.not.objectContaining({ email: expect.anything() as unknown }), undefined);
     const unpaid = await new OrderReviewService(provider(() => context({ paymentStatus: "Unpaid" })).orders, judge).review("100");
     expect(unpaid.verdict).toBe("unpaid");
-    expect(judge).toHaveBeenCalledTimes(1);
+    expect(judge).toHaveBeenCalledTimes(2);
   });
 
   it.each([
@@ -59,6 +59,13 @@ describe("訂單審核規則（Support Core）", () => {
     const result = await new OrderReviewService(provider(() => context(overrides, client)).orders, judge).review("100");
     expect(result).toMatchObject({ verdict: "manual", issue });
     expect(judge).not.toHaveBeenCalled();
+  });
+
+  it("模型兩次判斷不一致時轉人工", async () => {
+    const answers = [{ decision: "accept" as const, category: "other" as const, reasons: ["正常"] }, { decision: "manual" as const, category: "profile" as const, reasons: ["姓名像暱稱"] }];
+    const judge = vi.fn<OrderJudge>(() => Promise.resolve(answers.shift()!));
+    expect(await new OrderReviewService(provider(() => context()).orders, judge).review("100")).toMatchObject({ verdict: "manual", issue: "profile" });
+    expect(judge).toHaveBeenCalledTimes(2);
   });
 
   it("指定的產品 ID 轉人工；模型判斷姓名有問題時歸類為帳號資料", async () => {

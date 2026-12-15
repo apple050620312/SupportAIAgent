@@ -128,13 +128,16 @@ export class OrderReviewService {
     if (problems.length) return { ...base, verdict: "manual", issue: problems[0]!.issue, reasons: [...new Set(problems.map(problem => problem.reason))] };
 
     if (!this.judge) return { ...base, verdict: "manual", issue: "other", reasons: ["沒有設定審核模型"] };
-    const verdict = await this.judge({
+    const input: OrderJudgeInput = {
       name: [context.client.firstName, context.client.lastName].filter(Boolean).join(" "), company: context.client.company,
       address: { address1: context.client.address1, address2: context.client.address2, city: context.client.city, state: context.client.state,
         postcode: context.client.postcode, country: context.client.country },
       accountCreated: context.client.createdDate, emailVerified: context.client.emailVerified,
       items: context.items.map(itemLabel), amount: context.amount, paymentMethod: context.invoice?.paymentMethod ?? null, promoCode: context.promoCode
-    }, signal);
+    };
+    // 模型對邊界案例（例如姓名像暱稱）的判斷不穩定：連續兩次都說接受才算接受，否則採用要人工的那次。
+    const first = await this.judge(input, signal);
+    const verdict = first.decision === "accept" ? await this.judge(input, signal) : first;
     if (verdict.decision === "accept") return { ...base, verdict: "accept", issue: null, reasons: verdict.reasons.length ? verdict.reasons : ["所有檢查都通過"] };
     return { ...base, verdict: "manual", issue: verdict.category === "profile" ? "profile" : "other", reasons: verdict.reasons.length ? verdict.reasons : ["審核模型判斷需要人工確認"] };
   }
