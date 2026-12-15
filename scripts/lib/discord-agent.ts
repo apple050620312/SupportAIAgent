@@ -202,9 +202,10 @@ export class DiscordAgentAdapter {
 
   delivery(): TicketDelivery {
     return {
-      sendToCustomer: async (ticket, text, options) => {
+      sendToCustomer: async (ticket, text, options, sources) => {
         const channel = await this.#textChannel(ticket.channelId);
         let first: string | undefined;
+        const ids: string[] = [];
         // 給客戶的回覆用一般訊息內文（不是 Components V2），Discord 才會產生連結預覽。
         for (const content of contentChunks(text)) {
           // 客服單內可以提及人：只通知這張單的客戶與在單裡發言過的人、客服與管理員身分組，每則最多 5 人，
@@ -214,7 +215,10 @@ export class DiscordAgentAdapter {
           const sent = await channel.send({ content, ...reply,
             allowedMentions: { ...this.#ticketMentions(ticket, text), repliedUser: !first && options?.ping === true } });
           first ??= sent.id;
+          ids.push(sent.id);
         }
+        // 記下回覆在回應哪些客戶訊息；客戶之後把它們刪掉，AI 的回覆也跟著刪（見 reply-cleanup.ts）。
+        this.store.linkReplies(ticket.channelId, ids, sources ?? []);
         return first!;
       },
       postPreview: async (ticket, preview) => {

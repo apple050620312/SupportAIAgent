@@ -112,8 +112,10 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
       // 一般訊息內文才有連結預覽；公開頻道的提及只顯示不通知。
       const [first, ...rest] = contentChunks(text.slice(0, 3_900));
       // 回覆提問者並通知他（reply mention）；內文裡的其他提及只顯示不通知。
-      await message.reply({ content: first!, allowedMentions: { parse: [], repliedUser: true } });
-      for (const content of rest) await (message.channel as TextChannel).send({ content, allowedMentions: { parse: [] } });
+      const ids = [(await message.reply({ content: first!, allowedMentions: { parse: [], repliedUser: true } })).id];
+      for (const content of rest) ids.push((await (message.channel as TextChannel).send({ content, allowedMentions: { parse: [] } })).id);
+      // 提問者之後刪掉提問，AI 的回答也跟著刪（見 reply-cleanup.ts）。
+      deps.store.linkReplies(`public:${message.channelId}`, ids, [message.id]);
       deps.store.logEvent("reply", null, { public: true, decision: decision.type });
     } finally {
       busy.delete(message.channelId);
@@ -137,8 +139,9 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
     if (!text || /^NO_REPLY\b/u.test(text)) return;
     const [first, ...rest] = contentChunks(text.slice(0, 3_900));
     const payload = { content: first!, allowedMentions: { parse: [] as [], repliedUser: false } } as const;
-    await (source ? source.reply(payload) : channel.send(payload));
-    for (const content of rest) await channel.send({ content, allowedMentions: { parse: [] } });
+    const ids = [(await (source ? source.reply(payload) : channel.send(payload))).id];
+    for (const content of rest) ids.push((await channel.send({ content, allowedMentions: { parse: [] } })).id);
+    if (source) deps.store.linkReplies(relay.channelId.split(":").slice(0, 2).join(":"), ids, [source.id]);
   });
   deps.log({ event: "public_agent_ready", channels: [...channels] });
   return () => { client.off(Events.MessageCreate, listener); };

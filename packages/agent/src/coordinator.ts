@@ -8,7 +8,8 @@ import type { AgentDecision, CustomerTools, KnowledgeRetriever, PendingActionVie
 /** 把代理要說的話送到客戶面前（正式模式）或審閱討論串（測試模式）。 */
 export interface TicketDelivery {
   /** 正式模式：發到客服單頻道，回傳第一則訊息 ID。 */
-  sendToCustomer(ticket: TicketRecord, text: string, options?: { readonly replyTo?: string; readonly ping?: boolean }): Promise<string>;
+  /** sources：這則回覆在回應的客戶訊息 ID；客戶把它們全部刪掉時，AI 的回覆也跟著刪除。 */
+  sendToCustomer(ticket: TicketRecord, text: string, options?: { readonly replyTo?: string; readonly ping?: boolean }, sources?: readonly string[]): Promise<string>;
   /** 測試模式：貼到私人審閱討論串並附回饋按鈕，回傳訊息 ID。 */
   postPreview(ticket: TicketRecord, preview: { kind: "reply" | "notice" | "action"; text: string; note?: string }): Promise<string>;
   /** 每次詢問模式的同意按鈕（正式模式給客戶按；測試模式貼在審閱討論串）。 */
@@ -697,7 +698,7 @@ export class TicketCoordinator {
     const at = createdAt === undefined ? {} : { createdAt };
     const delivered = ticket.mode === "live";
     const id = delivered
-      ? await this.deps.delivery.sendToCustomer(ticket, text, reply)
+      ? await this.deps.delivery.sendToCustomer(ticket, text, reply, replySources(this.deps.store.transcript(ticket.channelId, 30)))
       : await this.deps.delivery.postPreview(ticket, { kind, text, ...(note ? { note } : {}) });
     this.deps.store.appendMessage({ id, channelId: ticket.channelId, role: "agent", authorId: null, content: text, delivered, ...at });
     return { messageId: id, text, delivered };
@@ -841,4 +842,18 @@ export class TicketCoordinator {
     const lines = recent.map(message => `${message.role === "customer" ? "客戶" : message.role === "staff" ? "客服" : message.role === "agent" ? "AI" : "系統"}：${message.content.replace(/\s+/gu, " ").slice(0, 300)}`);
     return [`分類：${ticket.categoryLabel ?? "未知"}`, ...(ticket.serviceRef ? [`服務：${ticket.serviceRef}`] : []), ...lines].join("\n").slice(0, 3_000);
   }
+}
+
+/**
+ * AI 這次回覆在回應哪些客戶訊息：從最新往回找，跳過 AI 剛送出的訊息，
+ * 收集連續的客戶訊息，遇到更早的 AI 訊息就停（客服與系統訊息略過）。
+ */
+export function replySources(transcript: readonly TranscriptMessage[]): string[] {
+  const sources: string[] = [];
+  for (let index = transcript.length - 1; index >= 0; index--) {
+    const message = transcript[index]!;
+    if (message.role === "agent") { if (sources.length) break; continue; }
+    if (message.role === "customer") sources.push(message.id);
+  }
+  return sources.reverse();
 }

@@ -10,6 +10,7 @@ import { AgentSetupError, agentPaths, loadAgentDiscordConfig, prepareAgentProvid
 import { coreActionExecutor, validateActionParams, customerToolsFor, docsRetriever, loadDocPages, publicFailure, setFailureLogger, ticketGreetingFor } from "./lib/agent-services.js";
 import { DiscordAgentAdapter } from "./lib/discord-agent.js";
 import { attachPublicAgent } from "./lib/public-agent.js";
+import { DEFAULT_REPLY_TRACK_DAYS, ReplyCleanup } from "./lib/reply-cleanup.js";
 import { loadTicketKnowledge } from "./lib/ticket-support-setup.js";
 
 // 推理模型不支援 temperature，AI SDK 每次呼叫都會警告；這不影響結果，關掉以免洗版。
@@ -86,6 +87,10 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   });
   adapter.bind(coordinator);
   const detach = adapter.attach();
+  // 客戶刪掉訊息時，AI 對它的回覆也跟著刪；追蹤天數 AGENT_REPLY_TRACK_DAYS（預設 7 天，0 關閉）。
+  const trackDays = Number(env.AGENT_REPLY_TRACK_DAYS ?? DEFAULT_REPLY_TRACK_DAYS);
+  const cleanup = trackDays > 0 ? new ReplyCleanup(client, store, log, trackDays) : undefined;
+  const detachCleanup = cleanup?.attach();
 
   const ready = once(client, Events.ClientReady, { signal: AbortSignal.timeout(30_000) });
   await client.login(config.botToken);
@@ -100,6 +105,9 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   void accounts.permissionReport().then(report => log({ event: "whmcs_permissions", ...report }))
     .catch(error => log({ event: "whmcs_permissions_failed", error: error instanceof Error ? error.message : String(error) }));
   await adapter.scan().catch(error => log({ event: "scan_failed", error: error instanceof Error ? error.message : String(error) }));
+  // 補查離線期間被刪掉的訊息（背景執行，不擋啟動）。
+  void cleanup?.reconcile().then(result => log({ event: "reply_cleanup_reconciled", ...result }))
+    .catch(error => log({ event: "reply_cleanup_failed", error: error instanceof Error ? error.message : String(error) }));
   // 每分鐘檢查太久沒人回答的提問，提醒管理頻道。
   const reminder = setInterval(() => {
     coordinator.remindStaleQuestions().catch(error => log({ event: "remind_failed", error: error instanceof Error ? error.message : String(error) }));
@@ -118,6 +126,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     clearInterval(reminder);
     clearInterval(closer);
     publicAgent?.();
+    detachCleanup?.();
     detach();
     coordinator.dispose();
     await client.destroy();

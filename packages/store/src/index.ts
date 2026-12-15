@@ -151,7 +151,7 @@ export interface FeedbackRecord {
 export type AgentEventType =
   | "ticket_opened" | "turn" | "reply" | "ask_staff" | "staff_answered" | "handoff" | "human_takeover" | "returned_to_ai" | "reply_corrected"
   | "action_requested" | "action_executed" | "action_rejected" | "action_reviewed" | "permission_set" | "ticket_closed" | "learned" | "knowledge_revoked" | "knowledge_approved" | "knowledge_rejected" | "error"
-  | "close_requested" | "close_request_cancelled" | "close_forced" | "ticket_reopened" | "reply_skipped";
+  | "close_requested" | "close_request_cancelled" | "close_forced" | "ticket_reopened" | "reply_skipped" | "reply_deleted";
 
 export interface AgentMetrics {
   readonly ticketsOpened: number;
@@ -219,6 +219,13 @@ CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id TEXT, type TEXT NOT NULL, at INTEGER NOT NULL, data TEXT
 );
 CREATE INDEX IF NOT EXISTS events_at ON events(at);
+CREATE TABLE IF NOT EXISTS reply_links (
+  reply_id TEXT NOT NULL, source_id TEXT NOT NULL, channel_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+  source_deleted INTEGER NOT NULL DEFAULT 0, reply_deleted INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (reply_id, source_id)
+);
+CREATE INDEX IF NOT EXISTS reply_links_source ON reply_links(source_id);
+CREATE INDEX IF NOT EXISTS reply_links_created ON reply_links(created_at);
 CREATE TABLE IF NOT EXISTS staff_notices (
   message_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, kind TEXT NOT NULL, ref_id TEXT NOT NULL, created_at INTEGER NOT NULL
 );
@@ -331,6 +338,7 @@ export class AgentStore {
     }
     if (!messageColumns.includes("images")) this.#db.exec("ALTER TABLE messages ADD COLUMN images TEXT");
     if (!messageColumns.includes("image_notes")) this.#db.exec("ALTER TABLE messages ADD COLUMN image_notes TEXT");
+    if (!messageColumns.includes("deleted")) this.#db.exec("ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0");
     const knowledgeColumns = (this.#db.prepare("PRAGMA table_info(knowledge)").all() as { name: string }[]).map(column => column.name);
     const relayColumns = (this.#db.prepare("PRAGMA table_info(relays)").all() as { name: string }[]).map(column => column.name);
     if (!relayColumns.includes("urgent")) {
@@ -451,9 +459,60 @@ export class AgentStore {
 
   /** 最近的 limit 則訊息，依時間由舊到新。 */
   transcript(channelId: string, limit = 60): TranscriptMessage[] {
-    const rows = this.#db.prepare(`SELECT * FROM (SELECT *, rowid AS seq FROM messages WHERE channel_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?)
+    const rows = this.#db.prepare(`SELECT * FROM (SELECT *, rowid AS seq FROM messages WHERE channel_id = ? AND deleted = 0 ORDER BY created_at DESC, rowid DESC LIMIT ?)
       ORDER BY created_at ASC, seq ASC`).all(channelId, limit) as Row[];
     return rows.map(messageFrom);
+  }
+
+  /** 訊息在 Discord 上被刪除：保留紀錄（去重用），但不再出現在逐字稿。 */
+  markMessageDeleted(id: string): void {
+    this.#db.prepare("UPDATE messages SET deleted = 1 WHERE id = ?").run(id);
+  }
+
+  // ── AI 回覆與來源訊息的對應（來源被刪就刪掉 AI 的回覆） ──────
+
+  /** 記錄 AI 的回覆（可能分成多則）是在回應哪些訊息。 */
+  linkReplies(channelId: string, replyIds: readonly string[], sourceIds: readonly string[]): void {
+    if (!replyIds.length || !sourceIds.length) return;
+    const insert = this.#db.prepare("INSERT OR IGNORE INTO reply_links (reply_id, source_id, channel_id, created_at) VALUES (?, ?, ?, ?)");
+    const at = this.#now();
+    this.transaction(() => { for (const reply of replyIds) for (const source of sourceIds) insert.run(reply, source, channelId, at); });
+  }
+
+  /**
+   * 來源訊息被刪除；回傳因此該刪除的 AI 回覆（它回應的訊息已全部被刪、自己還沒刪）。
+   * 只刪掉其中一部分來源時保留回覆，避免客戶刪一句「你好」就把整段解答刪掉。
+   */
+  sourceDeleted(sourceId: string): { replyId: string; channelId: string }[] {
+    this.#db.prepare("UPDATE reply_links SET source_deleted = 1 WHERE source_id = ?").run(sourceId);
+    return (this.#db.prepare(`SELECT reply_id, MIN(channel_id) AS channel_id FROM reply_links
+      WHERE reply_id IN (SELECT reply_id FROM reply_links WHERE source_id = ?)
+      GROUP BY reply_id HAVING MIN(source_deleted) = 1 AND MAX(reply_deleted) = 0`).all(sourceId) as Row[])
+      .map(row => ({ replyId: str(row, "reply_id"), channelId: str(row, "channel_id") }));
+  }
+
+  /** AI 的回覆已刪除（被代理刪掉或被人手動刪掉）。 */
+  replyDeleted(replyId: string): void {
+    this.#db.prepare("UPDATE reply_links SET reply_deleted = 1 WHERE reply_id = ?").run(replyId);
+  }
+
+  /** since 之後、AI 回覆還在的對應（重新啟動時用來補查離線期間被刪的訊息）。 */
+  liveReplyLinks(since: number): { replyId: string; channelId: string; sourceIds: string[] }[] {
+    const rows = this.#db.prepare(`SELECT reply_id, channel_id, source_id FROM reply_links
+      WHERE created_at >= ? AND reply_deleted = 0 AND source_deleted = 0 ORDER BY created_at, reply_id`).all(since) as Row[];
+    const grouped = new Map<string, { replyId: string; channelId: string; sourceIds: string[] }>();
+    for (const row of rows) {
+      const replyId = str(row, "reply_id");
+      const entry = grouped.get(replyId) ?? { replyId, channelId: str(row, "channel_id"), sourceIds: [] };
+      entry.sourceIds.push(str(row, "source_id"));
+      grouped.set(replyId, entry);
+    }
+    return [...grouped.values()];
+  }
+
+  /** 刪除超過追蹤期限的對應。 */
+  pruneReplyLinks(before: number): number {
+    return Number(this.#db.prepare("DELETE FROM reply_links WHERE created_at < ?").run(before).changes);
   }
 
   // ── 問真人 ────────────────────────────────────────────────
