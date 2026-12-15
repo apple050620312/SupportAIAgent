@@ -78,6 +78,36 @@ export interface AccountQueryProvider {
 }
 
 /** 審核（接受）待處理訂單；只在客服核准後呼叫。 */
+/** 訂單全自動審核（2026-12-15 擁有者決定）：WHMCS 待審訂單的讀取、接受與寄信。 */
+export interface PendingOrderItemView {
+  readonly name: string | null; readonly module: string | null; readonly productId: string | null;
+  readonly itemType: string | null; readonly cycle: string | null; readonly amount: string | null;
+}
+export interface PendingOrderView {
+  readonly orderId: string; readonly number: string | null; readonly clientId: string; readonly date: string | null; readonly amount: string | null;
+  readonly paymentStatus: string | null; readonly invoiceId: string | null; readonly promoCode: string | null; readonly items: readonly PendingOrderItemView[];
+}
+export interface OrderReviewContextView extends PendingOrderView {
+  readonly status: string | null;
+  readonly client: {
+    readonly status: string | null; readonly firstName: string | null; readonly lastName: string | null; readonly company: string | null;
+    readonly address1: string | null; readonly address2: string | null; readonly city: string | null; readonly state: string | null;
+    readonly postcode: string | null; readonly country: string | null; readonly hasPhone: boolean; readonly emailVerified: boolean | null;
+    readonly createdDate: string | null;
+  };
+  readonly invoice: { readonly status: string | null; readonly total: string | null; readonly balance: string | null; readonly credit: string | null;
+    readonly paymentMethod: string | null; readonly paidAmount: string | null; readonly transactions: number } | null;
+  readonly sameIpOtherClients: number;
+  readonly profileHash: string;
+}
+export interface PendingOrderProvider {
+  pendingOrders(): Promise<readonly PendingOrderView[]>;
+  reviewContext(orderId: string): Promise<OrderReviewContextView>;
+  orderStatus(orderId: string): Promise<string | null>;
+  acceptPendingOrder(orderId: string): Promise<{ orderId: string; status: string | null }>;
+  sendTemplateEmail(orderId: string, template: string): Promise<void>;
+}
+
 export interface OrderReviewProvider {
   acceptOrder(customer: CustomerIdentity, orderId: string): Promise<{ orderId: string; status: string | null }>;
 }

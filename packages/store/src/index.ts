@@ -80,7 +80,22 @@ export interface RelayRecord {
 }
 
 /** 管理群裡有時效的訊息：問真人（含補充）、提醒、操作核准。 */
-export type StaffNoticeKind = "relay" | "relay_reminder" | "action" | "follow_up";
+export type StaffNoticeKind = "relay" | "relay_reminder" | "action" | "follow_up" | "order";
+
+/** 訂單審核紀錄（2026-12-15 訂單全自動審核）。outcome 為 null 表示訂單還在等待。 */
+export type OrderOutcome = "accepted_by_ai" | "accepted" | "cancelled" | "fraud" | "other";
+export interface OrderReviewRecord {
+  readonly orderId: string; readonly clientId: string; readonly number: string | null;
+  readonly verdict: "accept" | "manual" | "unpaid"; readonly issue: string | null; readonly reasons: readonly string[];
+  readonly summary: { readonly amount: string | null; readonly paymentStatus: string | null; readonly items: readonly string[]; readonly date: string | null };
+  readonly mode: "suggest" | "auto"; readonly profileHash: string; readonly emailSentAt: number | null; readonly reminders: number;
+  readonly outcome: OrderOutcome | null; readonly outcomeBy: string | null; readonly reviewedAt: number; readonly createdAt: number;
+}
+export interface OrderReviewStats {
+  readonly reviewed: number; readonly suggestedAccept: number; readonly manual: number; readonly autoAccepted: number; readonly emailsSent: number;
+  /** 建議模式下已有結果的訂單：AI 說接受、客服也接受／AI 說接受、客服取消／AI 說人工、客服接受／AI 說人工、客服取消。 */
+  readonly agree: { readonly acceptAccepted: number; readonly acceptRejected: number; readonly manualAccepted: number; readonly manualRejected: number };
+}
 export interface StaffNotice {
   readonly messageId: string;
   readonly channelId: string;
@@ -152,7 +167,8 @@ export type AgentEventType =
   | "ticket_opened" | "turn" | "reply" | "ask_staff" | "staff_answered" | "handoff" | "human_takeover" | "returned_to_ai" | "reply_corrected"
   | "action_requested" | "action_executed" | "action_rejected" | "action_reviewed" | "permission_set" | "ticket_closed" | "learned" | "knowledge_revoked" | "knowledge_approved" | "knowledge_rejected" | "error"
   | "close_requested" | "close_request_cancelled" | "close_forced" | "ticket_reopened" | "reply_skipped" | "reply_deleted"
-  | "close_judged" | "follow_up_reminded" | "action_expired";
+  | "close_judged" | "follow_up_reminded" | "action_expired"
+  | "order_reviewed" | "order_auto_accepted" | "order_profile_email_sent" | "order_outcome";
 
 /** 客服單代理每輪呼叫工具的統計（來自 turn 事件）。 */
 export interface ToolUsage {
@@ -244,6 +260,12 @@ CREATE INDEX IF NOT EXISTS reply_links_created ON reply_links(created_at);
 CREATE TABLE IF NOT EXISTS staff_notices (
   message_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, kind TEXT NOT NULL, ref_id TEXT NOT NULL, created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS order_reviews (
+  order_id TEXT PRIMARY KEY, client_id TEXT NOT NULL, number TEXT, verdict TEXT NOT NULL, issue TEXT, reasons TEXT NOT NULL,
+  summary TEXT NOT NULL, mode TEXT NOT NULL, profile_hash TEXT NOT NULL, email_sent_at INTEGER, reminders INTEGER NOT NULL DEFAULT 0,
+  outcome TEXT, outcome_by TEXT, reviewed_at INTEGER NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS order_reviews_outcome ON order_reviews(outcome);
 `;
 
 function str(row: Row, key: string): string {
@@ -255,6 +277,16 @@ function str(row: Row, key: string): string {
 function optStr(row: Row, key: string): string | null { return row[key] === null || row[key] === undefined ? null : str(row, key); }
 function num(row: Row, key: string): number { return Number(row[key]); }
 function optNum(row: Row, key: string): number | null { return row[key] === null || row[key] === undefined ? null : Number(row[key]); }
+function orderReviewFrom(row: Row): OrderReviewRecord {
+  return {
+    orderId: str(row, "order_id"), clientId: str(row, "client_id"), number: optStr(row, "number"),
+    verdict: str(row, "verdict") as OrderReviewRecord["verdict"], issue: optStr(row, "issue"),
+    reasons: JSON.parse(str(row, "reasons")) as string[], summary: JSON.parse(str(row, "summary")) as OrderReviewRecord["summary"],
+    mode: str(row, "mode") as OrderReviewRecord["mode"], profileHash: str(row, "profile_hash"), emailSentAt: optNum(row, "email_sent_at"),
+    reminders: num(row, "reminders"), outcome: optStr(row, "outcome") as OrderOutcome | null, outcomeBy: optStr(row, "outcome_by"),
+    reviewedAt: num(row, "reviewed_at"), createdAt: num(row, "created_at")
+  };
+}
 
 function ticketFrom(row: Row): TicketRecord {
   return {
@@ -591,6 +623,60 @@ export class AgentStore {
   }
 
   // ── 管理群的即時訊息（處理完或過期後刪除） ────────────────
+
+  getOrderReview(orderId: string): OrderReviewRecord | null {
+    const row = this.#db.prepare("SELECT * FROM order_reviews WHERE order_id = ?").get(orderId) as Row | undefined;
+    return row ? orderReviewFrom(row) : null;
+  }
+
+  /** 儲存（或重審後覆寫）審核結果；重審會清掉提醒次數，但保留寄信時間與建立時間。 */
+  saveOrderReview(review: { orderId: string; clientId: string; number: string | null; verdict: OrderReviewRecord["verdict"]; issue: string | null;
+    reasons: readonly string[]; summary: OrderReviewRecord["summary"]; mode: OrderReviewRecord["mode"]; profileHash: string }): OrderReviewRecord {
+    const now = this.#now();
+    this.#db.prepare(`INSERT INTO order_reviews (order_id, client_id, number, verdict, issue, reasons, summary, mode, profile_hash, reviewed_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(order_id) DO UPDATE SET verdict = excluded.verdict, issue = excluded.issue, reasons = excluded.reasons, summary = excluded.summary,
+        mode = excluded.mode, profile_hash = excluded.profile_hash, reminders = 0, reviewed_at = excluded.reviewed_at`)
+      .run(review.orderId, review.clientId, review.number, review.verdict, review.issue, JSON.stringify(review.reasons), JSON.stringify(review.summary),
+        review.mode, review.profileHash, now, now);
+    return this.getOrderReview(review.orderId)!;
+  }
+
+  setOrderOutcome(orderId: string, outcome: OrderOutcome, by: string | null = null): void {
+    this.#db.prepare("UPDATE order_reviews SET outcome = ?, outcome_by = ? WHERE order_id = ? AND outcome IS NULL").run(outcome, by, orderId);
+  }
+
+  markOrderEmailSent(orderId: string): void {
+    this.#db.prepare("UPDATE order_reviews SET email_sent_at = ? WHERE order_id = ?").run(this.#now(), orderId);
+  }
+
+  markOrderReminded(orderId: string): void {
+    this.#db.prepare("UPDATE order_reviews SET reminders = reminders + 1 WHERE order_id = ?").run(orderId);
+  }
+
+  /** 還沒有結果的訂單審核。 */
+  openOrderReviews(): OrderReviewRecord[] {
+    return (this.#db.prepare("SELECT * FROM order_reviews WHERE outcome IS NULL ORDER BY created_at").all() as Row[]).map(orderReviewFrom);
+  }
+
+  orderReviewStats(since: number): OrderReviewStats {
+    const rowsSince = (this.#db.prepare("SELECT * FROM order_reviews WHERE reviewed_at >= ? AND verdict != 'unpaid'").all(since) as Row[]).map(orderReviewFrom);
+    const suggest = rowsSince.filter(review => review.mode === "suggest" && review.outcome !== null && review.outcome !== "other");
+    const accepted = (review: OrderReviewRecord) => review.outcome === "accepted" || review.outcome === "accepted_by_ai";
+    return {
+      reviewed: rowsSince.length,
+      suggestedAccept: rowsSince.filter(review => review.verdict === "accept").length,
+      manual: rowsSince.filter(review => review.verdict === "manual").length,
+      autoAccepted: rowsSince.filter(review => review.outcome === "accepted_by_ai").length,
+      emailsSent: rowsSince.filter(review => review.emailSentAt !== null).length,
+      agree: {
+        acceptAccepted: suggest.filter(review => review.verdict === "accept" && accepted(review)).length,
+        acceptRejected: suggest.filter(review => review.verdict === "accept" && !accepted(review)).length,
+        manualAccepted: suggest.filter(review => review.verdict === "manual" && accepted(review)).length,
+        manualRejected: suggest.filter(review => review.verdict === "manual" && !accepted(review)).length
+      }
+    };
+  }
 
   addStaffNotice(notice: { messageId: string; channelId: string; kind: StaffNoticeKind; refId: string }): void {
     this.#db.prepare("INSERT OR IGNORE INTO staff_notices (message_id, channel_id, kind, ref_id, created_at) VALUES (?, ?, ?, ?, ?)")

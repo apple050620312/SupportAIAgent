@@ -1,0 +1,153 @@
+import type { AgentStore, OrderReviewRecord } from "@support-ai-agent/store";
+import { reminderDueMinutes } from "@support-ai-agent/agent";
+import type { OrderReviewResult, OrderReviewService } from "../../apps/support-core/dist/src/services/order-review-service.js";
+
+/**
+ * 訂單全自動審核的巡查（2026-12-15 擁有者決定）：
+ * - suggest：AI 審每張已付款訂單，把建議貼在核准頻道，由客服決定；記錄客服實際的決定，用來統計一致率。
+ * - auto：可自動接受的訂單直接接受並開通；帳號資料不完整的寄「更新帳戶資訊」信；其他交給客服。
+ * 未付款的訂單不通知，付款後再審。等人工的訂單比照問真人提醒（15／60／180 分鐘，之後每天）。
+ */
+export type OrderReviewMode = "off" | "suggest" | "auto";
+
+export interface OrderNotifier {
+  /** 貼出（或提醒時重新貼出）審核卡；同一張訂單只保留最新一則。 */
+  postReview(review: OrderReviewRecord, options: { readonly emailButton: boolean; readonly reminder: boolean }): Promise<void>;
+  autoAccepted(review: OrderReviewRecord): Promise<void>;
+}
+
+/** 審核卡按鈕的動作（Discord 介接呼叫）。 */
+export interface OrderButtonActions {
+  accept(orderId: string, staffId: string): Promise<string>;
+  sendProfileEmail(orderId: string): Promise<string>;
+}
+
+type Log = (entry: Record<string, unknown>) => void;
+
+/** 客戶更新帳號資料後多久重審一次（資料雜湊改變才真的重審）。 */
+const PROFILE_RECHECK_MS = 2 * 60 * 60_000;
+
+export class OrderReviewRunner {
+  #running = false;
+
+  constructor(private readonly deps: {
+    readonly service: OrderReviewService; readonly store: AgentStore; readonly notifier: OrderNotifier; readonly log: Log;
+    readonly mode: Exclude<OrderReviewMode, "off">; readonly allowWrites: boolean; readonly emailTemplate: string | null;
+    readonly now?: () => number;
+  }) {}
+
+  get #auto(): boolean { return this.deps.mode === "auto" && this.deps.allowWrites; }
+  #now(): number { return (this.deps.now ?? Date.now)(); }
+
+  /** 巡查一次（同時只跑一輪）。 */
+  async sweep(): Promise<{ reviewed: number; accepted: number; outcomes: number }> {
+    if (this.#running) return { reviewed: 0, accepted: 0, outcomes: 0 };
+    this.#running = true;
+    try {
+      const { service, store } = this.deps;
+      const pending = await service.pendingOrders();
+      const pendingIds = new Set(pending.map(order => order.orderId));
+      let reviewed = 0;
+      let accepted = 0;
+      for (const order of pending) {
+        const existing = store.getOrderReview(order.orderId);
+        if (existing?.outcome) continue;
+        const paidNow = existing?.verdict === "unpaid" && (order.paymentStatus === "Paid" || Number.parseFloat(order.amount ?? "0") <= 0);
+        const profileRecheck = existing?.issue === "profile" && this.#now() - existing.reviewedAt >= PROFILE_RECHECK_MS;
+        if (existing && !paidNow && !profileRecheck) continue;
+        const result = await service.review(order.orderId, AbortSignal.timeout(90_000)).catch((error: unknown) => {
+          this.deps.log({ event: "order_review_failed", orderId: order.orderId, error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) });
+          return null;
+        });
+        if (!result || result.verdict === "not_pending") continue;
+        // 帳號資料沒變的重審不算（避免每兩小時重貼同一張卡）。
+        if (profileRecheck && existing && result.profileHash === existing.profileHash && result.verdict !== "accept") continue;
+        reviewed++;
+        if (await this.#handle(result)) accepted++;
+      }
+      const outcomes = await this.#trackOpen(pendingIds);
+      return { reviewed, accepted, outcomes };
+    } finally {
+      this.#running = false;
+    }
+  }
+
+  /** 儲存審核結果並依模式處理；回傳是否自動接受了。 */
+  async #handle(result: OrderReviewResult): Promise<boolean> {
+    const { store, service, notifier, log, emailTemplate } = this.deps;
+    const verdict = result.verdict === "accept" ? "accept" : result.verdict === "unpaid" ? "unpaid" : "manual";
+    let record = store.saveOrderReview({ orderId: result.orderId, clientId: result.clientId, number: result.number, verdict, issue: result.issue,
+      reasons: result.reasons, summary: result.summary, mode: this.#auto ? "auto" : "suggest", profileHash: result.profileHash });
+    store.logEvent("order_reviewed", null, { orderId: result.orderId, verdict, issue: result.issue, mode: record.mode });
+    log({ event: "order_reviewed", orderId: result.orderId, verdict, issue: result.issue, mode: record.mode });
+    if (verdict === "unpaid") return false;
+    if (verdict === "accept" && this.#auto) {
+      try {
+        await service.accept(result.orderId);
+        store.setOrderOutcome(result.orderId, "accepted_by_ai", "ai");
+        store.logEvent("order_auto_accepted", null, { orderId: result.orderId });
+        await notifier.autoAccepted(store.getOrderReview(result.orderId)!).catch(() => undefined);
+        return true;
+      } catch (error) {
+        log({ event: "order_accept_failed", orderId: result.orderId, error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) });
+        record = store.saveOrderReview({ ...record, verdict: "manual", issue: "other", reasons: [...record.reasons, "自動接受失敗，請人工處理"] });
+      }
+    }
+    if (record.issue === "profile" && this.#auto && emailTemplate && record.emailSentAt === null) {
+      await this.sendProfileEmail(result.orderId).catch((error: unknown) =>
+        log({ event: "order_email_failed", orderId: result.orderId, error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) }));
+      record = store.getOrderReview(result.orderId)!;
+    }
+    await notifier.postReview(record, { emailButton: this.#emailButton(record), reminder: false }).catch((error: unknown) =>
+      log({ event: "order_notify_failed", orderId: result.orderId, error: error instanceof Error ? error.message : String(error) }));
+    return false;
+  }
+
+  #emailButton(record: OrderReviewRecord): boolean {
+    return record.issue === "profile" && !!this.deps.emailTemplate && record.emailSentAt === null;
+  }
+
+  /** 已審過、還沒有結果的訂單：還在 Pending 的照時程提醒；不在 Pending 清單的查實際結果。 */
+  async #trackOpen(pendingIds: ReadonlySet<string>): Promise<number> {
+    const { store, service, notifier, log } = this.deps;
+    let outcomes = 0;
+    for (const review of store.openOrderReviews()) {
+      if (pendingIds.has(review.orderId)) {
+        if (review.verdict === "unpaid") continue;
+        const waited = Math.floor((this.#now() - review.reviewedAt) / 60_000);
+        if (waited < reminderDueMinutes(false, review.reminders)) continue;
+        store.markOrderReminded(review.orderId);
+        await notifier.postReview(store.getOrderReview(review.orderId)!, { emailButton: this.#emailButton(review), reminder: true }).catch(() => undefined);
+        continue;
+      }
+      const status = await service.orderStatus(review.orderId).catch(() => undefined);
+      if (status === undefined || status === "Pending") continue;
+      const outcome = status === "Active" || status === "Completed" ? "accepted" : status === "Cancelled" ? "cancelled" : status === "Fraud" ? "fraud" : "other";
+      store.setOrderOutcome(review.orderId, outcome, "whmcs");
+      store.logEvent("order_outcome", null, { orderId: review.orderId, outcome, verdict: review.verdict, mode: review.mode });
+      log({ event: "order_outcome", orderId: review.orderId, outcome, verdict: review.verdict });
+      outcomes++;
+    }
+    return outcomes;
+  }
+
+  /** 客服按「接受訂單」。 */
+  async acceptByStaff(orderId: string, staffId: string): Promise<string> {
+    const result = await this.deps.service.accept(orderId);
+    this.deps.store.setOrderOutcome(orderId, "accepted", staffId);
+    this.deps.store.logEvent("order_outcome", null, { orderId, outcome: "accepted", by: "button" });
+    return `訂單已接受，目前狀態：${result.status ?? "未知"}`;
+  }
+
+  /** 寄「更新帳戶資訊」信（同一張訂單只寄一次）。 */
+  async sendProfileEmail(orderId: string): Promise<string> {
+    const { store, service, emailTemplate } = this.deps;
+    if (!emailTemplate) return "沒有設定「更新帳戶資訊」信件範本（ORDER_PROFILE_EMAIL_TEMPLATE）。";
+    const review = store.getOrderReview(orderId);
+    if (review?.emailSentAt) return "這張訂單已經寄過更新帳戶資訊信。";
+    await service.sendTemplateEmail(orderId, emailTemplate);
+    store.markOrderEmailSent(orderId);
+    store.logEvent("order_profile_email_sent", null, { orderId });
+    return "已寄出「更新帳戶資訊」信。客戶更新資料後，AI 會自動重新審核。";
+  }
+}

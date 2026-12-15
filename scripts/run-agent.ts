@@ -2,17 +2,19 @@ import { once } from "node:events";
 import { resolve } from "node:path";
 import { Client, Events, GatewayIntentBits, Partials } from "discord.js";
 import {
-  CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createActionReviewer, createAgentModel, createCloseJudge, createKnowledgeJudge, createGroundingChecker, discordImageLoader,
+  CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createActionReviewer, createAgentModel, createCloseJudge, createOrderJudge, createKnowledgeJudge, createGroundingChecker, discordImageLoader,
   type Embedder, type KnowledgeRetriever, createImageDescriber, describeImages } from "@support-ai-agent/agent";
 import { AgentStore, type TicketRecord } from "@support-ai-agent/store";
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
-import { AgentSetupError, agentPaths, loadAgentDiscordConfig, prepareAgentProviders } from "./lib/agent-setup.js";
+import { AgentSetupError, agentPaths, loadAgentDiscordConfig, orderReviewMode, prepareAgentProviders } from "./lib/agent-setup.js";
 import { coreActionExecutor, validateActionParams, customerToolsFor, docsRetriever, loadDocPages, publicFailure, setFailureLogger, ticketGreetingFor } from "./lib/agent-services.js";
 import { DiscordAgentAdapter } from "./lib/discord-agent.js";
 import { attachPublicAgent } from "./lib/public-agent.js";
 import { DEFAULT_REPLY_TRACK_DAYS, ReplyCleanup } from "./lib/reply-cleanup.js";
 import { loadTicketKnowledge } from "./lib/ticket-support-setup.js";
 import { attachConsole } from "./lib/console-commands.js";
+import { OrderReviewRunner } from "./lib/order-review.js";
+import { OrderReviewService } from "../apps/support-core/dist/src/services/order-review-service.js";
 
 // 推理模型不支援 temperature，AI SDK 每次呼叫都會警告；這不影響結果，關掉以免洗版。
 (globalThis as { AI_SDK_LOG_WARNINGS?: boolean }).AI_SDK_LOG_WARNINGS = false;
@@ -25,7 +27,8 @@ function log(event: Record<string, unknown>): void {
 export async function startAgent(env: NodeJS.ProcessEnv) {
   const config = loadAgentDiscordConfig(env);
   setFailureLogger(log);
-  const { support, allowWrites, accounts } = prepareAgentProviders(env);
+  const { support, allowWrites, accounts, orderDesk } = prepareAgentProviders(env);
+  const orderMode = orderReviewMode(env);
   const paths = agentPaths(env);
   const store = new AgentStore(paths.dbPath);
   const model = createAgentModel(env);
@@ -104,7 +107,25 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     hint: "請用含 applications.commands 範圍的邀請連結重新授權 bot" }));
   // WHMCS API 角色開放了哪些動作（只用不存在的 ID 檢查，不讀客戶資料）。
   // 主控台除錯指令（WHMCS 只有 panel 打得到；唯讀、不含個資，見 scripts/lib/console-commands.ts）。
-  const detachConsole = attachConsole(accounts, log);
+  // 訂單全自動審核（ORDER_REVIEW_MODE；2026-12-15 擁有者決定，先用 suggest 統計一致率再切 auto）。
+  const reviewModel = env.REVIEW_MODEL_ID || env.JUDGE_MODEL_ID ? createAgentModel(env, { modelId: (env.REVIEW_MODEL_ID || env.JUDGE_MODEL_ID)! }) : learningModel;
+  const orderService = new OrderReviewService(orderDesk, createOrderJudge(reviewModel), {
+    manualProductIds: new Set((env.ORDER_MANUAL_PRODUCT_IDS ?? "").split(",").map(id => id.trim()).filter(Boolean)) });
+  const detachConsole = attachConsole(accounts, log, process.stdin, orderService);
+  let orderTimer: NodeJS.Timeout | undefined;
+  if (orderMode !== "off") {
+    const runner = new OrderReviewRunner({ service: orderService, store, notifier: adapter.orderNotifier(), log, mode: orderMode, allowWrites,
+      emailTemplate: env.ORDER_PROFILE_EMAIL_TEMPLATE?.trim() || null });
+    adapter.setOrderActions({ accept: (orderId, staffId) => runner.acceptByStaff(orderId, staffId), sendProfileEmail: orderId => runner.sendProfileEmail(orderId) });
+    const orderSweep = (startup = false) => {
+      runner.sweep().then(result => { if (startup || result.reviewed || result.outcomes) log({ event: "order_review_sweep", mode: orderMode, startup, ...result }); })
+        .catch(error => log({ event: "order_review_sweep_failed", error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) }));
+    };
+    orderSweep(true);
+    const minutes = Math.max(1, Number.parseInt(env.ORDER_REVIEW_INTERVAL_MINUTES ?? "5", 10) || 5);
+    orderTimer = setInterval(() => orderSweep(), minutes * 60_000);
+    orderTimer.unref();
+  }
   void accounts.permissionReport().then(report => log({ event: "whmcs_permissions", ...report }))
     .catch(error => log({ event: "whmcs_permissions_failed", error: error instanceof Error ? error.message : String(error) }));
   await adapter.scan().catch(error => log({ event: "scan_failed", error: error instanceof Error ? error.message : String(error) }));
@@ -137,6 +158,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     publicAgent?.();
     detachCleanup?.();
     detachConsole();
+    clearInterval(orderTimer);
     detach();
     coordinator.dispose();
     await client.destroy();

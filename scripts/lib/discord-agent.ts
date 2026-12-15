@@ -4,7 +4,8 @@ import {
   type PartialMessage, type TextChannel, type ThreadChannel
 } from "discord.js";
 import { actionLabel, isAllowedImageUrl, permissionLabel, type StaffChannel, type TicketCoordinator, type TicketDelivery } from "@support-ai-agent/agent";
-import { PERMISSION_MODES, type ActionRecord, type AgentStore, type DeliveryMode, type KnowledgeEntry, type PermissionMode, type RelayRecord, type StaffNoticeKind, type TicketRecord } from "@support-ai-agent/store";
+import { PERMISSION_MODES, type ActionRecord, type AgentStore, type DeliveryMode, type KnowledgeEntry, type OrderReviewRecord, type PermissionMode, type RelayRecord, type StaffNoticeKind, type TicketRecord } from "@support-ai-agent/store";
+import type { OrderButtonActions, OrderNotifier } from "./order-review.js";
 import {
   ACCENT, AI_COMMAND, EPHEMERAL_V2, KNOWLEDGE_SOURCES, V2, button, cards, contentChunks, messageText, quote, row, settle, type ComponentJson
 } from "./discord-ui.js";
@@ -145,6 +146,56 @@ export class DiscordAgentAdapter {
 
   #managementGuildId: string | null = null;
   #publicRelay: ((relay: RelayRecord, answer: string) => Promise<void>) | undefined;
+  #orderActions: OrderButtonActions | undefined;
+
+  /** 訂單審核卡上的按鈕（接受訂單、寄更新帳戶資訊信）由訂單審核巡查處理。 */
+  setOrderActions(actions: OrderButtonActions): void { this.#orderActions = actions; }
+
+  /** WHMCS 後台的訂單頁面。 */
+  #orderPage(orderId: string): string | null {
+    return this.config.whmcsServicePage ? new URL(`orders.php?action=view&id=${encodeURIComponent(orderId)}`, this.config.whmcsServicePage).href : null;
+  }
+
+  /** 訂單審核的管理頻道通知。 */
+  orderNotifier(): OrderNotifier {
+    const issueLabel: Record<string, string> = { profile: "帳號資料", product: "需要人工開通的產品", payment: "付款或金額", account: "帳戶狀態",
+      duplicate: "疑似同一人多個帳號", other: "其他" };
+    const describe = (review: OrderReviewRecord) => {
+      const page = this.#orderPage(review.orderId);
+      return [
+        `**訂單：**${review.number ? `#${review.number}` : review.orderId}${page ? `（[WHMCS 後台](<${page}>)）` : ""}`,
+        `**項目：**${review.summary.items.join("、") || "（無）"}`,
+        `**金額：**${review.summary.amount ?? "未知"} ・ **付款：**${review.summary.paymentStatus ?? "未知"}`,
+        review.issue ? `**原因類別：**${issueLabel[review.issue] ?? review.issue}` : "",
+        `**理由：**\n${review.reasons.map(reason => `- ${reason}`).join("\n")}`,
+        review.emailSentAt ? `📧 已寄出「更新帳戶資訊」信 <t:${Math.floor(review.emailSentAt / 1000)}:R>` : ""
+      ].filter(Boolean).join("\n");
+    };
+    return {
+      postReview: async (review, options) => {
+        await this.#dropOrderNotices(review.orderId);
+        const suggestAccept = review.verdict === "accept";
+        const header = `${options.reminder ? "⏰ " : ""}${suggestAccept ? "🤖 **AI 建議接受這張訂單**" : "🙋 **訂單需要人工審核**"}${options.reminder ? "（還沒有人處理）" : ""}`;
+        const buttons = [button(`ag:ord:acc:${review.orderId}`, "接受訂單並開通", suggestAccept ? ButtonStyle.Success : ButtonStyle.Secondary)];
+        if (options.emailButton) buttons.push(button(`ag:ord:mail:${review.orderId}`, "寄送更新帳戶資訊信", ButtonStyle.Primary));
+        await this.#post("approval", { accent: suggestAccept ? ACCENT.learned : ACCENT.approval, header, body: describe(review),
+          note: review.mode === "suggest" ? "建議模式：AI 只提供建議，由客服決定。在 WHMCS 後台接受或取消也可以，處理後這則會自動消失。" : "在 WHMCS 後台接受或取消後，這則會自動消失。",
+          rows: [row(...buttons)] }, { kind: "order", refId: review.orderId });
+      },
+      autoAccepted: async (review) => {
+        await this.#post("actionLog", { accent: ACCENT.info, header: "✅ **AI 已自動接受訂單並開通**", body: describe(review) });
+      }
+    };
+  }
+
+  async #dropOrderNotices(orderId: string): Promise<void> {
+    for (const notice of this.store.staffNotices()) {
+      if (notice.kind !== "order" || notice.refId !== orderId) continue;
+      const channel = await this.#textChannel(notice.channelId).catch(() => null);
+      await channel?.messages.delete(notice.messageId).catch(() => undefined);
+      this.store.removeStaffNotice(notice.messageId);
+    }
+  }
 
   bind(coordinator: TicketCoordinator): void { this.#coordinator = coordinator; }
 
@@ -372,6 +423,9 @@ export class DiscordAgentAdapter {
         const ticket = this.store.getTicket(ticketChannelId);
         obsolete = !ticket || ticket.state === "CLOSED" || ticket.closeRequestedAt !== null ||
           this.store.transcript(ticketChannelId, 1).at(-1)?.id !== messageId;
+      } else if (!obsolete && notice.kind === "order") {
+        // 訂單審核卡：訂單已有結果（接受、取消、標為詐騙）就刪除。
+        obsolete = this.store.getOrderReview(notice.refId)?.outcome !== null;
       } else if (!obsolete && notice.kind === "action") {
         const action = this.store.getAction(notice.refId);
         obsolete = !action || !["pending_customer", "pending_staff", "pending_review"].includes(action.status);
@@ -597,6 +651,12 @@ export class DiscordAgentAdapter {
         const metrics = this.store.metrics(Date.now() - days * 86_400_000);
         const rate = (part: number, whole: number) => whole ? `${Math.round(part / whole * 100)}%` : "—";
         const usage = this.store.toolUsage(Date.now() - days * 86_400_000);
+        const orders = this.store.orderReviewStats(Date.now() - days * 86_400_000);
+        const decided = orders.agree.acceptAccepted + orders.agree.acceptRejected + orders.agree.manualAccepted + orders.agree.manualRejected;
+        const orderLines = orders.reviewed ? [
+          `訂單審核：${orders.reviewed} 張，AI 建議接受 ${orders.suggestedAccept}、轉人工 ${orders.manual}、自動接受 ${orders.autoAccepted}、寄更新資料信 ${orders.emailsSent}`,
+          `└ 建議模式一致率 ${rate(orders.agree.acceptAccepted + orders.agree.manualRejected, decided)}（已有結果 ${decided} 張）：AI 說接受、客服也接受 ${orders.agree.acceptAccepted}；**AI 說接受、客服卻取消 ${orders.agree.acceptRejected}**；AI 說人工、客服直接接受 ${orders.agree.manualAccepted}`
+        ] : [];
         const topTools = usage.tools.slice(0, 8).map(tool => `\`${tool.name}\` ${tool.calls}${tool.failures ? `（失敗 ${rate(tool.failures, tool.calls)}）` : ""}`).join("、");
         return reply({ accent: ACCENT.info, header: `📊 **最近 ${days} 天**`, body: [
           `客服單：開 ${metrics.ticketsOpened}、結 ${metrics.ticketsClosed}，其中沒有真人接手 ${metrics.closedWithoutHuman}（${rate(metrics.closedWithoutHuman, metrics.ticketsClosed)}，目標 80%）`,
@@ -604,6 +664,7 @@ export class DiscordAgentAdapter {
           `AI 回覆 ${metrics.replies}、問真人 ${metrics.askStaff}、轉人工 ${metrics.handoffs}`,
           `工具：${usage.turns} 輪，平均每輪 ${usage.turns ? (usage.calls / usage.turns).toFixed(1) : "—"} 次；完全沒查 ${rate(usage.noTool, usage.turns)}、有查帳戶或伺服器 ${rate(usage.accountTurns, usage.turns)}`,
           ...(topTools ? [`└ ${topTools}`] : []),
+          ...orderLines,
           `測試模式評分：👍 ${metrics.feedbackGood}、👎 ${metrics.feedbackBad}（好評率 ${rate(metrics.feedbackGood, metrics.feedbackGood + metrics.feedbackBad)}）`,
           `學到 ${metrics.learned} 筆知識，撤銷 ${metrics.revoked} 筆；目前生效 ${this.store.activeKnowledge().length} 筆`
         ].join("\n") });
@@ -790,6 +851,7 @@ export class DiscordAgentAdapter {
         case "fix": return this.#fixButton(interaction, arg1 ?? "", arg2 ?? "");
         case "ret": return this.#returnButton(interaction, arg1 ?? "");
         case "kn": return this.#knowledgeButton(interaction, arg1 ?? "", arg2 ?? "");
+        case "ord": return this.#orderButton(interaction, arg1 ?? "", arg2 ?? "");
       }
       return;
     }
@@ -844,6 +906,23 @@ export class DiscordAgentAdapter {
     if (interaction.channel?.isThread()) {
       const message = await interaction.channel.messages.fetch(messageId).catch(() => null);
       if (message) await message.edit({ components: settle(message.components, { note: `👎 ${interaction.user.username}${reason ? `：${reason}` : ""}` }) }).catch(() => undefined);
+    }
+  }
+
+  async #orderButton(interaction: ButtonInteraction, what: string, orderId: string): Promise<void> {
+    if (!await this.#requireStaff(interaction)) return;
+    if (!this.#orderActions) return this.#ephemeral(interaction, "訂單審核目前沒有啟用。");
+    await interaction.deferUpdate().catch(() => undefined);
+    try {
+      if (what === "acc") {
+        const message = await this.#orderActions.accept(orderId, interaction.user.id);
+        await this.#disable(interaction, `✅ ${interaction.user.username} 已接受訂單`);
+        await this.#ephemeral(interaction, message);
+      } else if (what === "mail") {
+        await this.#ephemeral(interaction, await this.#orderActions.sendProfileEmail(orderId));
+      }
+    } catch (error) {
+      await this.#ephemeral(interaction, `處理失敗：${error instanceof Error ? error.message.slice(0, 300) : "未知錯誤"}`);
     }
   }
 

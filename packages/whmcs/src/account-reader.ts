@@ -8,7 +8,7 @@ import type { WhmcsAdapterConfig } from "./types.js";
 /** 每類查詢最多回傳的筆數（最新的在前）。 */
 const LIMIT = 10;
 
-function text(value: unknown, limit = 200): string | null {
+export function text(value: unknown, limit = 200): string | null {
   if (typeof value !== "string" && typeof value !== "number") return null;
   // eslint-disable-next-line no-control-regex
   const cleaned = String(value).replace(/[\u0000-\u001f\u007f]+/gu, " ").trim();
@@ -16,7 +16,7 @@ function text(value: unknown, limit = 200): string | null {
 }
 
 /** WHMCS 清單的外層包裝：{ products: { product: [...] } }；沒有資料時常是空字串或缺欄位。 */
-function rows(response: Record<string, unknown>, outer: string, inner: string): Record<string, unknown>[] {
+export function rows(response: Record<string, unknown>, outer: string, inner: string): Record<string, unknown>[] {
   const wrapper = response[outer];
   if (wrapper === undefined || wrapper === null || wrapper === "" || (Array.isArray(wrapper) && wrapper.length === 0)) return [];
   const items = record(wrapper)[inner];

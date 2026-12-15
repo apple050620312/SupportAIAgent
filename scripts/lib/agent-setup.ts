@@ -2,7 +2,8 @@ import { resolve } from "node:path";
 import { isCanonicalDiscordSnowflake } from "@support-ai-agent/contracts";
 import type { DeliveryMode } from "@support-ai-agent/store";
 import {
-  VerifiedWhmcsCustomerResolver, WhmcsAccountReader, WhmcsCustomerIdentityResolver, WhmcsHostingServiceProvider, WhmcsInvoicePermissionError, WhmcsInvoiceProvider
+  VerifiedWhmcsCustomerResolver, WhmcsAccountReader, WhmcsCustomerIdentityResolver, WhmcsHostingServiceProvider, WhmcsInvoicePermissionError, WhmcsInvoiceProvider,
+  WhmcsOrderDesk
 } from "@support-ai-agent/whmcs";
 import { PterodactylGameServerProvider } from "@support-ai-agent/pterodactyl";
 import { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
@@ -118,7 +119,16 @@ export function prepareAgentProviders(env: Environment, fetchImpl: typeof fetch 
     // 審核訂單與伺服器寫入一樣，只有正式模式且明確允許時才接上。
     ...(allowWrites ? { gameServerMutations: pterodactyl, orderReview: accounts } : {})
   });
-  return { support, allowWrites, accounts };
+  // 訂單全自動審核的 WHMCS 介接；是否接受、寄信由 ORDER_REVIEW_MODE 與 allowWrites 決定（scripts/lib/order-review.ts）。
+  const orderDesk = new WhmcsOrderDesk(whmcs, fetchImpl);
+  return { support, allowWrites, accounts, orderDesk };
+}
+
+/** 訂單審核模式（ORDER_REVIEW_MODE）：off（預設）、suggest（只建議）、auto（自動接受）。 */
+export function orderReviewMode(env: Environment): "off" | "suggest" | "auto" {
+  const value = env.ORDER_REVIEW_MODE?.trim() || "off";
+  if (value === "off" || value === "suggest" || value === "auto") return value;
+  throw new AgentSetupError("ORDER_REVIEW_MODE 只能是 off、suggest 或 auto");
 }
 
 export function agentPaths(env: Environment) {
