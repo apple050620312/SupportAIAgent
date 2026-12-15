@@ -50,7 +50,7 @@ export async function runConsoleCommand(line: string, catalog: ConsoleCatalog, l
       const pending = await orders.pendingOrders();
       for (const order of pending) {
         log({ event: "console_order", orderId: order.orderId, number: order.number, date: order.date, amount: order.amount, paymentStatus: order.paymentStatus,
-          items: order.items.map(item => `${item.name ?? "?"}［${item.module === null ? "目錄找不到" : item.module || "無開通模組"}］`) });
+          items: order.items.map(item => `${item.name ?? "?"}［${item.itemType ?? "?"}／${item.module === null ? "目錄找不到" : item.module || "無開通模組"}］`) });
       }
       log({ event: "console", command: "order pending", count: pending.length });
       return true;

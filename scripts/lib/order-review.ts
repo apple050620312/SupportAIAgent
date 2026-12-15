@@ -33,6 +33,8 @@ export class OrderReviewRunner {
   constructor(private readonly deps: {
     readonly service: OrderReviewService; readonly store: AgentStore; readonly notifier: OrderNotifier; readonly log: Log;
     readonly mode: Exclude<OrderReviewMode, "off">; readonly allowWrites: boolean; readonly emailTemplate: string | null;
+    /** 只審這幾天內建立的訂單（預設 14）；更舊的待審訂單視為積壓，不貼卡。 */
+    readonly maxAgeDays?: number;
     readonly now?: () => number;
   }) {}
 
@@ -49,7 +51,10 @@ export class OrderReviewRunner {
       const pendingIds = new Set(pending.map(order => order.orderId));
       let reviewed = 0;
       let accepted = 0;
+      const oldest = this.#now() - (this.deps.maxAgeDays ?? 14) * 86_400_000;
       for (const order of pending) {
+        const created = order.date ? Date.parse(order.date.replace(" ", "T") + "+08:00") : Number.NaN;
+        if (Number.isFinite(created) && created < oldest) continue;
         const existing = store.getOrderReview(order.orderId);
         if (existing?.outcome) continue;
         const paidNow = existing?.verdict === "unpaid" && (order.paymentStatus === "Paid" || Number.parseFloat(order.amount ?? "0") <= 0);

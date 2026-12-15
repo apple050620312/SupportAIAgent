@@ -101,7 +101,9 @@ export class WhmcsOrderDesk {
 
   #summary(order: Record<string, unknown>, index: ReadonlyMap<string, { productId: string | null; module: string | null }>): PendingOrderSummary {
     const items = rows(order, "lineitems", "lineitem").map(line => {
-      const name = text(line.product);
+      // 升級與配置選項的項目名稱含 HTML（<br>），先去掉。
+      const raw = typeof line.product === "string" ? line.product.replace(/<br\s*\/?>/giu, " ").replace(/<[^>]*>/gu, "").replace(/\s+/gu, " ").trim() : line.product;
+      const name = text(raw);
       const product = WhmcsOrderDesk.matchProduct(index, name);
       return { name, module: product?.module ?? null, productId: product?.productId ?? null, itemType: text(line.type),
         cycle: text(line.billingcycle), amount: text(line.amount) };

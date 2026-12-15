@@ -36,6 +36,15 @@ export interface OrderReviewResult {
   readonly summary: { readonly amount: string | null; readonly paymentStatus: string | null; readonly items: readonly string[]; readonly date: string | null };
 }
 
+/** 名字與地址是客戶自己填的：太長、含網址、標記或像指令的內容，一律交給人工，不交給模型判斷（防提示注入）。 */
+const SUSPICIOUS_FIELD = /[<>{}\[\]`]|https?:|www\.|\n|ignore|instruction|system|prompt|assistant|accept|approve|忽略|指令|系統|提示|核准|批准|接受/iu;
+const MAX_FIELD_LENGTH = 100;
+
+/** 升級、降級、變更配置選項的訂單（不是新購）。 */
+function isChangeOrder(item: PendingOrderView["items"][number]): boolean {
+  return /upgrade/iu.test(item.itemType ?? "") || /^package upgrade/iu.test(item.name ?? "") || (item.name ?? "").includes("=>");
+}
+
 export interface OrderReviewOptions {
   /** 自動接受的開通模組（預設只有 pterodactyl）；其他模組或沒有開通模組的產品一律轉人工。 */
   readonly autoModules?: ReadonlySet<string>;
@@ -85,7 +94,8 @@ export class OrderReviewService {
     // 產品：只有自動開通模組（Pterodactyl）的產品可以自動接受。
     for (const item of context.items) {
       const label = item.name ?? "（未知項目）";
-      if (item.productId && this.#manualIds.has(item.productId)) problems.push({ issue: "product", reason: `${label} 指定由人工審核` });
+      if (isChangeOrder(item)) problems.push({ issue: "product", reason: `${label}：升級、降級或變更配置選項，需要人工確認` });
+      else if (item.productId && this.#manualIds.has(item.productId)) problems.push({ issue: "product", reason: `${label} 指定由人工審核` });
       else if (item.module === null) problems.push({ issue: "product", reason: `${label} 在產品目錄找不到（可能是加購、網域或新產品）` });
       else if (!this.#autoModules.has(item.module)) problems.push({ issue: "product", reason: `${label} 需要人工開通（${item.module || "沒有開通模組"}）` });
     }
@@ -97,6 +107,11 @@ export class OrderReviewService {
     if (!context.client.hasPhone) missing.push("電話");
     if (missing.length) problems.push({ issue: "profile", reason: `帳號資料缺少：${missing.join("、")}` });
     // 同一人多個帳號。
+    const fields = [context.client.firstName, context.client.lastName, context.client.company, context.client.address1, context.client.address2,
+      context.client.city, context.client.state, context.client.postcode];
+    if (fields.some(field => !!field && (field.length > MAX_FIELD_LENGTH || SUSPICIOUS_FIELD.test(field)))) {
+      problems.push({ issue: "other", reason: "姓名或地址欄位含有網址、符號或像指令的文字，需要人工確認" });
+    }
     if (context.sameIpOtherClients > 0) problems.push({ issue: "duplicate", reason: `下單 IP 也出現在其他 ${context.sameIpOtherClients} 個帳號的訂單` });
     // 付款與金額。
     if (!free) {
@@ -110,7 +125,7 @@ export class OrderReviewService {
     } else if (context.promoCode) {
       problems.push({ issue: "payment", reason: `使用優惠碼 ${context.promoCode} 後金額為 0` });
     }
-    if (problems.length) return { ...base, verdict: "manual", issue: problems[0]!.issue, reasons: problems.map(problem => problem.reason) };
+    if (problems.length) return { ...base, verdict: "manual", issue: problems[0]!.issue, reasons: [...new Set(problems.map(problem => problem.reason))] };
 
     if (!this.judge) return { ...base, verdict: "manual", issue: "other", reasons: ["沒有設定審核模型"] };
     const verdict = await this.judge({
