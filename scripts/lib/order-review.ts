@@ -26,6 +26,14 @@ export interface OrderButtonActions {
 
 type Log = (entry: Record<string, unknown>) => void;
 
+/** WHMCS 錯誤的可讀說明（HTTP 狀態與 WHMCS 回傳的訊息，不含憑證）。 */
+export function whmcsErrorText(error: unknown): string {
+  if (!(error instanceof Error)) return "未知錯誤";
+  const detail = (error as { detail?: unknown }).detail;
+  const status = (error as { httpStatus?: unknown }).httpStatus;
+  return [error.message, typeof status === "number" ? `HTTP ${status}` : "", typeof detail === "string" ? detail : ""].filter(Boolean).join("：").slice(0, 300);
+}
+
 /** 客戶更新帳號資料後多久重審一次（資料雜湊改變才真的重審）。 */
 const PROFILE_RECHECK_MS = 2 * 60 * 60_000;
 
@@ -82,7 +90,7 @@ export class OrderReviewRunner {
 
   /** 儲存審核結果並依模式處理；回傳是否自動接受了。 */
   async #handle(result: OrderReviewResult): Promise<boolean> {
-    const { store, service, notifier, log, emailTemplate } = this.deps;
+    const { store, notifier, log, emailTemplate } = this.deps;
     const verdict = result.verdict === "accept" ? "accept" : result.verdict === "unpaid" ? "unpaid" : "manual";
     let record = store.saveOrderReview({ orderId: result.orderId, clientId: result.clientId, number: result.number, verdict, issue: result.issue,
       reasons: result.reasons, summary: result.summary, mode: this.#auto ? "auto" : "suggest", profileHash: result.profileHash, rulesVersion: ORDER_RULES_VERSION });
@@ -94,13 +102,13 @@ export class OrderReviewRunner {
     }
     if (verdict === "accept" && this.#auto) {
       try {
-        await service.accept(result.orderId);
+        await this.#accept(result.orderId);
         store.setOrderOutcome(result.orderId, "accepted_by_ai", "ai");
         store.logEvent("order_auto_accepted", null, { orderId: result.orderId });
         await notifier.autoAccepted(store.getOrderReview(result.orderId)!).catch(() => undefined);
         return true;
       } catch (error) {
-        log({ event: "order_accept_failed", orderId: result.orderId, error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) });
+        log({ event: "order_accept_failed", orderId: result.orderId, error: whmcsErrorText(error) });
         record = store.saveOrderReview({ ...record, verdict: "manual", issue: "other", reasons: [...record.reasons, "自動接受失敗，請人工處理"], rulesVersion: ORDER_RULES_VERSION });
       }
     }
@@ -142,12 +150,30 @@ export class OrderReviewRunner {
     return outcomes;
   }
 
+  /**
+   * 接受訂單。WHMCS 有時已經接受並開通，卻回傳錯誤（例如開通模組回報警告或連線中斷）：
+   * 失敗時重查訂單狀態，已經不是 Pending 就當作成功，並附上 WHMCS 的說明。
+   */
+  async #accept(orderId: string): Promise<{ status: string | null; warning: string | null }> {
+    try {
+      const result = await this.deps.service.accept(orderId);
+      return { status: result.status, warning: null };
+    } catch (error) {
+      const status = await this.deps.service.orderStatus(orderId).catch(() => null);
+      const warning = whmcsErrorText(error);
+      this.deps.log({ event: "order_accept_error", orderId, status, error: warning });
+      if (status && status !== "Pending") return { status, warning };
+      throw new Error(warning);
+    }
+  }
+
   /** 客服按「接受訂單」。 */
   async acceptByStaff(orderId: string, staffId: string): Promise<string> {
-    const result = await this.deps.service.accept(orderId);
+    const result = await this.#accept(orderId);
     this.deps.store.setOrderOutcome(orderId, "accepted", staffId);
     this.deps.store.logEvent("order_outcome", null, { orderId, outcome: "accepted", by: "button" });
-    return `訂單已接受，目前狀態：${result.status ?? "未知"}`;
+    await this.deps.notifier.clear(orderId).catch(() => undefined);
+    return `訂單已接受，目前狀態：${result.status ?? "未知"}${result.warning ? `\n-# WHMCS 回報：${result.warning}（訂單已經不是待處理，請到後台確認服務有開通）` : ""}`;
   }
 
   /** 寄「更新帳戶資訊」信（同一張訂單只寄一次）。 */

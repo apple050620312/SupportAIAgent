@@ -938,9 +938,8 @@ export class DiscordAgentAdapter {
     await interaction.deferUpdate().catch(() => undefined);
     try {
       if (what === "acc") {
-        const message = await this.#orderActions.accept(orderId, interaction.user.id);
-        await this.#disable(interaction, `✅ ${interaction.user.username} 已接受訂單`);
-        await this.#ephemeral(interaction, message);
+        // 成功時審核卡會被刪掉，所以只回覆按的人。
+        await this.#ephemeral(interaction, await this.#orderActions.accept(orderId, interaction.user.id));
       } else if (what === "mail") {
         await this.#ephemeral(interaction, await this.#orderActions.sendProfileEmail(orderId));
       }

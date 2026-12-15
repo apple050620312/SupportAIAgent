@@ -160,6 +160,18 @@ describe("訂單審核巡查", () => {
     expect(h.store.getOrderReview("100")).toBeNull();
   });
 
+  it("WHMCS 接受時回錯誤但訂單其實已開通：當作成功並刪卡", async () => {
+    const ctx = { value: context() };
+    const h = runnerHarness("suggest", ctx);
+    await h.runner.sweep();
+    const failing = new OrderReviewService({ ...provider(() => ctx.value).orders,
+      acceptPendingOrder: () => { ctx.value = context({ status: "Active" }); return Promise.reject(Object.assign(new Error("Provider read failed (http)"), { detail: "Module Command Error" })); } }, accept);
+    const runner = new OrderReviewRunner({ service: failing, store: h.store, notifier: { postReview: () => Promise.resolve(), autoAccepted: () => Promise.resolve(), clear: () => Promise.resolve() },
+      log: () => undefined, mode: "suggest", allowWrites: true, emailTemplate: null });
+    expect(await runner.acceptByStaff("100", "staff")).toContain("Module Command Error");
+    expect(h.store.getOrderReview("100")?.outcome).toBe("accepted");
+  });
+
   it("等人工的訂單照問真人的時程提醒", async () => {
     const h = runnerHarness("suggest", { value: context({ sameIpOtherClients: 1 }) });
     await h.runner.sweep();
