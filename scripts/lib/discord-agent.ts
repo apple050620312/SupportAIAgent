@@ -574,6 +574,13 @@ export class DiscordAgentAdapter {
           note: "請到客服單跟進客戶（在客服單發言 AI 會停手，處理完可用 /ai 交還給ai）。客服單有新訊息或結單後，這則提醒會自動消失。" },
         { kind: "follow_up", refId: `${ticket.channelId}:${messageId}` });
       },
+      permissionChanged: async (ticket, from, to, said) => {
+        // 放寬（例如每次詢問 → 交給 AI 審核）用醒目的顏色。
+        const rank: Record<string, number> = { declined: 0, read_only: 1, ask: 2, auto: 3 };
+        const looser = (rank[to] ?? 0) > (rank[from] ?? 0);
+        await this.#post("actionLog", { accent: looser ? ACCENT.approval : ACCENT.info, header: `🔐 **授權方式變更**${where(ticket, "")}`,
+          body: `${permissionLabel(from)} → **${permissionLabel(to)}**\n${said ? `**依據客戶原話：**\n${quote(said.slice(0, 500))}` : "-# 客戶用按鈕變更"}` });
+      },
       ticketForceClosed: async (ticket, reason) => {
         await this.#post("actionLog", { accent: ACCENT.info, header: `🔒 **AI 已直接關閉客服單**${where(ticket, "")}`, body: `**原因：**${reason}` });
       },

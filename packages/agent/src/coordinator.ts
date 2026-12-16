@@ -46,6 +46,8 @@ export interface StaffChannel {
   autoReturned?(ticket: TicketRecord, waitedMinutes: number): Promise<void>;
   /** 公司答應客戶會再回覆，但已經很久沒有進度（也沒有等待中的問真人）：提醒客服跟進。 */
   followUpNeeded?(ticket: TicketRecord, idleHours: number, reason: string, messageId: string): Promise<void>;
+  /** 客戶改了授權方式（第一次選擇不算；記在操作紀錄）。quote 是 AI 依據的客戶原話（用按鈕改的沒有）。 */
+  permissionChanged?(ticket: TicketRecord, from: PermissionMode, to: PermissionMode, quote?: string): Promise<void>;
   /** AI 因客戶多日沒回應直接關閉了客服單（記在操作紀錄）。 */
   ticketForceClosed?(ticket: TicketRecord, reason: string): Promise<void>;
 }
@@ -642,6 +644,7 @@ export class TicketCoordinator {
       const previous = ticket.permissionMode;
       this.deps.store.updateTicket(channelId, { permissionMode: mode });
       this.deps.store.logEvent("permission_set", channelId, { mode, by: actor.kind, via: "card" });
+      if (previous !== null) await this.deps.staff.permissionChanged?.(ticket, previous, mode).catch(() => undefined);
       outcome = { ok: true, message: `已選擇：${permissionLabel(mode)}` };
       const intent = this.#intents.get(channelId);
       this.#intents.delete(channelId);

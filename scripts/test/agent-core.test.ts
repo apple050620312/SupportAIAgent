@@ -110,6 +110,7 @@ function harness(options: { mode?: "test" | "live"; permission?: PermissionMode 
   const reminders: number[] = [];
   const replied: { relay: string; text: string; messageId: string }[] = [];
   const approvals: ActionRecord[] = [];
+  const permissionChanges: string[] = [];
   const executed: string[] = [];
   const accessRequests: number[] = [];
   let messageId = 0;
@@ -124,7 +125,8 @@ function harness(options: { mode?: "test" | "live"; permission?: PermissionMode 
     supplementQuestion: (_ticket, _relay, text) => { supplements.push(text); return Promise.resolve(); },
     remindQuestion: (_ticket, _relay, minutes) => { reminders.push(minutes); return Promise.resolve(); },
     relayReplied: (_ticket, relay, reply) => { replied.push({ relay: relay.id, text: reply.text, messageId: reply.messageId }); return Promise.resolve(); },
-    requestApproval: (_ticket, action) => { approvals.push(action); return Promise.resolve(); }
+    requestApproval: (_ticket, action) => { approvals.push(action); return Promise.resolve(); },
+    permissionChanged: (_ticket, from, to) => { permissionChanges.push(`${from}->${to}`); return Promise.resolve(); }
   };
   const learner: Learner & { calls: string[] } = {
     calls: [],
@@ -145,7 +147,7 @@ function harness(options: { mode?: "test" | "live"; permission?: PermissionMode 
   let customerMessage = 0;
   const say = (content: string, authorId = "cust") =>
     coordinator.customerMessage({ channelId: "c1", messageId: `m${++customerMessage}`, authorId, content });
-  return { store, mock, coordinator, sent, previews, confirmations, asked, supplements, reminders, replied, approvals, executed, accessRequests, learner, say };
+  return { store, mock, coordinator, sent, previews, confirmations, asked, supplements, reminders, replied, approvals, executed, accessRequests, permissionChanges, learner, say };
 }
 
 describe("TicketCoordinator", () => {
@@ -370,6 +372,13 @@ describe("TicketCoordinator", () => {
     expect(h.store.getTicket("c1")?.permissionMode).toBe("ask");
     expect(promptOf(h.mock, 1)).toContain("每次詢問");
     expect(promptOf(h.mock, 1)).toContain("重新啟動伺服器");
+  });
+
+  it("客戶用按鈕改授權時通知操作紀錄；第一次選擇不通知", async () => {
+    const h = harness({ mode: "live", permission: null, steps: [call("reply_to_customer", { message: "好的。" }), call("reply_to_customer", { message: "好的。" })] });
+    expect((await h.coordinator.setPermission("c1", "ask", { kind: "customer", id: "cust" })).ok).toBe(true);
+    expect((await h.coordinator.setPermission("c1", "auto", { kind: "customer", id: "cust" })).ok).toBe(true);
+    expect(h.permissionChanges).toEqual(["ask->auto"]);
   });
 
   it("唯讀模式不建立操作，改告訴客戶如何授權", async () => {

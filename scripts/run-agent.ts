@@ -68,12 +68,13 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   // 看圖說明：IMAGE_MODEL_ID → 學習用模型；同一張圖依內容雜湊只看一次。
   const describer = createImageDescriber(env.IMAGE_MODEL_ID ? createAgentModel(env, { modelId: env.IMAGE_MODEL_ID }) : learningModel, store, "ticket");
   const imageLoader = discordImageLoader();
+  const staffChannel = adapter.staffChannel();
   const coordinator = new TicketCoordinator({
     store, knowledge, learner, log,
     agent: new SupportAgent({ model, grounding: createGroundingChecker(groundingModel), images: imageLoader, describer, docPages }),
     describeImages: (urls, context, signal) => describeImages(urls, context, imageLoader, describer, signal),
     delivery: adapter.delivery(),
-    staff: adapter.staffChannel(),
+    staff: staffChannel,
     ...(allowWrites ? { executor: coreActionExecutor(support) } : {}),
     // 交給 AI 審核模式的審核模型（REVIEW_MODEL_ID → JUDGE_MODEL_ID → 學習用模型）。
     reviewer: createActionReviewer(env.REVIEW_MODEL_ID || env.JUDGE_MODEL_ID ? createAgentModel(env, { modelId: (env.REVIEW_MODEL_ID || env.JUDGE_MODEL_ID)! }) : learningModel),
@@ -82,7 +83,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     // 結單：AI 判斷能關就請開單機器人請求關閉；AGENT_AUTO_CLOSE=false 可關閉這個功能。
     ...(env.AGENT_AUTO_CLOSE === "false" ? {} : { closeJudge: createCloseJudge(closeModel) }),
     tools: ticket => Promise.resolve(support.resolveCustomer({ actor: { discordUserId: ticket.customerId }, correlationId: "agent-identity" }))
-      .then(() => ({ tools: customerToolsFor(ticket, support, store) }))
+      .then(() => ({ tools: customerToolsFor(ticket, support, store, (changed, from, to, quote) => staffChannel.permissionChanged!(changed, from, to, quote)) }))
       .catch((error: unknown) => ({ tools: null, unavailableReason: publicFailure(error).publicMessage })),
     ...(env.AGENT_TICKET_GREETING === "false" ? {} : { greeting: (ticket: TicketRecord, displayName?: string) => ticketGreetingFor(ticket, support, displayName) }),
     quietMs: Number(env.AGENT_QUIET_MS ?? 8_000),

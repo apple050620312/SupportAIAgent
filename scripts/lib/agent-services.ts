@@ -70,7 +70,8 @@ export function actorFor(ticket: TicketRecord): ActorContext {
  * 綁定客服單客戶的帳戶工具（ADR 0010）。身分一律取自已驗證的開單者；
  * 模型提供的服務代號由 HostingSupportService 核對歸屬。
  */
-export function customerToolsFor(ticket: TicketRecord, support: HostingSupportService, store: AgentStore): CustomerTools {
+export function customerToolsFor(ticket: TicketRecord, support: HostingSupportService, store: AgentStore,
+  onPermissionChanged?: (ticket: TicketRecord, from: PermissionMode, to: PermissionMode, quote: string) => Promise<void>): CustomerTools {
   const actor = () => actorFor(ticket);
   const guard = async <T>(work: () => Promise<T>): Promise<T> => {
     try { return await work(); }
@@ -148,6 +149,7 @@ export function customerToolsFor(ticket: TicketRecord, support: HostingSupportSe
       if (!quoteFromCustomer(store, ticket.channelId, quote, loosening)) throw new ToolFailure("找不到客戶說過這句話。只有客戶在最近的訊息中明確表示時才能調整授權，請逐字引用。");
       store.updateTicket(ticket.channelId, { permissionMode: mode });
       store.logEvent("permission_set", ticket.channelId, { mode, by: "customer", via: "conversation" });
+      if (current.permissionMode !== mode) void onPermissionChanged?.(current, current.permissionMode, mode, quote).catch(() => undefined);
       return Promise.resolve({ permissionMode: mode, note: "已依客戶的明確授權調整" });
     })
   };
