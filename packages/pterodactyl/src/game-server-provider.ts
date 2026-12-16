@@ -144,8 +144,14 @@ export class PterodactylGameServerProvider {
   }
 
   async read(server: GameServer, actor: ActorContext): Promise<RedactedServerLogs> {
-    const { content } = await this.readFile(server, "/logs/latest.log", actor);
-    return { trust: "untrusted_data", lines: recentRedactedLogLines(content) };
+    try {
+      const { content } = await this.readFile(server, "/logs/latest.log", actor);
+      return { trust: "untrusted_data", lines: recentRedactedLogLines(content) };
+    } catch (error) {
+      // 不是每種遊戲都有 /logs/latest.log（例如基岩版、Discord 機器人）：檔案不存在時改讀主控台最近的輸出（同樣遮蔽個資）。
+      if (!(error instanceof ProviderReadError) || error.reason !== "http" || error.httpStatus !== 404) throw error;
+      return { trust: "untrusted_data", lines: (await consoleSession(this.#http(), this.uuid(server), {})).lines };
+    }
   }
 
   async getStartupConfig(server: GameServer, actor: ActorContext): Promise<StartupConfigResponse> {
@@ -274,7 +280,7 @@ export class PterodactylGameServerProvider {
 
   private async readText(response: Response): Promise<string> {
     if (!response.ok || response.redirected || response.body === null) {
-      await response.body?.cancel().catch(() => undefined); throw new ProviderReadError("http");
+      await response.body?.cancel().catch(() => undefined); throw new ProviderReadError("http", response.status);
     }
     const mime = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
     if (mime !== "text/plain" && mime !== "application/octet-stream") {

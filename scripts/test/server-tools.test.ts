@@ -200,3 +200,37 @@ describe("Pterodactyl 面板操作", () => {
     expect(users).toMatchObject([{ email: "f***@example.com", permissions: ["control.console"] }]);
   });
 });
+
+describe("讀取伺服器日誌", () => {
+  it("沒有 /logs/latest.log（例如基岩版）時改讀主控台最近的輸出", async () => {
+    class FakeSocket {
+      onopen?: () => void; onmessage?: (message: { data: string }) => void; onerror?: () => void; onclose?: () => void;
+      constructor() { setTimeout(() => this.onopen?.(), 0); }
+      send(data: string) {
+        const event = (JSON.parse(data) as { event: string }).event;
+        if (event === "auth") setTimeout(() => this.onmessage?.({ data: JSON.stringify({ event: "auth success" }) }), 0);
+        if (event === "send logs") setTimeout(() => this.onmessage?.({ data: JSON.stringify({ event: "console output", args: ["[INFO] Server started.", "[INFO] IPv4 supported, port: 14177"] }) }), 0);
+      }
+      close() { /* 測試用 */ }
+    }
+    vi.stubGlobal("WebSocket", FakeSocket);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { provider } = panel(new Response("not found", { status: 404 }),
+        Response.json({ data: { socket: "wss://node.example.invalid/api/servers/x/ws", token: "t" } }));
+      const pending = provider.read(server, actor);
+      await vi.advanceTimersByTimeAsync(10_000);
+      const logs = await pending;
+      expect(logs.lines.join("\n")).toContain("port: 14177");
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("其他錯誤照常回報，不改讀主控台", async () => {
+    const { provider, fetchMock } = panel(new Response("forbidden", { status: 403 }));
+    await expect(provider.read(server, actor)).rejects.toMatchObject({ reason: "http", httpStatus: 403 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
