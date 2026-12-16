@@ -39,6 +39,8 @@ export function whmcsErrorText(error: unknown): string {
 /** 客戶更新帳號資料後多久重審一次（資料雜湊改變才真的重審）。 */
 /** 已審核、還沒處理的訂單多久檢查一次客戶有沒有改過資料（只讀 WHMCS，不呼叫審核模型）。 */
 const PROFILE_CHECK_MS = 10 * 60_000;
+/** 同一張訂單因客戶改資料而重審的上限（避免客戶一直改資料讓審核模型重判到接受為止）。 */
+const MAX_PROFILE_RECHECKS = 3;
 
 export class OrderReviewRunner {
   #running = false;
@@ -77,7 +79,9 @@ export class OrderReviewRunner {
         const modeChanged = !!existing && existing.mode !== (this.#auto ? "auto" : "suggest");
         // 客戶審核後改過帳號資料（姓名、地址、電話、email）就重審；沒付款的等付款時重審就好。
         let profileChanged = false;
-        if (existing && !paidNow && !rulesChanged && !modeChanged && existing.verdict !== "unpaid" && this.#profileCheckDue(order.orderId)) {
+        const rechecks = existing ? store.eventsFor(`order:${order.orderId}`).filter(event => event.type === "order_profile_rechecked").length : 0;
+        if (existing && !paidNow && !rulesChanged && !modeChanged && existing.verdict !== "unpaid" && rechecks < MAX_PROFILE_RECHECKS
+          && this.#profileCheckDue(order.orderId)) {
           const hash = await service.profileHash(order.orderId).catch(() => null);
           profileChanged = hash !== null && hash !== existing.profileHash;
         }
@@ -87,9 +91,18 @@ export class OrderReviewRunner {
           return null;
         });
         if (!result || result.verdict === "not_pending") continue;
-        if (profileChanged) this.deps.log({ event: "order_profile_changed", orderId: order.orderId });
+        let reviewedResult = result;
+        if (profileChanged && existing) {
+          store.logEvent("order_profile_rechecked", `order:${order.orderId}`, { orderId: order.orderId, previousIssue: existing.issue });
+          this.deps.log({ event: "order_profile_changed", orderId: order.orderId });
+          // 只有原本因帳號資料轉人工的訂單，改好資料後才能自動接受；其他原因（同一人多帳號、金額異常等）改資料也維持人工審核。
+          if (existing.verdict === "manual" && existing.issue !== "profile" && result.verdict === "accept") {
+            reviewedResult = { ...result, verdict: "manual", issue: existing.issue as OrderReviewResult["issue"],
+              reasons: [...result.reasons, `原本因「${existing.reasons[0] ?? existing.issue ?? "其他"}」轉人工，客戶改過資料後仍需人工確認`] };
+          }
+        }
         reviewed++;
-        if (await this.#handle(result)) accepted++;
+        if (await this.#handle(reviewedResult)) accepted++;
       }
       const outcomes = await this.#trackOpen(pendingIds);
       return { reviewed, accepted, outcomes };

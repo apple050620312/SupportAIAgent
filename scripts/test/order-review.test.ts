@@ -172,6 +172,23 @@ describe("訂單審核巡查", () => {
     expect(h.store.getOrderReview("100")?.profileHash).toBe("h2");
   });
 
+  it("非帳號資料原因轉人工的訂單，客戶改資料後也不會變成自動接受；重審最多 3 次", async () => {
+    const ctx = { value: context() };
+    let decision: "manual" | "accept" = "manual";
+    const judge = vi.fn<OrderJudge>(() => Promise.resolve({ decision, category: "other" as const, reasons: ["疑似同一人多帳號"] }));
+    const h = runnerHarness("auto", ctx, judge);
+    await h.runner.sweep();
+    decision = "accept";
+    for (let i = 2; i <= 6; i++) {
+      ctx.value = context({ profileHash: `h${i}` });
+      h.clock.value += 15 * 60_000;
+      await h.runner.sweep();
+    }
+    expect(h.calls.accept).toBe(0);
+    expect(h.store.getOrderReview("100")).toMatchObject({ verdict: "manual", issue: "other" });
+    expect(h.store.eventsFor("order:100").filter(event => event.type === "order_profile_rechecked")).toHaveLength(3);
+  });
+
   it("太舊的待審訂單視為積壓，不審也不貼卡", async () => {
     const h = runnerHarness("suggest", { value: context({ date: "2026-01-01 10:00:00" }) });
     await h.runner.sweep();
