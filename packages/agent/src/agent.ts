@@ -32,6 +32,8 @@ export interface AgentOptions {
   readonly describer?: ImageDescriber;
   /** 官方說明文件（docs.coffeehost.net）的全部頁面標題與網址，提供 list_doc_pages 工具。 */
   readonly docPages?: readonly { readonly title: string; readonly url: string }[];
+  /** 公開的方案與價格（經 Support Core 讀 WHMCS），提供 product_prices 工具；不需客戶身分。 */
+  readonly productCatalog?: (keyword: string | undefined) => Promise<unknown>;
 }
 
 /** 補上圖片說明的逐字稿，以及要附給模型的原圖。 */
@@ -178,6 +180,31 @@ export class SupportAgent {
             const word = keyword?.trim().toLowerCase();
             const pages = this.options.docPages!.filter(page => !word || page.title.toLowerCase().includes(word) || page.url.toLowerCase().includes(word));
             return Promise.resolve(pages.length ? pages.map(page => `${page.title}：${page.url}`).join("\n") : "沒有符合的頁面。");
+          })()
+        })
+      } : {}),
+      ...(input.readPreviousTicket ? {
+        read_previous_ticket: tool({
+          description: "讀取這位客戶某張舊客服單的完整對話（channelId 取自「這位客戶最近的其他客服單」）。",
+          inputSchema: jsonSchema<{ channelId: string }>({ type: "object", properties: { channelId: { type: "string", pattern: "^[0-9]{17,20}$" } },
+            required: ["channelId"], additionalProperties: false }),
+          execute: ({ channelId }) => record("read_previous_ticket", () => input.readPreviousTicket!(channelId))()
+        })
+      } : {}),
+      ...(this.options.productCatalog ? {
+        product_prices: tool({
+          description: "查詢超大咖託管目前販售的方案、規格與價格（WHMCS 即時資料，不需客戶身分）。客戶問價格、方案規格、升級或加購選項時先查這裡；回覆的價格一律以這裡為準，並寫清楚幣別（TWD 是新台幣）與週期（monthly 月、quarterly 季、semiannually 半年、annually 年）。可以用關鍵字縮小範圍，例如方案代號 TW-X、VPS、Minecraft、端口、備份。",
+          inputSchema: jsonSchema<{ keyword?: string }>({ type: "object", properties: { keyword: { type: "string", maxLength: 50, description: "只列出群組、名稱或規格含這個字的方案；省略則列出全部（最多 60 個）" } },
+            additionalProperties: false }),
+          execute: ({ keyword }) => record("product_prices", async () => {
+            const products = await this.options.productCatalog!(keyword);
+            const list = Array.isArray(products) ? products : [];
+            if (!list.length) return "沒有符合的方案。";
+            const text = JSON.stringify(list);
+            // 查到的價格算進依據，讓回覆價格時能通過依據檢查。
+            const id = `P${passages.size + 1}`;
+            passages.set(id, { id, origin: "docs", title: `官方方案與價格（WHMCS 即時資料${keyword ? `，關鍵字「${keyword}」` : ""}）`, text: text.slice(0, 12_000), ref: `whmcs:products:${keyword ?? ""}`, score: 1 });
+            return `[${id}] ${text}`;
           })()
         })
       } : {}),

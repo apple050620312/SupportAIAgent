@@ -71,6 +71,11 @@ export interface GameServerQueryProvider {
 }
 
 /** 客戶帳戶（帳單、訂單、交易、網域等）的唯讀查詢；客戶由 Core 解析後傳入。 */
+/** 公開販售的方案與價格（不含客戶資料）。 */
+export interface ProductCatalogProvider {
+  products(keyword?: string): Promise<unknown>;
+}
+
 export interface AccountQueryProvider {
   query(customer: CustomerIdentity, query: AccountQuery, actorContext: ActorContext): Promise<unknown>;
   order(customer: CustomerIdentity, orderId: string): Promise<{ orderId: string; number: string | null; status: string | null; paymentStatus: string | null;

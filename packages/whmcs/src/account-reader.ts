@@ -66,10 +66,38 @@ function pricing(value: unknown): Record<string, Record<string, string>> {
  * 客戶帳戶的唯讀查詢。所有查詢都以已驗證客戶的 WHMCS ID 為條件，並逐筆核對歸屬；
  * 不回傳密碼、完整郵件內容、內部備註或付款憑證。
  */
+/** 公開的方案價格（pricing：幣別 → 週期 → 金額；WHMCS 沒提供的週期不列）。 */
+export interface ProductPrice {
+  readonly productId: string | null; readonly group: string | null; readonly name: string | null; readonly payType: string | null;
+  readonly description: string | null; readonly pricing: Record<string, Record<string, string>>;
+}
+
 export class WhmcsAccountReader {
   #api: WhmcsReadApi;
   constructor(config: WhmcsAdapterConfig, fetchImpl: typeof fetch = fetch) {
     this.#api = new WhmcsReadApi(config, fetchImpl);
+  }
+
+  #products: { at: number; list: ProductPrice[] } | null = null;
+
+  /**
+   * 公開販售的方案與價格（不含任何客戶資料，不需客戶身分）：未隱藏、未停售的產品，含規格說明；10 分鐘快取。
+   * 產品目錄含所有產品的說明，回應遠大於預設的 512 KB 上限（2026-12-16 前每次查都失敗），所以放寬上限。
+   */
+  async products(keyword?: string): Promise<ProductPrice[]> {
+    if (!this.#products || Date.now() - this.#products.at > 10 * 60_000) {
+      const response = await this.#api.read("GetProducts", {}, 16 * 1024 * 1024);
+      const flag = (value: unknown) => value === true || value === 1 || value === "1" || value === "on";
+      const list = rows(response, "products", "product").filter(p => !flag(p.hidden) && !flag(p.retired)).map(p => ({
+        productId: text(p.pid), group: text(p.groupname), name: text(p.name), payType: text(p.paytype),
+        description: text(typeof p.description === "string" ? p.description.replace(/<br\s*\/?>/giu, "；").replace(/<[^>]*>/gu, " ").replace(/&nbsp;/gu, " ").replace(/\s+/gu, " ").trim() : null, 300),
+        pricing: pricing(p.pricing)
+      }));
+      this.#products = { at: Date.now(), list };
+    }
+    const word = keyword?.trim().toLowerCase();
+    const matched = word ? this.#products.list.filter(p => [p.group, p.name, p.description].some(value => value?.toLowerCase().includes(word))) : this.#products.list;
+    return matched.slice(0, 60);
   }
 
   async query(customer: CustomerIdentity, query: AccountQuery, actor: ActorContext): Promise<unknown> {
@@ -161,12 +189,7 @@ export class WhmcsAccountReader {
         const response = await this.#api.read("GetEmails", { clientid: clientId, limitstart: "0", limitnum: String(LIMIT) });
         return newestFirst(owned(rows(response, "emails", "email"), clientId, "userid")).map(e => ({ date: text(e.date), subject: text(e.subject) }));
       }
-      case "catalog": {
-        const response = await this.#api.read("GetProducts", {});
-        return rows(response, "products", "product").filter(p => !p.hidden || p.hidden === "0" || p.hidden === 0).slice(0, 80).map(p => ({
-          productId: text(p.pid), group: text(p.groupname) ?? text(p.gid), name: text(p.name), payType: text(p.paytype), pricing: pricing(p.pricing)
-        }));
-      }
+      case "catalog": return this.products();
       case "announcements": {
         // 公開公告，不含客戶資料；只取已發佈的最新幾則，去掉 HTML。
         const response = await this.#api.read("GetAnnouncements", { limitstart: "0", limitnum: "10" });

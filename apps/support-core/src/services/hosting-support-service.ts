@@ -41,6 +41,7 @@ import type {
   GameServerMutationProvider,
   GameServerQueryProvider,
   AccountQueryProvider,
+  ProductCatalogProvider,
   OrderReviewProvider
 } from "../ports/index.js";
 
@@ -54,6 +55,8 @@ export interface HostingSupportDependencies {
   readonly gameServerMutations?: GameServerMutationProvider;
   readonly gameServerQueries?: GameServerQueryProvider;
   readonly accounts?: AccountQueryProvider;
+  /** 公開的方案與價格；不需客戶身分（不含任何客戶資料）。 */
+  readonly catalog?: ProductCatalogProvider;
   /** 只有允許寫入時才提供。 */
   readonly orderReview?: OrderReviewProvider;
 }
@@ -205,6 +208,13 @@ export class HostingSupportService {
     if (!Value.Check(ServerQuerySchema, query) || !this.dependencies.gameServerQueries) throw new MutationNotAllowedError();
     const server = await this.getMyServer(actorContext, serviceRef);
     return this.callUpstream("遊戲伺服器面板", () => this.dependencies.gameServerQueries!.query(server, query, actorContext));
+  }
+
+  /** 公開的方案與價格：不需客戶身分，所以公開頻道與還沒綁定帳戶的客戶也能查。 */
+  async listProducts(keyword?: string): Promise<unknown> {
+    if (!this.dependencies.catalog) throw new ServiceNotFoundError("尚未設定方案目錄");
+    const word = typeof keyword === "string" ? keyword.trim().slice(0, 50) : "";
+    return this.callUpstream("帳務系統", () => this.dependencies.catalog!.products(word || undefined));
   }
 
   /** 客戶帳戶唯讀查詢：客戶一律取自已驗證的身分。 */

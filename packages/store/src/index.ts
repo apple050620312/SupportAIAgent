@@ -172,6 +172,7 @@ export interface FeedbackRecord {
 }
 
 export type AgentEventType =
+  | "admin_retry" | "admin_permission_reset" | "admin_pending_cancelled"
   | "ticket_opened" | "turn" | "reply" | "ask_staff" | "staff_answered" | "handoff" | "human_takeover" | "returned_to_ai" | "reply_corrected"
   | "action_requested" | "action_executed" | "action_rejected" | "action_reviewed" | "permission_set" | "ticket_closed" | "learned" | "knowledge_revoked" | "knowledge_approved" | "knowledge_rejected" | "error"
   | "close_requested" | "close_request_cancelled" | "close_forced" | "ticket_reopened" | "reply_skipped" | "reply_deleted"
@@ -438,6 +439,13 @@ export class AgentStore {
   getTicket(channelId: string): TicketRecord | null {
     const row = this.#db.prepare("SELECT * FROM tickets WHERE channel_id = ?").get(channelId) as Row | undefined;
     return row ? ticketFrom(row) : null;
+  }
+
+  /** 同一位客戶在 since 之後開的其他客服單（新到舊）。 */
+  customerTickets(customerId: string, since: number, excludeChannelId: string, limit = 5): TicketRecord[] {
+    const rows = this.#db.prepare("SELECT * FROM tickets WHERE customer_id = ? AND created_at >= ? AND channel_id != ? ORDER BY created_at DESC LIMIT ?")
+      .all(customerId, since, excludeChannelId, limit) as Row[];
+    return rows.map(ticketFrom);
   }
 
   listTickets(states: readonly TicketState[]): TicketRecord[] {

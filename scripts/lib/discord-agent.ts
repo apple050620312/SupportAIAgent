@@ -107,6 +107,20 @@ export function isReopenedNotice(message: OpenerMessage, ticketBotId: string): b
 
 export { actionLabel };
 
+/** /ai 調試指令（2026-12-16 擁有者要求）由主程式提供的功能；回傳給管理員看的文字。 */
+export interface AdminTools {
+  status(): Promise<string>;
+  searchKnowledge(query: string): Promise<string>;
+  askAi(question: string): Promise<string>;
+  orders?(action: "pending" | "review" | "sweep", orderId: string | null): Promise<string>;
+  sweep(target: "close" | "reminders"): Promise<string>;
+}
+
+/** 卡片文字上限（TextDisplay 最多 4000 字）。 */
+function clip(text: string, max = 3_800): string { return text.length > max ? `${text.slice(0, max - 1)}…` : text; }
+
+const STATE_LABELS: Record<string, string> = { AI_ACTIVE: "AI 處理中", WAITING_STAFF: "等真人回答", WAITING_APPROVAL: "等客服核准", HUMAN: "真人接手", CLOSED: "已關閉" };
+
 const noMentions = { parse: [] as [] };
 
 /** 提問卡片的按鈕：回答（由 AI 轉達）或直接接手。 */
@@ -150,6 +164,10 @@ export class DiscordAgentAdapter {
   #managementGuildId: string | null = null;
   #publicRelay: ((relay: RelayRecord, answer: string) => Promise<void>) | undefined;
   #orderActions: OrderButtonActions | undefined;
+  #admin: AdminTools | undefined;
+
+  /** /ai 調試指令需要的主程式功能（系統狀態、知識庫、詢問 AI、訂單與巡查）。 */
+  setAdminTools(tools: AdminTools): void { this.#admin = tools; }
 
   /** 訂單審核卡上的按鈕（接受訂單、寄更新帳戶資訊信）由訂單審核巡查處理。 */
   setOrderActions(actions: OrderButtonActions): void { this.#orderActions = actions; }
@@ -624,6 +642,12 @@ export class DiscordAgentAdapter {
   /** 在客服 Discord 伺服器註冊 /ai 指令（伺服器指令立即生效）。 */
   /** 管理頻道可能在另一個 Discord 伺服器；兩邊都註冊 /ai。 */
   async registerCommands(): Promise<void> {
+    // 清掉舊版（PteroAI）留下的全域指令（/ai、/vector）：現在只用伺服器指令（2026-12-16 擁有者要求）。
+    const global = await this.client.application?.commands.fetch().catch(() => null);
+    if (global?.size) {
+      await this.client.application!.commands.set([]);
+      this.log({ event: "global_commands_cleared", names: [...global.values()].map(command => command.name) });
+    }
     await this.#guild().commands.set([AI_COMMAND.toJSON()]);
     const management = await this.#management();
     this.#managementGuildId = management.guildId;
@@ -773,6 +797,48 @@ export class DiscordAgentAdapter {
           body: entry ? `已記住：**${entry.title}**（${entry.status === "active" ? "已生效" : "待擁有者批准"}）` : "沒有整理出可以記住的內容。" }) });
         return;
       }
+      case "status": case "search": case "ask": case "orders": case "sweep": {
+        if (!this.#admin) return reply({ body: "調試功能還沒接上。" });
+        await interaction.deferReply({ flags: EPHEMERAL_V2 });
+        const admin = this.#admin;
+        const text = await (async () => {
+          switch (sub) {
+            case "status": return admin.status();
+            case "search": return admin.searchKnowledge(interaction.options.getString("query", true));
+            case "ask": return admin.askAi(interaction.options.getString("question", true));
+            case "sweep": return admin.sweep(interaction.options.getString("target", true) as "close" | "reminders");
+            default: {
+              if (!admin.orders) return "訂單審核沒有啟用。";
+              const action = interaction.options.getString("action", true) as "pending" | "review" | "sweep";
+              const orderId = interaction.options.getString("order_id")?.trim() ?? null;
+              if (action === "review" && !/^[1-9][0-9]{0,15}$/u.test(orderId ?? "")) return "試算審核需要填 WHMCS 訂單 ID（數字）。";
+              return admin.orders(action, orderId);
+            }
+          }
+        })().catch((error: unknown) => `⚠️ 執行失敗：${error instanceof Error ? error.message.slice(0, 300) : "未知錯誤"}`);
+        const titles: Record<string, string> = { status: "🩺 **系統狀態**", search: "🔍 **知識庫搜尋結果**", ask: "💬 **AI 的回答**（沒有送給任何客戶）", orders: "🧾 **訂單審核**", sweep: "🧹 **立即巡查**" };
+        await interaction.editReply({ components: cards({ accent: ACCENT.info, header: titles[sub]!, body: clip(text) }), allowedMentions: noMentions });
+        return;
+      }
+      case "diagnose": {
+        const channelId = interaction.options.getChannel("channel")?.id ?? interaction.channelId;
+        return reply({ accent: ACCENT.info, header: `🩺 **客服單診斷** <#${channelId}>`, body: clip(this.#diagnose(channelId)) });
+      }
+      case "force": {
+        const ticket = this.store.getTicket(interaction.channelId);
+        if (!ticket) return reply({ body: "請在 AI 管理的客服單頻道裡使用這個指令。" });
+        const action = interaction.options.getString("action", true);
+        await interaction.deferReply({ flags: EPHEMERAL_V2 });
+        const staffId = interaction.user.id;
+        const text = await (action === "retry" ? this.#agent.adminRetry(ticket.channelId, staffId)
+          : action === "judge_close" ? this.#agent.adminJudgeClose(ticket.channelId, staffId)
+          : action === "reset_permission" ? this.#agent.adminResetPermission(ticket.channelId, staffId)
+          : this.#agent.adminCancelPending(ticket.channelId, staffId))
+          .catch((error: unknown) => `⚠️ 執行失敗：${error instanceof Error ? error.message.slice(0, 300) : "未知錯誤"}`);
+        this.log({ event: "admin_force", channelId: ticket.channelId, action, staffId });
+        await interaction.editReply({ components: cards({ accent: ACCENT.info, header: "🛠️ **強制動作**", body: clip(text) }), allowedMentions: noMentions });
+        return;
+      }
       case "return": {
         const ticket = this.store.getTicket(interaction.channelId);
         if (!ticket) return reply({ body: "請在客服單頻道使用這個指令。" });
@@ -780,6 +846,35 @@ export class DiscordAgentAdapter {
         return reply({ body: returned ? "🤖 已交還 AI，AI 會接手回覆。" : "這張客服單目前不是真人接手狀態。" });
       }
     }
+  }
+
+  /** 客服單診斷：AI 對這張單知道的一切（不含客戶個資以外的機密）。 */
+  #diagnose(channelId: string): string {
+    const ticket = this.store.getTicket(channelId);
+    if (!ticket) return "這個頻道不是 AI 管理的客服單。";
+    const at = (ms: number) => `<t:${Math.floor(ms / 1000)}:R>`;
+    const relays = this.store.openRelays(channelId);
+    const actions = this.store.pendingActions(channelId);
+    const events = this.store.eventsFor(channelId).slice(-12);
+    const detail = (data: Record<string, unknown> | null): string => {
+      if (!data) return "";
+      if (Array.isArray(data.tools)) return `：${(data.tools as string[]).join("、") || "沒有查資料"}→ ${typeof data.decision === "string" ? data.decision : ""}`;
+      if (typeof data.reason === "string") return `：${data.close === true ? "可結單" : data.close === false ? "先不結" : ""}${data.followUp === true ? "（欠回覆）" : ""} ${data.reason.slice(0, 80)}`;
+      if (typeof data.kind === "string") return `：${actionLabel(data.kind)}`;
+      return "";
+    };
+    return [
+      `狀態：**${STATE_LABELS[ticket.state] ?? ticket.state}**（${ticket.mode === "live" ? "正式" : "測試"}模式）・授權：${permissionLabel(ticket.permissionMode)}`,
+      `分類：${ticket.categoryLabel ?? "—"}・服務：${ticket.serviceLabel ?? ticket.serviceRef ?? "未選定"}`,
+      `開單：${at(ticket.createdAt)}・最後更新：${at(ticket.updatedAt)}`,
+      ticket.closeRequestedAt ? `結單請求：${at(ticket.closeRequestedAt)} 送出，已提醒 ${ticket.closeReminders} 次` : "",
+      `### 等待中的提問（${relays.length}）`,
+      ...(relays.length ? relays.map(relay => `- ${at(relay.createdAt)} 已提醒 ${relay.reminders} 次：${relay.question.replace(/\s+/gu, " ").slice(0, 120)}`) : ["- 沒有"]),
+      `### 等待中的操作（${actions.length}）`,
+      ...(actions.length ? actions.map(action => `- ${actionLabel(action.kind)}（${action.status}，${at(action.createdAt)}）`) : ["- 沒有"]),
+      "### 最近的事件",
+      ...(events.length ? events.map(event => `- ${at(event.at)} \`${event.type}\`${detail(event.data)}`) : ["- 沒有"])
+    ].filter(Boolean).join("\n");
   }
 
   /** 知識清單：每筆一個區塊，旁邊是對應狀態的按鈕。 */

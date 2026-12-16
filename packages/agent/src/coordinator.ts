@@ -3,7 +3,8 @@ import { actionLabel, actionSpec, isStaffAction } from "./actions.js";
 import type { SupportAgent } from "./agent.js";
 import type { CloseJudge } from "./closing.js";
 import type { ActionReviewer } from "./reviewer.js";
-import type { AgentDecision, CustomerTools, KnowledgeRetriever, PendingActionView, ToolProgressEvent } from "./types.js";
+import type { NoticeWriter } from "./notice.js";
+import type { AgentDecision, AgentTurnInput, CustomerTools, KnowledgeRetriever, PendingActionView, ToolProgressEvent } from "./types.js";
 
 /** 把代理要說的話送到客戶面前（正式模式）或審閱討論串（測試模式）。 */
 export interface TicketDelivery {
@@ -104,7 +105,10 @@ export interface CoordinatorDependencies {
   /** 依客服單建立綁定已驗證客戶的帳戶工具；無法建立時回傳原因。 */
   readonly tools: (ticket: TicketRecord) => Promise<{ tools: CustomerTools | null; unavailableReason?: string }>;
   /** 開單問候摘要：唯讀查詢客戶的服務與帳單，組成一則問候；查不到時回傳 null。 */
-  readonly greeting?: (ticket: TicketRecord, displayName?: string) => Promise<string | null>;
+  /** 依當下情況寫給客戶的通知（等待安撫、結單提醒）；沒有或寫不出來時用固定文字。 */
+  readonly noticeWriter?: NoticeWriter;
+  /** 新開的客服單由 AI 先查資料並打招呼。 */
+  readonly greet?: boolean;
   /** 客戶連續訊息的靜默合併時間。 */
   readonly quietMs?: number;
   /** 伺服器上客戶看得到的頻道清單（名稱與 ID），給代理寫 <#頻道ID>。 */
@@ -135,6 +139,8 @@ const ACTIVE_STATES = new Set(["AI_ACTIVE", "WAITING_STAFF", "WAITING_APPROVAL"]
 const MAX_TICKET_IMAGE_NOTES = 200;
 /** 比對引用時忽略空白、標點與大小寫。 */
 function normalizeQuote(text: string): string { return text.replace(/[\s\p{P}\p{S}]+/gu, "").toLowerCase(); }
+/** 新單時參考同一位客戶幾天內的其他客服單。 */
+const PREVIOUS_TICKET_DAYS = 30;
 const FALLBACK_NOTICE = "我這邊處理時遇到一點狀況，已經請同事接手，會盡快回覆你。";
 /** 結單預設時間：AI 最後回覆後閒置 12 小時判斷；請求關閉後每天提醒，3 天沒回應直接關閉（擁有者 2026-12-10 指定）。 */
 const CLOSE_DEFAULTS = { idleMs: 12 * 60 * 60_000, remindMs: 24 * 60 * 60_000, closeAfterMs: 3 * 24 * 60 * 60_000 } as const;
@@ -217,24 +223,25 @@ export class TicketCoordinator {
     if (existing) return existing;
     const opened = this.deps.store.openTicket(ticket);
     this.deps.store.logEvent("ticket_opened", ticket.channelId, { mode: ticket.mode, category: ticket.categoryLabel ?? null });
-    if (options.greet && this.deps.greeting) {
+    if (options.greet && this.deps.greet) {
       // 排在同一張單的佇列最前面：客戶第一則訊息的回覆會在問候之後，代理也能從逐字稿看到查到的資料。
       void this.#enqueue(ticket.channelId, () => this.#greet(ticket.channelId, options.greet?.displayName));
     }
     return opened;
   }
 
+  /**
+   * 開單問候（2026-12-16 擁有者要求改成一般訊息流程）：程式只告訴 AI「客戶剛開單，查資料並打招呼」，
+   * AI 自己用工具查帳戶與伺服器（工具進度照常顯示），用自己的話打招呼、整理重點，最後請客戶直接打字描述問題。
+   */
   async #greet(channelId: string, displayName: string | undefined): Promise<void> {
     const ticket = this.deps.store.getTicket(channelId);
-    if (!ticket || ticket.state === "CLOSED") return;
-    const text = await this.deps.greeting!(ticket, displayName).catch(() => null);
-    const current = this.deps.store.getTicket(channelId);
-    // 查詢期間客服已接手或單已關閉就不發。
-    if (!text || !current || current.state !== "AI_ACTIVE") return;
-    // 逐字稿裡排在開單時間：客戶若在查詢期間先發言，代理仍會把客戶訊息當成最新一則來回覆。
-    const first = this.deps.store.transcript(channelId)[0];
-    const at = Math.min(current.createdAt, first ? first.createdAt - 1 : Number.POSITIVE_INFINITY);
-    await this.#deliver(current, "notice", text, "開單問候摘要（自動查詢的帳戶資料）", at);
+    if (!ticket || ticket.state !== "AI_ACTIVE") return;
+    await this.#runTurn(channelId, { systemNote: [
+      `客戶${displayName ? `（${displayName}）` : ""}剛開了這張客服單。先用工具查這位客戶的基本資料（list_my_services 看服務、需要時 get_server_status 看伺服器狀態、account_info 的 invoices 看有沒有未付帳單），`,
+      "再用你自己的話親切地打招呼（語氣自由發揮，可以活潑一點，不要每次都一樣），用條列簡短整理查到的重點（伺服器名稱與狀態、未付帳單等；沒有異常的一句帶過，查不到或帳號沒綁定就照實說），",
+      "最後請客戶直接在這裡打字描述遇到的問題，附上截圖或錯誤訊息會更快找到原因。客戶如果已經說了問題，打完招呼就直接開始處理。"
+    ].join("") });
     this.#log({ event: "ticket_greeted", channelId });
   }
 
@@ -467,8 +474,10 @@ export class TicketCoordinator {
       const due = Math.floor(waited / timing.remindMs);
       if (ticket.closeReminders < due) {
         const daysLeft = Math.max(1, Math.ceil((timing.closeAfterMs - waited) / (24 * 60 * 60_000)));
-        await this.#deliver(ticket, "notice",
-          `<@${ticket.customerId}> 提醒：如果問題已經解決，請按上方的「**同意**」關閉客服單；還有問題的話直接在這裡回覆就可以。若沒有回應，客服單會在 <t:${Math.floor((ticket.closeRequestedAt + timing.closeAfterMs) / 1000)}:R> 自動關閉（${daysLeft} 天內）。`);
+        const deadline = `<t:${Math.floor((ticket.closeRequestedAt + timing.closeAfterMs) / 1000)}:R>`;
+        const body = await this.#writeNotice(ticket, `之前已經請客戶確認是否可以關閉這張客服單，但客戶還沒回應。寫一則提醒：問題已解決的話請按上方的「同意」關閉客服單，還有問題就直接在這裡回覆（可以依對話內容簡短帶到這次處理的事）。不要寫自動關閉的時間，程式會另外附上。`,
+          "提醒：如果問題已經解決，請按上方的「**同意**」關閉客服單；還有問題的話直接在這裡回覆就可以。");
+        await this.#deliver(ticket, "notice", `<@${ticket.customerId}> ${body}\n-# 若沒有回應，客服單會在 ${deadline} 自動關閉（${daysLeft} 天內）。`);
         store.markCloseReminded(channelId);
       }
       return;
@@ -559,7 +568,8 @@ export class TicketCoordinator {
         await this.#enqueue(relay.channelId, async () => {
           const fresh = this.deps.store.getTicket(relay.channelId);
           if (fresh?.state === "WAITING_STAFF" && this.deps.store.getRelay(relay.id)?.status === "open") {
-            await this.#deliver(fresh, "notice", WAITING_NOTICE, "提問等待較久，自動告知客戶仍在確認");
+            const text = await this.#writeNotice(fresh, `客戶的問題已經轉給同事確認一段時間（約 ${waited} 分鐘）還沒有結果。寫一則訊息讓客戶知道還在確認中、有結果會在這裡回覆，可以簡短帶到正在確認的事（不要說內部細節）。正在確認的事：${relay.question.replace(/\s+/gu, " ").slice(0, 300)}`, WAITING_NOTICE);
+            await this.#deliver(fresh, "notice", text, "提問等待較久，自動告知客戶仍在確認");
           }
         });
       }
@@ -598,6 +608,8 @@ export class TicketCoordinator {
     const who = actor.kind === "customer" ? "客戶" : actor.kind === "staff" ? "客服" : "審核模型";
     if (!approve) {
       store.transitionAction(actionId, [current.status], "rejected", { decidedBy: actor.id, ...(note ? { result: note } : {}) });
+      // 客戶或客服按按鈕拒絕時卡片已顯示結果；審核模型的決定沒有其他畫面，寫進進度。
+      if (actor.kind === "reviewer") await this.#actionProgress(ticket, actionId, current.kind, "declined", actor.kind);
       store.logEvent("action_rejected", ticket.channelId, { actionId, kind: current.kind, by: actor.kind });
       this.#releaseApproval(ticket);
       await this.#runTurn(ticket.channelId, { depth: depth + 1, systemNote: actor.kind === "reviewer"
@@ -608,6 +620,7 @@ export class TicketCoordinator {
     const approved = store.transitionAction(actionId, [current.status], "approved", { decidedBy: actor.id });
     if (!approved) return { ok: false, message: "這個操作已經處理過或已失效。" };
     let result: string;
+    const board = this.#actionProgress(ticket, actionId, current.kind, "running", actor.kind);
     if (ticket.mode === "test" || !this.deps.executor) {
       store.transitionAction(actionId, ["approved"], "simulated", { result: "測試模式：未實際執行" });
       result = `操作「${label}」已由${who}同意（測試模式，未實際執行，請當作已成功繼續處理）。`;
@@ -624,11 +637,26 @@ export class TicketCoordinator {
     }
     store.logEvent("action_executed", ticket.channelId, { actionId, kind: current.kind, mode: ticket.mode, by: actor.kind });
     const finished = store.getAction(actionId);
+    await board.then(progress => progress?.(finished?.status === "failed" ? "failed" : "ok")).catch(() => undefined);
     if (finished) await this.deps.staff.actionFinished?.(ticket, finished, who).catch(() => undefined);
     this.#releaseApproval(ticket);
     await this.#runTurn(ticket.channelId, { depth: depth + 1,
       systemNote: `${result}\n修改後要確認結果（例如查看主控台或日誌確認伺服器能正常啟動），確認之前不要說已經修好。` });
     return { ok: true, message: "已確認，正在處理。" };
+  }
+
+  /**
+   * 伺服器操作寫進工具進度（2026-12-16 擁有者要求：工具呼叫與回覆依時間完整呈現，例如建立備份也要看得到）。
+   * running 時先發出一行並回傳更新函式，執行完再改成結果；其他狀態直接發出最終結果。
+   */
+  async #actionProgress(ticket: TicketRecord, actionId: string, kind: string, status: ToolProgressEvent["status"], by: ActionActor["kind"]):
+    Promise<((final: ToolProgressEvent["status"]) => Promise<void>) | null> {
+    const board = this.deps.delivery.toolProgress?.(ticket, replySources(this.deps.store.transcript(ticket.channelId)));
+    if (!board) return null;
+    const event = (value: ToolProgressEvent["status"]): ToolProgressEvent => ({ id: actionId, name: "server_action", args: { label: actionLabel(kind), kind, by }, status: value });
+    board.push(event(status));
+    if (status !== "running") { await board.finish().catch(() => undefined); return null; }
+    return async final => { board.push(event(final)); await board.finish().catch(() => undefined); };
   }
 
   /** 客戶在免責聲明後選擇授權方式（測試模式由客服代按）。 */
@@ -710,6 +738,84 @@ export class TicketCoordinator {
     });
   }
 
+  // ── 管理員調試（/ai 斜線指令；2026-12-16 擁有者要求） ─────────────
+
+  /** 請 AI 重新處理這張單。 */
+  adminRetry(channelId: string, staffId: string): Promise<string> {
+    let outcome = "找不到這張客服單。";
+    return this.#enqueue(channelId, async () => {
+      const ticket = this.deps.store.getTicket(channelId);
+      if (!ticket) return;
+      if (ticket.state === "CLOSED") { outcome = "這張客服單已經關閉。"; return; }
+      if (ticket.state === "HUMAN") { outcome = "這張單由真人接手中，請先用「交還給ai」。"; return; }
+      this.deps.store.logEvent("admin_retry", channelId, { staffId });
+      const reply = await this.#runTurn(channelId, { systemNote: "管理員要求你重新檢視這張客服單的對話，處理客戶最新還沒解決的問題；已經回答過、客戶也沒有新問題時不需要重複回覆（回覆 NO_REPLY）。" });
+      outcome = reply ? "✅ AI 已重新回覆。" : "AI 這次沒有回覆客戶（可能改為問真人、請求操作，或判斷不需要回覆）。";
+    }).then(() => outcome);
+  }
+
+  /** 立刻做一次結單判斷；可以結單就送出結單請求。 */
+  adminJudgeClose(channelId: string, staffId: string, now = Date.now()): Promise<string> {
+    let outcome = "找不到這張客服單。";
+    return this.#enqueue(channelId, async () => {
+      const { store } = this.deps;
+      const ticket = store.getTicket(channelId);
+      if (!ticket) return;
+      if (ticket.state === "CLOSED") { outcome = "這張客服單已經關閉。"; return; }
+      if (!this.deps.closeJudge) { outcome = "沒有設定結單判斷模型。"; return; }
+      const transcript = store.transcript(channelId, 120);
+      const last = lastVisible(ticket, transcript);
+      const idleHours = last ? (now - last.createdAt) / 3_600_000 : 0;
+      const staffAnswers = store.answeredRelays(channelId).map(relay => ({ question: relay.question, answer: relay.answer ?? "", at: relay.answeredAt ?? relay.createdAt }));
+      const verdict = await this.deps.closeJudge(ticket, transcript, AbortSignal.timeout(120_000), { idleHours, humanHandled: ticket.state === "HUMAN", staffAnswers });
+      store.logEvent("close_judged", channelId, { v: CLOSE_JUDGE_VERSION, messageId: last?.id ?? null, stage: "admin", close: verdict.close,
+        followUp: verdict.followUp === true, reason: verdict.reason, idleHours: Math.round(idleHours), human: ticket.state === "HUMAN", staffId });
+      const requested = verdict.close && ticket.closeRequestedAt === null;
+      if (requested) await this.#requestClose(ticket, verdict.reason);
+      outcome = [`判斷：**${verdict.close ? "可以結單" : "先不要結單"}**${verdict.followUp ? "（公司還欠客戶回覆）" : ""}`, `理由：${verdict.reason}`,
+        `最後一則客戶看得到的訊息：${last ? `${last.role === "customer" ? "客戶" : "客服／AI"}，${Math.round(idleHours)} 小時前` : "沒有"}`,
+        requested ? "已送出結單請求。" : verdict.close ? "已經有等待中的結單請求。" : ""].filter(Boolean).join("\n");
+    }).then(() => outcome);
+  }
+
+  /** 重設授權方式：下次要查看或操作伺服器時重新貼免責聲明。 */
+  adminResetPermission(channelId: string, staffId: string): Promise<string> {
+    let outcome = "找不到這張客服單。";
+    return this.#enqueue(channelId, () => {
+      const ticket = this.deps.store.getTicket(channelId);
+      if (!ticket) return Promise.resolve();
+      this.deps.store.updateTicket(channelId, { permissionMode: null });
+      this.deps.store.logEvent("admin_permission_reset", channelId, { staffId, previous: ticket.permissionMode });
+      outcome = `已重設授權方式（原本：${ticket.permissionMode ? permissionLabel(ticket.permissionMode) : "未選擇"}）。下次 AI 要查看或操作伺服器時會重新請客戶選擇。`;
+      return Promise.resolve();
+    }).then(() => outcome);
+  }
+
+  /** 取消卡住的提問與等待中的操作，讓 AI 回到可以處理的狀態。 */
+  adminCancelPending(channelId: string, staffId: string): Promise<string> {
+    let outcome = "找不到這張客服單。";
+    return this.#enqueue(channelId, () => {
+      const { store } = this.deps;
+      const ticket = store.getTicket(channelId);
+      if (!ticket) return Promise.resolve();
+      const relays = store.openRelays(channelId).length;
+      const actions = store.expireActions(channelId).length;
+      store.cancelRelays(channelId);
+      if (ticket.state === "WAITING_STAFF" || ticket.state === "WAITING_APPROVAL") store.updateTicket(channelId, { state: "AI_ACTIVE" });
+      store.logEvent("admin_pending_cancelled", channelId, { staffId, relays, actions });
+      outcome = `已取消 ${relays} 個等待中的提問、${actions} 個等待中的操作${ticket.state === "WAITING_STAFF" || ticket.state === "WAITING_APPROVAL" ? "，客服單回到 AI 處理" : ""}。`;
+      return Promise.resolve();
+    }).then(() => outcome);
+  }
+
+  /** 請 AI 依這張單的情況寫通知；失敗時用固定文字。 */
+  async #writeNotice(ticket: TicketRecord, instruction: string, fallback: string): Promise<string> {
+    if (!this.deps.noticeWriter) return fallback;
+    const text = await this.deps.noticeWriter({ ticket, transcript: this.deps.store.transcript(ticket.channelId, 60), instruction, signal: AbortSignal.timeout(60_000) })
+      .catch(error => { this.#log({ event: "notice_writer_failed", channelId: ticket.channelId, error: error instanceof Error ? error.message : String(error) }); return null; });
+    return text ?? fallback;
+  }
+
   /** 主程式重啟後，補處理客戶最後一則還沒被回應的訊息。 */
   resume(channelId: string): void {
     const ticket = this.deps.store.getTicket(channelId);
@@ -724,6 +830,34 @@ export class TicketCoordinator {
     } catch (error) {
       this.#log({ event: "learn_failed", error: error instanceof Error ? error.message : String(error) });
     }
+  }
+
+  /**
+   * 同一位客戶 30 天內的其他客服單（2026-12-16 擁有者決定）：客戶按同意結單後發現還有問題、另開新單時，
+   * AI 自動看到舊單的問題與處理經過，並可讀完整對話。只讀同一位客戶（以已驗證的開單客戶 ID 比對）的單。
+   */
+  #previousTickets(ticket: TicketRecord): Pick<AgentTurnInput, "previousTickets" | "readPreviousTicket"> {
+    const { store } = this.deps;
+    const others = store.customerTickets(ticket.customerId, Date.now() - PREVIOUS_TICKET_DAYS * 86_400_000, ticket.channelId);
+    if (!others.length) return {};
+    const date = (at: number) => new Date(at + 8 * 3_600_000).toISOString().slice(0, 10);
+    const line = (value: string | undefined) => (value ?? "").replace(/\s+/gu, " ").slice(0, 200);
+    const summary = others.map(other => {
+      const messages = store.transcript(other.channelId, 200);
+      const firstAsk = messages.find(message => message.role === "customer")?.content;
+      const lastAnswer = messages.filter(message => message.role === "agent" || message.role === "staff").at(-1)?.content;
+      return [`- <#${other.channelId}>（頻道ID ${other.channelId}，${date(other.createdAt)} 開單，${other.state === "CLOSED" ? "已結單" : "還開著"}${other.categoryLabel ? `，${other.categoryLabel}` : ""}${other.serviceLabel ? `，${other.serviceLabel}` : ""}）`,
+        `  客戶問：${line(firstAsk) || "（沒有內容）"}`, `  最後的回覆：${line(lastAnswer) || "（沒有回覆）"}`].join("\n");
+    }).join("\n");
+    return {
+      previousTickets: summary,
+      readPreviousTicket: channelId => {
+        const other = store.getTicket(channelId);
+        if (!other || other.customerId !== ticket.customerId || other.channelId === ticket.channelId) return Promise.resolve("找不到這張客服單。");
+        const who = { customer: "客戶", agent: "AI", staff: "客服" } as Record<string, string>;
+        return Promise.resolve(store.transcript(channelId, 200).map(message => `${who[message.role] ?? message.role}：${message.content}`).join("\n").slice(-12_000) || "這張單沒有對話紀錄。");
+      }
+    };
   }
 
   /** 執行一輪；有回覆客戶時回傳那則訊息。 */
@@ -761,6 +895,7 @@ export class TicketCoordinator {
         ...(account.unavailableReason ? { accountUnavailableReason: account.unavailableReason } : {}),
         ...(pendingQuestions.length ? { pendingQuestions } : {}),
         ...(pendingActions.length ? { pendingActions } : {}),
+        ...this.#previousTickets(ticket),
         ...(this.deps.validateAction ? { validateAction: this.deps.validateAction } : {})
       });
     } catch (error) {

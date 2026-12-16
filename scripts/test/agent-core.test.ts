@@ -114,8 +114,10 @@ function harness(options: { mode?: "test" | "live"; permission?: PermissionMode 
   const executed: string[] = [];
   const accessRequests: number[] = [];
   let messageId = 0;
+  const timeline: string[] = [];
   const delivery: TicketDelivery = {
-    sendToCustomer: (_ticket, value) => { sent.push(value); return Promise.resolve(`out-${++messageId}`); },
+    sendToCustomer: (_ticket, value) => { sent.push(value); timeline.push(`回覆：${value}`); return Promise.resolve(`out-${++messageId}`); },
+    toolProgress: () => ({ push: event => { if (event.name === "server_action") timeline.push(`進度：${event.name}:${event.status}`); }, finish: () => Promise.resolve() }),
     postPreview: (_ticket, preview) => { previews.push(preview); return Promise.resolve(`preview-${++messageId}`); },
     postActionConfirmation: (_ticket, action) => { confirmations.push(action); return Promise.resolve(); },
     postAccessRequest: () => { accessRequests.push(1); return Promise.resolve(); }
@@ -147,7 +149,7 @@ function harness(options: { mode?: "test" | "live"; permission?: PermissionMode 
   let customerMessage = 0;
   const say = (content: string, authorId = "cust") =>
     coordinator.customerMessage({ channelId: "c1", messageId: `m${++customerMessage}`, authorId, content });
-  return { store, mock, coordinator, sent, previews, confirmations, asked, supplements, reminders, replied, approvals, executed, accessRequests, permissionChanges, learner, say };
+  return { store, mock, coordinator, sent, previews, confirmations, asked, supplements, reminders, replied, approvals, executed, accessRequests, permissionChanges, learner, say, timeline };
 }
 
 describe("TicketCoordinator", () => {
@@ -324,6 +326,31 @@ describe("TicketCoordinator", () => {
     expect(h.store.getTicket("c1")?.state).toBe("WAITING_STAFF");
   });
 
+  it("新單看得到同一位客戶 30 天內的舊單，並只能讀自己的舊單", async () => {
+    const h = harness({ mode: "live", steps: [
+      call("read_previous_ticket", { channelId: "11111111111111111" }),
+      call("read_previous_ticket", { channelId: "22222222222222222" }),
+      call("reply_to_customer", { message: "我看了你上次的單，這次改用另一個做法。" })
+    ] });
+    const old = (channelId: string, customerId: string, ask: string, answer: string) => {
+      h.store.openTicket({ channelId, guildId: "g1", customerId, categoryLabel: "售後服務", mode: "live", serviceRef: null });
+      h.store.appendMessage({ id: `${channelId}-1`, channelId, role: "customer", authorId: customerId, content: ask, delivered: true });
+      h.store.appendMessage({ id: `${channelId}-2`, channelId, role: "agent", authorId: null, content: answer, delivered: true });
+      h.store.updateTicket(channelId, { state: "CLOSED" });
+    };
+    old("11111111111111111", "cust", "伺服器一直崩潰", "已經幫你調整記憶體參數");
+    old("22222222222222222", "someone-else", "別人的問題", "別人的答案");
+    h.say("又崩潰了");
+    await h.coordinator.idle();
+    const first = promptOf(h.mock, 0);
+    expect(first).toContain("伺服器一直崩潰");
+    expect(first).toContain("已經幫你調整記憶體參數");
+    expect(first).not.toContain("別人的問題");
+    expect(promptOf(h.mock, 1)).toContain("客戶：伺服器一直崩潰");
+    expect(promptOf(h.mock, 2)).toContain("找不到這張客服單");
+    expect(promptOf(h.mock, 2)).not.toContain("別人的答案");
+  });
+
   it("每次詢問模式的操作只接受客戶本人確認，執行後代理回報結果", async () => {
     const h = harness({ mode: "live", steps: [
       call("request_server_action", { action: "restart", reason: "伺服器卡住", customer_notice: "我可以幫你重啟，請按下方確認。" }),
@@ -339,6 +366,8 @@ describe("TicketCoordinator", () => {
     expect(h.executed).toEqual(["restart"]);
     expect(promptOf(h.mock, 1)).toContain("伺服器已重新啟動");
     expect(h.sent.at(-1)).toBe("已重新啟動，現在是運行中。");
+    // 操作也寫進工具進度，順序在回報結果之前（2026-12-16：工具呼叫與回覆依時間完整呈現）。
+    expect(h.timeline).toEqual(["回覆：我可以幫你重啟，請按下方確認。", "進度：server_action:running", "進度：server_action:ok", "回覆：已重新啟動，現在是運行中。"]);
     expect((await h.coordinator.actionDecision(action.id, true, { kind: "customer", id: "cust" })).ok).toBe(false);
   });
 
@@ -519,64 +548,68 @@ describe("學習與檢索", () => {
   });
 });
 
-describe("開單問候摘要", () => {
-  function greetingSetup(mode: "test" | "live", greeting: () => Promise<string | null>) {
+describe("開單問候（程式只叫 AI 查資料並打招呼）", () => {
+  function greetingSetup(mode: "test" | "live", tools: CustomerTools | null = fakeTools()) {
     const store = new AgentStore(":memory:");
     const sent: string[] = [];
     const previews: { kind: string; text: string; note?: string }[] = [];
+    const progress: string[] = [];
     let id = 0;
+    // 第一輪：AI 自己查服務，再打招呼；之後的輪次直接回覆。
+    let step = 0;
+    const mock = new MockLanguageModelV4({ doGenerate: () => Promise.resolve(step++ === 0 ? call("list_my_services") : call("reply_to_customer", { message: "嗨～我來看看！" })) });
     const coordinator = new TicketCoordinator({
-      store, knowledge: noKnowledge, quietMs: 0, greeting,
-      agent: new SupportAgent({ model: model(call("reply_to_customer", { message: "我來看看。" })) }),
+      store, knowledge: noKnowledge, quietMs: 0, greet: true,
+      agent: new SupportAgent({ model: mock }),
       delivery: {
         sendToCustomer: (_ticket, value) => { sent.push(value); return Promise.resolve(`out-${++id}`); },
         postPreview: (_ticket, preview) => { previews.push(preview); return Promise.resolve(`preview-${++id}`); },
         postActionConfirmation: () => Promise.resolve(),
-        postAccessRequest: () => Promise.resolve()
+        postAccessRequest: () => Promise.resolve(),
+        toolProgress: () => ({ push: event => { progress.push(`${event.name}:${event.status}`); }, finish: () => Promise.resolve() })
       },
       staff: { askStaff: () => Promise.resolve(undefined), requestApproval: () => Promise.resolve() },
-      tools: () => Promise.resolve({ tools: fakeTools() })
+      tools: () => Promise.resolve(tools ? { tools } : { tools: null, unavailableReason: "Discord 帳號尚未綁定商店帳號" })
     });
     const open = (greet: boolean) => coordinator.openTicket({ channelId: "c1", guildId: "g1", customerId: "cust", mode, serviceRef: null },
       greet ? { greet: { displayName: "小明" } } : {});
-    return { store, sent, previews, coordinator, open };
+    return { store, sent, previews, progress, mock, coordinator, open };
   }
 
-  it("新單先發問候，再回覆客戶第一則訊息，代理也看得到問候內容", async () => {
-    const h = greetingSetup("live", () => Promise.resolve("你好，小明。伺服器：生存服 — 運行中"));
+  it("開單時叫 AI 用自己的工具查資料並打招呼，查詢顯示在工具進度", async () => {
+    const h = greetingSetup("live");
+    h.open(true);
+    await h.coordinator.idle();
+    expect(h.sent).toEqual(["嗨～我來看看！"]);
+    const prompt = promptOf(h.mock, 0);
+    expect(prompt).toContain("剛開了這張客服單");
+    expect(prompt).toContain("直接在這裡打字");
+    expect(prompt).toContain("小明");
+    expect(h.progress).toContain("list_my_services:ok");
+  });
+
+  it("客戶在處理期間先說了問題：同一輪打招呼並處理，不重複回覆", async () => {
+    const h = greetingSetup("live");
     h.open(true);
     h.coordinator.customerMessage({ channelId: "c1", messageId: "m1", authorId: "cust", content: "連不上" });
     await h.coordinator.idle();
-    expect(h.sent).toEqual(["你好，小明。伺服器：生存服 — 運行中", "我來看看。"]);
-    expect(h.store.transcript("c1")[0]).toMatchObject({ role: "agent", delivered: true });
+    expect(h.sent).toEqual(["嗨～我來看看！"]);
+    expect(promptOf(h.mock, 0)).toContain("連不上");
   });
 
-  it("測試模式貼到審閱討論串", async () => {
-    const h = greetingSetup("test", () => Promise.resolve("你好"));
+  it("測試模式貼到審閱討論串；帳號沒綁定時 AI 也會打招呼", async () => {
+    const h = greetingSetup("test", null);
     h.open(true);
     await h.coordinator.idle();
     expect(h.sent).toEqual([]);
-    expect(h.previews[0]).toMatchObject({ kind: "notice", text: "你好" });
+    expect(h.previews.at(-1)).toMatchObject({ kind: "reply", text: "嗨～我來看看！" });
+    expect(promptOf(h.mock, 0)).toContain("尚未綁定");
   });
 
-  it("重啟補登的舊單、查詢失敗、或查詢期間客服已接手時不發", async () => {
-    const replay = greetingSetup("live", () => Promise.resolve("你好"));
+  it("重啟補登的舊單不打招呼", async () => {
+    const replay = greetingSetup("live");
     replay.open(false);
     await replay.coordinator.idle();
     expect(replay.sent).toEqual([]);
-
-    const failing = greetingSetup("live", () => Promise.reject(new Error("down")));
-    failing.open(true);
-    await failing.coordinator.idle();
-    expect(failing.sent).toEqual([]);
-
-    let release!: (value: string) => void;
-    const slow = greetingSetup("live", () => new Promise(resolve => { release = resolve; }));
-    slow.open(true);
-    slow.coordinator.staffMessage({ channelId: "c1", messageId: "s1", authorId: "staff", content: "我來處理" });
-    await new Promise(resolve => setTimeout(resolve, 0)); // 等問候開始查詢
-    release("你好");
-    await slow.coordinator.idle();
-    expect(slow.sent).toEqual([]);
   });
 });

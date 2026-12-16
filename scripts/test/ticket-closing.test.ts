@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { TicketCoordinator, type AgentDecision, type CloseJudge, type StaffChannel, type TicketDelivery } from "@support-ai-agent/agent";
+import { TicketCoordinator, type AgentDecision, type CloseJudge, type NoticeWriter, type StaffChannel, type TicketDelivery } from "@support-ai-agent/agent";
 import { AgentStore } from "@support-ai-agent/store";
 
 const DAY = 24 * 60 * 60_000;
 
-function harness(options: { mode?: "test" | "live"; decisions?: AgentDecision[]; judge?: CloseJudge; requestOpen?: boolean } = {}) {
+function harness(options: { mode?: "test" | "live"; decisions?: AgentDecision[]; judge?: CloseJudge; requestOpen?: boolean; noticeWriter?: NoticeWriter } = {}) {
   const clock = { value: Date.now() };
   const store = new AgentStore(":memory:", { now: () => clock.value });
   const sent: string[] = [];
@@ -33,7 +33,8 @@ function harness(options: { mode?: "test" | "live"; decisions?: AgentDecision[];
     agent: { run: () => Promise.resolve({ decision: next(), toolCalls: [], passages: [], rewrites: 0 }) },
     knowledge: { search: () => Promise.resolve([]) },
     tools: () => Promise.resolve({ tools: null }),
-    ...(options.judge ? { closeJudge: options.judge } : {})
+    ...(options.judge ? { closeJudge: options.judge } : {}),
+    ...(options.noticeWriter ? { noticeWriter: options.noticeWriter } : {})
   });
   coordinator.openTicket({ channelId: "c1", guildId: "g1", customerId: "cust", categoryLabel: "售後服務", mode: options.mode ?? "live", serviceRef: null });
   let n = 0;
@@ -56,6 +57,17 @@ describe("AI 結單", () => {
     expect(h.requests).toEqual(["問題已解決"]);
   });
 
+  it("結單提醒由 AI 依情況撰寫，自動關閉時間由程式附上", async () => {
+    const instructions: string[] = [];
+    const h = harness({ decisions: [{ type: "reply", text: "不客氣！", resolved: true }],
+      noticeWriter: input => { instructions.push(input.instruction); return Promise.resolve("伺服器應該已經恢復正常囉～沒問題的話按上方「同意」就好 🙌"); } });
+    await h.say("好了");
+    h.clock.value += DAY;
+    await h.coordinator.sweepClosable(h.clock.value);
+    expect(instructions[0]).toContain("同意");
+    expect(h.sent.at(-1)).toMatch(/^<@cust> 伺服器應該已經恢復正常囉～[\s\S]*<t:\d+:R> 自動關閉/u);
+  });
+
   it("請求關閉後每天提醒一次，滿 3 天沒回應直接關閉", async () => {
     const h = harness({ decisions: [{ type: "reply", text: "不客氣！", resolved: true }] });
     await h.say("好了");
@@ -67,7 +79,7 @@ describe("AI 結單", () => {
     await h.coordinator.sweepClosable(h.clock.value);
     await h.coordinator.sweepClosable(h.clock.value);
     expect(h.sent.length).toBe(before + 1);
-    expect(h.sent.at(-1)).toMatch(/「\*\*同意\*\*」.*<t:\d+:R> 自動關閉/u);
+    expect(h.sent.at(-1)).toMatch(/「\*\*同意\*\*」[\s\S]*<t:\d+:R> 自動關閉/u);
     h.clock.value += DAY;
     await h.coordinator.sweepClosable(h.clock.value);
     expect(h.sent.length).toBe(before + 2);

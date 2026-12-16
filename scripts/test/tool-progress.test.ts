@@ -19,6 +19,16 @@ describe("工具進度", () => {
     expect(toolProgressLabel("search_knowledge", { query: "點[這裡](https://evil.example) 或 www.evil.example/x" })).toBe('🔍 搜尋知識庫："點這裡 或"');
     expect(toolProgressLabel("account_info", { topic: "[x](https://evil.example)" })).toBe("💳 查詢帳戶資料");
     expect(toolProgressLabel("search_knowledge", { query: "a".repeat(80) })!.length).toBeLessThan(60);
+  });
+
+  it("伺服器操作顯示名稱、核准者與結果", () => {
+    expect(toolProgressLabel("server_action", { label: "建立備份", kind: "create_backup", by: "reviewer" })).toBe("💾 建立備份（AI 審核）");
+    const row = (status: "running" | "ok" | "failed" | "declined") => ({ id: "action:a1", label: "💾 建立備份（AI 審核）", status });
+    expect(renderProgress([row("running")])).toBe("-# 💾 建立備份（AI 審核） ⏳ 執行中");
+    expect(renderProgress([row("ok")])).toBe("-# 💾 建立備份（AI 審核） ✅");
+    expect(renderProgress([row("failed")])).toBe("-# 💾 建立備份（AI 審核） ⚠️ 失敗");
+    expect(renderProgress([row("declined")])).toBe("-# 💾 建立備份（AI 審核） ✋ 審核未通過，沒有執行");
+    expect(renderProgress([{ id: "t1", label: "📜 讀取主控台日誌", status: "ok" }])).toBe("-# 📜 讀取主控台日誌");
     const rows = [
       { id: "1", label: "📜 讀取主控台日誌", status: "ok" as const },
       { id: "2", label: "📜 讀取主控台日誌", status: "ok" as const },
@@ -46,6 +56,22 @@ describe("工具進度", () => {
     expect(edits.at(-1)).toBe('-# 📜 讀取主控台日誌\n-# 📄 讀取檔案："/x" ⚠️ 失敗');
     await board.finish(true);
     expect(removed).toEqual(["m1"]);
+  });
+
+  it("沒有客戶身分也能查方案價格，查到的價格算進回覆依據", async () => {
+    const store = new AgentStore(":memory:");
+    const ticket = store.openTicket({ channelId: "c1", guildId: "g1", customerId: "cust", categoryLabel: "售前諮詢", mode: "live", serviceRef: null });
+    const keywords: (string | undefined)[] = [];
+    const productCatalog = (keyword: string | undefined) => { keywords.push(keyword); return Promise.resolve([{ name: "TW-X-16G", pricing: { TWD: { monthly: "780.00" } } }]); };
+    const grounded: string[] = [];
+    const result = await new SupportAgent({ productCatalog,
+      grounding: input => { grounded.push(input.passages.map(passage => passage.text).join()); return Promise.resolve(null); },
+      model: new MockLanguageModelV4({ doGenerate: [call("product_prices", { keyword: "TW-X" }), call("reply_to_customer", { message: "TW-X-16G 每月 NT$780。" })] }) })
+      .run({ ticket, transcript: [], tools: null, knowledge: { search: () => Promise.resolve([]) } });
+    expect(keywords).toEqual(["TW-X"]);
+    expect(result.decision).toMatchObject({ type: "reply", text: "TW-X-16G 每月 NT$780。" });
+    expect(grounded[0]).toContain("780.00");
+    expect(toolProgressLabel("product_prices", { keyword: "TW-X" })).toBe('🏷️ 查詢方案價格："TW-X"');
   });
 
   it("代理在每次工具呼叫開始與結束時通知，結束動作也會通知但不顯示", async () => {

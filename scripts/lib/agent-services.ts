@@ -5,11 +5,9 @@ import type { TSchema } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 import { AccountQuerySchema, BasicOperationSchemas, MutationOperationSchema, ServerOperationSchemas, ServerQuerySchema, type AccountQuery, type ActorContext, type MutationOperation, type ServerQuery } from "@support-ai-agent/contracts";
 import { PERMISSION_MODES, type ActionRecord, type AgentStore, type PermissionMode, type TicketRecord } from "@support-ai-agent/store";
-import { WHMCS_LATEST_INVOICE_REF } from "@support-ai-agent/whmcs";
 import { SupportDomainError } from "../../apps/support-core/dist/src/domain/errors.js";
 import type { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
 import type { SupportKnowledgeService } from "../../apps/support-core/dist/src/services/support-knowledge-service.js";
-import { fetchTicketGreeting } from "./ticket-greeting.js";
 
 /** Support Core 的網域錯誤轉成可以讓模型看到的說明；其他錯誤一律通用化。 */
 /** 工具或操作失敗時記錄原始錯誤（給客戶與代理看的訊息會簡化，排查要靠這份紀錄）。 */
@@ -168,20 +166,6 @@ export function quoteFromCustomer(store: AgentStore, channelId: string, quote: s
 }
 
 const PERMISSION_RANK: Readonly<Record<string, number>> = { declined: 0, read_only: 1, ask: 2, auto: 3 };
-
-/**
- * 開單問候摘要：經 Support Core 唯讀查詢開單者的服務、伺服器與最近帳單。
- * 身分一律取自已驗證的開單者；任一查詢失敗只影響該段內容。
- */
-export function ticketGreetingFor(ticket: TicketRecord, support: HostingSupportService, displayName?: string): Promise<string> {
-  const actor = () => actorFor(ticket);
-  return fetchTicketGreeting({
-    identity: () => support.resolveCustomer(actor()).then(() => ({ linked: true })),
-    services: () => support.listMyServices(actor()),
-    servers: () => support.listMyServers(actor()),
-    invoice: () => support.getInvoice(actor(), WHMCS_LATEST_INVOICE_REF)
-  }, displayName);
-}
 
 const BOOLEAN_PARAMS = new Set(["truncate", "locked", "isActive", "onlyWhenOnline", "continueOnFailure", "skipScripts"]);
 const LIST_PARAMS = new Set(["files", "permissions"]);

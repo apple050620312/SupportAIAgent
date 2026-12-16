@@ -85,7 +85,8 @@ export interface ToolProgressEvent {
   readonly id: string;
   readonly name: string;
   readonly args: Readonly<Record<string, unknown>>;
-  readonly status: "running" | "ok" | "failed";
+  /** declined：伺服器操作被審核模型或客服拒絕，沒有執行。 */
+  readonly status: "running" | "ok" | "failed" | "declined";
 }
 
 export interface AgentTurnInput {
@@ -105,6 +106,10 @@ export interface AgentTurnInput {
   readonly channelGuidance?: string;
   /** 伺服器上客戶看得到的頻道（名稱與 ID），讓代理寫出可點的 <#頻道ID>。 */
   readonly serverChannels?: string;
+  /** 同一位客戶最近的其他客服單摘要（客戶結單後又開新單問同一件事時參考）。 */
+  readonly previousTickets?: string;
+  /** 讀取同一位客戶的某張舊客服單完整對話（呼叫端負責核對是同一位客戶）。 */
+  readonly readPreviousTicket?: (channelId: string) => Promise<string>;
   /** 等待客戶用文字或按鈕同意的操作。 */
   readonly pendingActions?: readonly PendingActionView[];
   /** 送出操作請求前檢查參數；有問題時回傳說明，代理可以修正後再送。 */

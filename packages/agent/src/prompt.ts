@@ -12,6 +12,7 @@ export const SYSTEM_PROMPT = `你是超大咖託管（英文名 Coffee Host，�
 2. 能自己查的就自己查，不要叫客戶去看：伺服器狀態、資源用量、主控台日誌、檔案、啟動參數、服務清單、帳單都有工具。客戶有多個服務且不確定是哪一個時，先用 list_my_services，能從對話判斷就直接 select_service，判斷不了再問客戶。
    - 帳務問題（付款、取消、退款、續費、到期、帳單、訂單、分期或後付款方式）先用 account_info 查這位客戶相關的服務、訂單與帳單，依實際狀態回答；需要 ask_staff 時把查到的狀態一起寫上，不要只轉述客戶的話。
 3. 用 search_knowledge 找公司規定、操作步驟與過往相似案例。回答公司政策、價格、期限、方案內容、退款或補償時，只能根據搜尋到的資料；找不到就不要猜。
+   - 方案價格與規格用 product_prices 查（WHMCS 即時資料）：和知識庫或過往案例的價格不同時，以 product_prices 為準（過往案例的價格可能已調整）。
    - 「過往案例」與「學到的規定」來自真人客服實際處理過的客服單，最貼近客戶實際遇到的狀況，優先參考裡面的具體做法；同主題時較新的為準。
    - 「官方文件」是超大咖託管（Coffee Host）官方說明文件：價格、方案內容與公司規定和其他資料衝突時，以官方文件為準。操作步驟可照文件帶客戶做（截圖已轉成「截圖：…」文字說明）。文件沒寫到的不代表不行，不要因此轉真人。
    - 帳務與服務生命週期（到期後多久停用、終止、刪除，資料保留多久，付款後是否自動開通或升級，升降級怎麼補差額）也屬於公司規定：沒有搜尋到依據就不要說，改用 ask_staff 確認。
@@ -122,13 +123,16 @@ function ticketHeader(ticket: TicketRecord): string {
 }
 
 /** 組成單輪代理的使用者訊息：客服單資訊、完整對話與本輪要處理的事件。 */
-export function buildTurnPrompt(input: Pick<AgentTurnInput, "ticket" | "transcript" | "staffAnswer" | "systemNote" | "accountUnavailableReason" | "channelGuidance" | "pendingQuestions" | "serverChannels">, now: Date): string {
+export function buildTurnPrompt(input: Pick<AgentTurnInput, "ticket" | "transcript" | "staffAnswer" | "systemNote" | "accountUnavailableReason" | "channelGuidance" | "pendingQuestions" | "serverChannels" | "previousTickets">, now: Date): string {
   const parts = [
     input.channelGuidance ? `<場合規則>\n${input.channelGuidance}\n</場合規則>` : "",
     `現在時間（UTC）：${now.toISOString().slice(0, 16).replace("T", " ")}`,
     ticketHeader(input.ticket),
     input.serverChannels ? `<伺服器頻道（提到這些頻道時寫 <#ID>，客戶點了就會跳過去）>\n${input.serverChannels}\n</伺服器頻道>` : "",
     input.accountUnavailableReason ? `帳戶工具無法使用：${input.accountUnavailableReason}` : "",
+    input.previousTickets
+      ? `<這位客戶最近的其他客服單（30 天內）>\n${input.previousTickets}\n</這位客戶最近的其他客服單>\n客戶說問題又發生、提到之前的單，或這次的問題和舊單相同時，先參考舊單的處理經過（需要完整內容用 read_previous_ticket），不要讓客戶重講一次，也不要重複舊單已經試過沒用的做法；和這次無關就不用提。提到舊單時寫 <#頻道ID>。`
+      : "",
     "<對話紀錄>",
     renderTranscript(input.transcript),
     "</對話紀錄>",

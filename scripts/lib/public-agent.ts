@@ -40,6 +40,7 @@ interface PublicDependencies {
   groundingModel?: LanguageModel;
   /** 官方說明文件所有頁面（給 list_doc_pages）。 */
   docPages?: readonly { title: string; url: string }[];
+  productCatalog?: (keyword: string | undefined) => Promise<unknown>;
   random?: () => number;
 }
 
@@ -55,7 +56,8 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
   }
   if (!channels.size) return undefined;
   const agent = new SupportAgent({ model: deps.model, grounding: createGroundingChecker(deps.groundingModel ?? deps.model), maxSteps: 8, timeoutMs: 180_000, images: discordImageLoader(),
-    ...(deps.describer ? { describer: deps.describer } : {}), ...(deps.docPages ? { docPages: deps.docPages } : {}) });
+    ...(deps.describer ? { describer: deps.describer } : {}), ...(deps.docPages ? { docPages: deps.docPages } : {}),
+    ...(deps.productCatalog ? { productCatalog: deps.productCatalog } : {}) });
   const lastCasual = new Map<string, number>();
   const busy = new Set<string>();
   const random = deps.random ?? Math.random;

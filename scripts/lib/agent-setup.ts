@@ -160,6 +160,7 @@ export function prepareAgentProviders(env: Environment, fetchImpl: typeof fetch 
     },
     gameServers: pterodactyl, gameServerFiles: pterodactyl, logs: pterodactyl, gameServerQueries: pterodactyl,
     accounts,
+    catalog: accounts,
     // 審核訂單與伺服器寫入一樣，只有正式模式且明確允許時才接上。
     ...(allowWrites ? { gameServerMutations: pterodactyl, orderReview: accounts } : {})
   });

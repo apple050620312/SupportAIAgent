@@ -6,6 +6,7 @@ export { TicketCoordinator, permissionLabel, reminderDueMinutes, replySources, t
 export { KnowledgeLearner, scrubPersonalData, scrubSecrets, type KnowledgeLearnerOptions } from "./learning.js";
 export { createGroundingChecker } from "./grounding.js";
 export { createCloseJudge, type CloseJudge, type CloseVerdict } from "./closing.js";
+export { createNoticeWriter, type NoticeWriter } from "./notice.js";
 export { createOrderJudge, type OrderJudgeInput, type OrderJudgeVerdict } from "./order-review.js";
 export { dataUrlPart, discordImageLoader, isAllowedImageUrl, type ImageLoader, type LoadedImage } from "./images.js";
 export { createAgentModel, liveProvider, reasoningMiddleware, resolveModelConfig, streamingMiddleware } from "./model.js";

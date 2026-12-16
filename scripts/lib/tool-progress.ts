@@ -24,6 +24,11 @@ const ACCOUNT_TOPICS: Record<string, string> = {
   announcements: "公告", contacts: "聯絡人", cancellations: "取消申請"
 };
 
+const ACTION_EMOJI: Record<string, string> = {
+  start: "▶️", restart: "🔄", stop: "⏹️", kill: "⏹️", send_command: "⌨️", write_file: "📝", delete_files: "🗑️", create_backup: "💾",
+  restore_backup: "♻️", delete_backup: "🗑️", reinstall: "🛠️", fix_stuck_install: "🛠️", change_egg: "🥚", update_docker_image: "🐳"
+};
+
 /** 結束這輪的動作：由回覆或卡片呈現，不寫進進度。 */
 const DECISION_TOOLS = new Set(["reply_to_customer", "ask_staff", "request_server_action", "request_server_access", "confirm_pending_action"]);
 
@@ -51,6 +56,8 @@ export function toolProgressLabel(name: string, args: Readonly<Record<string, un
       return withArg("📖", "閱讀文件", ref);
     }
     case "list_my_services": return "🗂️ 查看你的服務";
+    case "read_previous_ticket": return "🗃️ 查看你之前的客服單";
+    case "product_prices": return withArg("🏷️", "查詢方案價格", args.keyword);
     case "select_service": return "👉 切換到指定的服務";
     case "get_server_status": return "🟢 查看伺服器狀態";
     case "get_server_resources": return "📊 查看資源用量";
@@ -62,6 +69,12 @@ export function toolProgressLabel(name: string, args: Readonly<Record<string, un
     case "server_info": { const topic = typeof args.topic === "string" ? SERVER_TOPICS[args.topic] : undefined; return `🖥️ 查詢伺服器${topic ? `：${topic}` : "資訊"}`; }
     case "account_info": { const topic = typeof args.topic === "string" ? ACCOUNT_TOPICS[args.topic] : undefined; return `💳 查詢帳戶${topic ? `：${topic}` : "資料"}`; }
     case "set_permission_mode": return "🔐 更新授權方式";
+    // 伺服器操作（由協調器在核准、執行時送出；label 是程式內的中文名稱，不是模型給的文字）。
+    case "server_action": {
+      const label = typeof args.label === "string" ? args.label : "伺服器操作";
+      const by = args.by === "reviewer" ? "（AI 審核）" : args.by === "customer" ? "（客戶同意）" : args.by === "staff" ? "（客服核准）" : "";
+      return `${ACTION_EMOJI[typeof args.kind === "string" ? args.kind : ""] ?? "🔧"} ${label}${by}`;
+    }
     default: return /^[a-z_]{1,40}$/u.test(name) ? `⚡ ${name}` : "⚡ 查詢中";
   }
 }
@@ -72,7 +85,10 @@ interface Row { readonly id: string; readonly label: string; status: ToolProgres
 export function renderProgress(rows: readonly Row[]): string {
   const lines: { text: string; count: number }[] = [];
   for (const row of rows) {
-    const text = `${row.label}${row.status === "failed" ? " ⚠️ 失敗" : ""}`;
+    const action = row.id.startsWith("action:");
+    const mark = row.status === "failed" ? " ⚠️ 失敗" : row.status === "declined" ? " ✋ 審核未通過，沒有執行"
+      : action && row.status === "ok" ? " ✅" : action && row.status === "running" ? " ⏳ 執行中" : "";
+    const text = `${row.label}${mark}`;
     const last = lines.at(-1);
     if (last?.text === text) last.count++;
     else lines.push({ text, count: 1 });
@@ -107,9 +123,9 @@ export class ProgressBoard {
   push(event: ToolProgressEvent): void {
     const label = toolProgressLabel(event.name, event.args);
     if (!label) return;
-    const existing = this.#rows.find(row => row.id === event.id);
+    const existing = this.#rows.find(row => row.id === event.id || row.id === `action:${event.id}`);
     if (existing) existing.status = event.status;
-    else this.#rows.push({ id: event.id, label, status: event.status });
+    else this.#rows.push({ id: event.name === "server_action" ? `action:${event.id}` : event.id, label, status: event.status });
     if (!this.#messageId) {
       // 第一列立刻發出，讓客戶馬上看到 AI 在查。
       this.#messageId = this.#send();

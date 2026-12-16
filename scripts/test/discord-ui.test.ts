@@ -63,9 +63,11 @@ describe("/ai 斜線指令", () => {
     const json = AI_COMMAND.toJSON();
     expect(json.name).toBe("ai");
     const subs = json.options ?? [];
-    expect(subs.map(option => option.name)).toEqual(["stats", "pending", "knowledge", "revoke", "teach", "return"]);
+    expect(subs.map(option => option.name)).toEqual(["stats", "pending", "knowledge", "revoke", "teach", "return", "status", "diagnose", "force", "orders", "sweep", "search", "ask"]);
     const names = subs.map(option => option.name_localizations?.["zh-TW"] ?? "");
-    expect(names).toEqual(["客服指標", "待批准知識", "查看知識", "撤銷知識", "教ai新規則", "交還給ai"]);
+    expect(names).toEqual(["客服指標", "待批准知識", "查看知識", "撤銷知識", "教ai新規則", "交還給ai",
+      "系統狀態", "客服單診斷", "強制動作", "訂單審核", "立即巡查", "搜尋知識庫", "詢問ai"]);
+    expect(names.every(name => [...name].length > 1)).toBe(true);
     expect(subs.every(option => /[一-鿿]/u.test(option.description))).toBe(true);
   });
 });

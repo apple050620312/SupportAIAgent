@@ -2,12 +2,12 @@ import { once } from "node:events";
 import { resolve } from "node:path";
 import { Client, Events, GatewayIntentBits, Partials } from "discord.js";
 import {
-  CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createActionReviewer, createAgentModel, createCloseJudge, createOrderJudge, createKnowledgeJudge, createGroundingChecker, discordImageLoader,
+  CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createActionReviewer, createAgentModel, createCloseJudge, createNoticeWriter, createOrderJudge, createKnowledgeJudge, createGroundingChecker, discordImageLoader,
   type Embedder, type KnowledgeRetriever, createImageDescriber, describeImages } from "@support-ai-agent/agent";
-import { AgentStore, type TicketRecord } from "@support-ai-agent/store";
+import { AgentStore, type TicketRecord, type TicketState } from "@support-ai-agent/store";
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
 import { AgentSetupError, agentPaths, demoServiceConfig, loadAgentDiscordConfig, orderReviewMode, prepareAgentProviders } from "./lib/agent-setup.js";
-import { coreActionExecutor, validateActionParams, customerToolsFor, docsRetriever, loadDocPages, publicFailure, setFailureLogger, ticketGreetingFor } from "./lib/agent-services.js";
+import { coreActionExecutor, validateActionParams, customerToolsFor, docsRetriever, loadDocPages, publicFailure, setFailureLogger } from "./lib/agent-services.js";
 import { DiscordAgentAdapter } from "./lib/discord-agent.js";
 import { attachPublicAgent } from "./lib/public-agent.js";
 import { DEFAULT_REPLY_TRACK_DAYS, ReplyCleanup } from "./lib/reply-cleanup.js";
@@ -48,6 +48,8 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     catch { log({ event: "startup_warning", message: "文件知識庫無法載入，代理只使用學到的知識" }); }
   }
   const knowledge = new CombinedRetriever(docs, new LearnedKnowledgeRetriever(store, embedder));
+  // 公開的方案價格：經 Support Core，不需客戶身分（客服單與公開頻道共用）。
+  const productCatalog = (keyword: string | undefined) => support.listProducts(keyword);
   const docPages = docs ? await loadDocPages(resolve(env.KB_INDEX_PATH || ".kb-index/passages.json")).catch(() => []) : [];
 
   const client = new Client({
@@ -71,7 +73,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   const staffChannel = adapter.staffChannel();
   const coordinator = new TicketCoordinator({
     store, knowledge, learner, log,
-    agent: new SupportAgent({ model, grounding: createGroundingChecker(groundingModel), images: imageLoader, describer, docPages }),
+    agent: new SupportAgent({ model, grounding: createGroundingChecker(groundingModel), images: imageLoader, describer, docPages, productCatalog }),
     describeImages: (urls, context, signal) => describeImages(urls, context, imageLoader, describer, signal),
     delivery: adapter.delivery(),
     staff: staffChannel,
@@ -82,10 +84,11 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     serverChannels: () => adapter.channelDirectory(),
     // 結單：AI 判斷能關就請開單機器人請求關閉；AGENT_AUTO_CLOSE=false 可關閉這個功能。
     ...(env.AGENT_AUTO_CLOSE === "false" ? {} : { closeJudge: createCloseJudge(closeModel) }),
+    noticeWriter: createNoticeWriter(model),
     tools: ticket => Promise.resolve(support.resolveCustomer({ actor: { discordUserId: ticket.customerId }, correlationId: "agent-identity" }))
       .then(() => ({ tools: customerToolsFor(ticket, support, store, (changed, from, to, quote) => staffChannel.permissionChanged!(changed, from, to, quote)) }))
       .catch((error: unknown) => ({ tools: null, unavailableReason: publicFailure(error).publicMessage })),
-    ...(env.AGENT_TICKET_GREETING === "false" ? {} : { greeting: (ticket: TicketRecord, displayName?: string) => ticketGreetingFor(ticket, support, displayName) }),
+    ...(env.AGENT_TICKET_GREETING === "false" ? {} : { greet: true }),
     quietMs: Number(env.AGENT_QUIET_MS ?? 8_000),
     // 真人接手後客戶等多久沒人回由 AI 接回（分鐘，0 表示不自動接回）。
     humanIdleMs: Number(env.AGENT_HUMAN_IDLE_MINUTES ?? 30) * 60_000
@@ -117,13 +120,15 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     manualProductIds: new Set((env.ORDER_MANUAL_PRODUCT_IDS ?? "").split(",").map(id => id.trim()).filter(Boolean)) });
   const detachConsole = attachConsole(accounts, log, process.stdin, orderService);
   let orderTimer: NodeJS.Timeout | undefined;
+  let runner: OrderReviewRunner | undefined;
   if (orderMode !== "off") {
-    const runner = new OrderReviewRunner({ service: orderService, store, notifier: adapter.orderNotifier(), log, mode: orderMode, allowWrites,
+    runner = new OrderReviewRunner({ service: orderService, store, notifier: adapter.orderNotifier(), log, mode: orderMode, allowWrites,
       emailTemplate: env.ORDER_PROFILE_EMAIL_TEMPLATE?.trim() || null,
       maxAgeDays: Math.max(1, Number.parseInt(env.ORDER_REVIEW_MAX_AGE_DAYS ?? "30", 10) || 30) });
-    adapter.setOrderActions({ accept: (orderId, staffId) => runner.acceptByStaff(orderId, staffId), sendProfileEmail: (orderId, staffId) => runner.sendProfileEmail(orderId, staffId) });
+    const orders = runner;
+    adapter.setOrderActions({ accept: (orderId, staffId) => orders.acceptByStaff(orderId, staffId), sendProfileEmail: (orderId, staffId) => orders.sendProfileEmail(orderId, staffId) });
     const orderSweep = (startup = false) => {
-      runner.sweep().then(result => { if (startup || result.reviewed || result.outcomes) log({ event: "order_review_sweep", mode: orderMode, startup, ...result }); })
+      orders.sweep().then(result => { if (startup || result.reviewed || result.outcomes) log({ event: "order_review_sweep", mode: orderMode, startup, ...result }); })
         .catch(error => log({ event: "order_review_sweep_failed", error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) }));
     };
     orderSweep(true);
@@ -154,8 +159,69 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   sweep(true);
   const closer = setInterval(() => sweep(), 10 * 60_000);
   closer.unref();
-  const publicAgent = await attachPublicAgent(client, env, { store, model, groundingModel, knowledge, support, adapter, log, learner, describer, docPages })
+  const publicAgent = await attachPublicAgent(client, env, { store, model, groundingModel, knowledge, support, adapter, log, learner, describer, docPages, productCatalog })
     .catch(error => { log({ event: "public_agent_failed", error: error instanceof Error ? error.message : String(error) }); return undefined; });
+
+  // /ai 調試指令（2026-12-16 擁有者要求）：結果只有下指令的客服看得到。
+  const adminAgent = new SupportAgent({ model, grounding: createGroundingChecker(groundingModel), maxSteps: 8, timeoutMs: 180_000, docPages, productCatalog });
+  adapter.setAdminTools({
+    status: () => {
+      const tickets = (state: TicketState) => store.listTickets([state]).length;
+      const usage = store.toolUsage(Date.now() - 3_600_000);
+      const failing = usage.tools.filter(tool => tool.failures).map(tool => `\`${tool.name}\` ${tool.failures}/${tool.calls}`).join("、") || "沒有";
+      const up = Math.floor(process.uptime());
+      return Promise.resolve([
+        `版本：\`${env.AGENT_DEPLOY_ID ?? "未知"}\`・已運作 ${Math.floor(up / 3600)} 小時 ${Math.floor(up % 3600 / 60)} 分`,
+        `模式：${config.mode === "live" ? "正式" : "測試"}・伺服器寫入：${allowWrites ? "開" : "關"}・訂單審核：${orderMode}・公開頻道：${publicAgent ? "開" : "關"}`,
+        `模型：${env.MODEL_PROVIDER ?? "sub2api"}／\`${env.MODEL_ID ?? "預設"}\`（推理 ${env.MODEL_REASONING_EFFORT ?? "medium"}）`,
+        `知識：生效 ${store.activeKnowledge().length}、待批准 ${store.listKnowledge("pending_owner", 5_000).length}・官方文件 ${docs ? "有" : "無"}・嵌入向量 ${embedder ? "有" : "無"}`,
+        `客服單：AI 處理中 ${tickets("AI_ACTIVE")}、等真人 ${tickets("WAITING_STAFF")}、等核准 ${tickets("WAITING_APPROVAL")}、真人接手 ${tickets("HUMAN")}・等待中的提問 ${store.allOpenRelays().length}`,
+        `最近一小時：${usage.turns} 輪、${usage.calls} 次工具呼叫・失敗：${failing}`
+      ].join("\n"));
+    },
+    searchKnowledge: async query => {
+      const results = await knowledge.search(query, 8, AbortSignal.timeout(60_000));
+      if (!results.length) return "沒有找到相關資料。";
+      const origin = { docs: "官方文件", case: "過往案例", learned: "學到的規定" } as Record<string, string>;
+      return results.map((passage, index) => `**${index + 1}. ${origin[passage.origin] ?? passage.origin}｜${passage.title}**（分數 ${passage.score.toFixed(3)}${passage.date ? `，${passage.date}` : ""}）\n${passage.text.replace(/\s+/gu, " ").slice(0, 220)}\n-# ${passage.ref}`).join("\n");
+    },
+    askAi: async question => {
+      const now = Date.now();
+      const ticket: TicketRecord = { channelId: "admin-test", guildId: config.guildId, customerId: "admin-test", categoryId: null, categoryLabel: null, state: "AI_ACTIVE",
+        revision: 0, mode: "test", serviceRef: null, serviceLabel: null, reviewThreadId: null, permissionMode: null, closeRequestedAt: null, closeReminders: 0,
+        closeRemindedAt: null, createdAt: now, updatedAt: now };
+      const used: string[] = [];
+      const result = await adminAgent.run({ ticket, tools: null, knowledge, signal: AbortSignal.timeout(180_000),
+        transcript: [{ id: "q", channelId: "admin-test", role: "customer", authorId: null, content: question, createdAt: now, delivered: true }],
+        channelGuidance: "這是管理員在測試你的回答，沒有真實客戶，也查不到任何帳戶或伺服器；照平常回覆客戶的方式回答。",
+        onToolProgress: event => { if (event.status !== "running") used.push(`${event.name}${event.status === "failed" ? "（失敗）" : ""}`); } });
+      const decision = result.decision;
+      const answer = decision.type === "reply" ? decision.text
+        : decision.type === "ask_staff" ? `（AI 會先告訴客戶：${decision.customerNotice}）\n（然後問真人：${decision.question}）`
+        : `（AI 會請求伺服器操作或授權：${JSON.stringify(decision).slice(0, 400)}）`;
+      const tools = used.filter(name => !/^(reply_to_customer|ask_staff|request_server_action|request_server_access)/u.test(name));
+      return `${answer}\n\n-# 用到的工具：${tools.join("、") || "沒有"}・依據：${result.passages.map(passage => passage.title).slice(0, 5).join("、") || "沒有"}${result.rewrites ? `・重寫 ${result.rewrites} 次` : ""}`;
+    },
+    orders: async (action, orderId) => {
+      if (action === "pending") {
+        const pending = await orderService.pendingOrders();
+        return pending.length ? pending.map(order => `- #${order.orderId}（${order.number ?? "—"}）${order.date ?? ""} ${order.amount ?? ""}・${order.paymentStatus ?? "?"}・${order.items.map(item => item.name ?? "?").join("、")}`).join("\n") : "沒有待審訂單。";
+      }
+      if (action === "review") {
+        const review = await orderService.review(orderId!, AbortSignal.timeout(90_000));
+        return [`#${review.orderId}：**${review.verdict}**${review.issue ? `（${review.issue}）` : ""}`, ...review.reasons.map(reason => `- ${reason}`), "-# 試算而已：沒有接受訂單、沒有寄信、沒有貼卡。"].join("\n");
+      }
+      if (!runner) return "訂單巡查沒有啟用（ORDER_REVIEW_MODE=off）。";
+      const swept = await runner.sweep();
+      return `巡查完成：審核 ${swept.reviewed} 張、自動接受 ${swept.accepted} 張、處理結果 ${swept.outcomes} 筆。`;
+    },
+    sweep: async target => {
+      const started = Date.now();
+      if (target === "close") await coordinator.sweepClosable();
+      else { await coordinator.remindStaleQuestions(); await coordinator.resumeIdleHuman(); }
+      return `${target === "close" ? "結單巡查" : "提問提醒與真人閒置檢查"}完成（${Date.now() - started} 毫秒）。結果請看客服單或管理頻道。`;
+    }
+  });
 
   return async () => {
     clearInterval(reminder);
