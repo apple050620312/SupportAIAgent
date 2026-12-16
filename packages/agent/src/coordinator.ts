@@ -144,7 +144,7 @@ const SILENT_MS = 48 * 60 * 60_000;
 const FOLLOW_UP_MS = 24 * 60 * 60_000;
 const CLOSABLE_STATES = new Set(["AI_ACTIVE", "HUMAN"]);
 /** 結單判斷規則的版本：規則改了就換號碼，讓已判斷過的客服單用新規則重判一次。 */
-const CLOSE_JUDGE_VERSION = 3;
+const CLOSE_JUDGE_VERSION = 4;
 
 /**
  * 客戶實際看得到的最後一則訊息。正式模式下，測試模式時只貼在預覽討論串的 AI 回覆（delivered=false）客戶沒看到，不算已回覆；
