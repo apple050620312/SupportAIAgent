@@ -793,7 +793,7 @@ export class DiscordAgentAdapter {
         if (!this.teach) return reply({ body: "目前沒有啟用學習。" });
         await interaction.deferReply({ flags: EPHEMERAL_V2 });
         const entry = await this.teach(interaction.options.getString("content", true).trim(), interaction.user.id).catch(() => null);
-        await interaction.editReply({ components: cards({ accent: ACCENT.learned,
+        await interaction.editReply({ flags: MessageFlags.IsComponentsV2, components: cards({ accent: ACCENT.learned,
           body: entry ? `已記住：**${entry.title}**（${entry.status === "active" ? "已生效" : "待擁有者批准"}）` : "沒有整理出可以記住的內容。" }) });
         return;
       }
@@ -817,7 +817,7 @@ export class DiscordAgentAdapter {
           }
         })().catch((error: unknown) => `⚠️ 執行失敗：${error instanceof Error ? error.message.slice(0, 300) : "未知錯誤"}`);
         const titles: Record<string, string> = { status: "🩺 **系統狀態**", search: "🔍 **知識庫搜尋結果**", ask: "💬 **AI 的回答**（沒有送給任何客戶）", orders: "🧾 **訂單審核**", sweep: "🧹 **立即巡查**" };
-        await interaction.editReply({ components: cards({ accent: ACCENT.info, header: titles[sub]!, body: clip(text) }), allowedMentions: noMentions });
+        await interaction.editReply({ flags: MessageFlags.IsComponentsV2, components: cards({ accent: ACCENT.info, header: titles[sub]!, body: clip(text) }), allowedMentions: noMentions });
         return;
       }
       case "diagnose": {
@@ -836,7 +836,7 @@ export class DiscordAgentAdapter {
           : this.#agent.adminCancelPending(ticket.channelId, staffId))
           .catch((error: unknown) => `⚠️ 執行失敗：${error instanceof Error ? error.message.slice(0, 300) : "未知錯誤"}`);
         this.log({ event: "admin_force", channelId: ticket.channelId, action, staffId });
-        await interaction.editReply({ components: cards({ accent: ACCENT.info, header: "🛠️ **強制動作**", body: clip(text) }), allowedMentions: noMentions });
+        await interaction.editReply({ flags: MessageFlags.IsComponentsV2, components: cards({ accent: ACCENT.info, header: "🛠️ **強制動作**", body: clip(text) }), allowedMentions: noMentions });
         return;
       }
       case "return": {
@@ -1171,7 +1171,7 @@ export class DiscordAgentAdapter {
     const learn = readScope(interaction) === "general";
     await interaction.deferReply({ flags: EPHEMERAL_V2 }).catch(() => undefined);
     const ok = await this.#agent.correctReply({ channelId, messageId, correction, staffId: interaction.user.id, learn });
-    await interaction.editReply({ components: cards({ body: ok ? "已交給 AI 向客戶更正。" : "找不到這則回覆或客服單已關閉。" }) }).catch(() => undefined);
+    await interaction.editReply({ flags: MessageFlags.IsComponentsV2, components: cards({ body: ok ? "已交給 AI 向客戶更正。" : "找不到這則回覆或客服單已關閉。" }) }).catch(() => undefined);
     if (ok && interaction.message) {
       await interaction.message.edit({ components: settle(interaction.message.components, { note: `✏️ ${interaction.user.username} 已修正：${correction.replace(/\n/gu, " ").slice(0, 250)}` }) })
         .catch(() => undefined);
@@ -1190,7 +1190,7 @@ export class DiscordAgentAdapter {
     } else {
       relay = await this.#agent.relayAnswered(relayId, answer, interaction.user.id, scope);
     }
-    await interaction.editReply({ components: cards({ body: relay ? "已交給 AI 回覆客戶。" : "這個問題已經回答過或已取消。" }) }).catch(() => undefined);
+    await interaction.editReply({ flags: MessageFlags.IsComponentsV2, components: cards({ body: relay ? "已交給 AI 回覆客戶。" : "這個問題已經回答過或已取消。" }) }).catch(() => undefined);
     if (relay && interaction.message) {
       await interaction.message.edit({ components: settle(interaction.message.components, { note: `✅ ${interaction.user.username} 已回答：${answer.replace(/\n/gu, " ").slice(0, 250)}` }) })
         .catch(() => undefined);

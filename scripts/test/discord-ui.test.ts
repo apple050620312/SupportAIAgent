@@ -83,12 +83,17 @@ describe("/ai 指令處理", () => {
     const client = { guilds: { cache: new Map() } };
     const adapter = new DiscordAgentAdapter(client as never, config, store, () => undefined);
     const returned: string[] = [];
+    adapter.setAdminTools({ status: () => Promise.resolve("一切正常"), searchKnowledge: () => Promise.resolve(""), askAi: () => Promise.resolve(""),
+      sweep: () => Promise.resolve("") });
     adapter.bind({ returnToAi: (channelId: string) => { returned.push(channelId); return Promise.resolve(true); } } as never);
     const replies: { components: ContainerBuilder[]; flags: number }[] = [];
     const interaction = {
       isChatInputCommand: () => true, commandName: "ai", guildId: "g1", channelId: options.channelId ?? "x", user: { id: options.user ?? "owner" },
       options: { getSubcommand: () => sub, getInteger: () => null, getString: () => null },
-      reply: (payload: { components: ContainerBuilder[]; flags: number }) => { replies.push(payload); return Promise.resolve(); }
+      reply: (payload: { components: ContainerBuilder[]; flags: number }) => { replies.push(payload); return Promise.resolve(); },
+      deferReply: () => Promise.resolve(),
+      // 延遲回覆後的編輯必須帶 Components V2 旗標，否則 Discord 只接受按鈕列（2026-12-16 正式環境錯誤）。
+      editReply: (payload: { components: ContainerBuilder[]; flags: number }) => { replies.push(payload); return Promise.resolve(); }
     };
     await adapter.onInteraction(interaction as never);
     return { replies, returned, text: replies.flatMap(reply => reply.components.flatMap(texts)).join("\n") };
@@ -104,6 +109,12 @@ describe("/ai 指令處理", () => {
     const result = await run("return", { channelId: "c1", ticket: true });
     expect(result.returned).toEqual(["c1"]);
     expect(result.text).toContain("已交還 AI");
+  });
+
+  it("延遲回覆的調試指令用 Components V2 編輯", async () => {
+    const result = await run("status");
+    expect(result.text).toContain("一切正常");
+    expect(result.replies[0]!.flags & 32768).toBe(32768);
   });
 
   it("非客服不能使用", async () => {
