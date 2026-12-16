@@ -227,4 +227,16 @@ describe("主控台的 order review 是唯讀的", () => {
     await h.runner.acceptByStaff("100", "staff1");
     expect(h.activity).toEqual([expect.stringContaining("已寄出"), expect.stringContaining("客服接受訂單")]);
   });
+
+  it("從建議模式切到全自動時，還沒處理的訂單照新模式重審並直接接受", async () => {
+    const ctx = { value: context() };
+    const suggest = runnerHarness("suggest", ctx);
+    await suggest.runner.sweep();
+    expect(suggest.auto).toEqual([]);
+    const auto = new OrderReviewRunner({ service: new OrderReviewService(provider(() => ctx.value).orders, accept), store: suggest.store,
+      notifier: { postReview: () => Promise.resolve(), clear: () => Promise.resolve(), autoAccepted: () => Promise.resolve(), activity: () => Promise.resolve() },
+      log: () => undefined, mode: "auto", allowWrites: true, emailTemplate: null, now: () => suggest.clock.value });
+    expect((await auto.sweep()).accepted).toBe(1);
+    expect(suggest.store.getOrderReview("100")?.outcome).toBe("accepted_by_ai");
+  });
 });

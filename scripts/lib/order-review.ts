@@ -72,7 +72,9 @@ export class OrderReviewRunner {
         const paidNow = existing?.verdict === "unpaid" && (order.paymentStatus === "Paid" || Number.parseFloat(order.amount ?? "0") <= 0);
         const profileRecheck = existing?.issue === "profile" && this.#now() - existing.reviewedAt >= PROFILE_RECHECK_MS;
         const rulesChanged = !!existing && existing.rulesVersion < ORDER_RULES_VERSION;
-        if (existing && !paidNow && !profileRecheck && !rulesChanged) continue;
+        // 從建議模式切到全自動：還沒處理的訂單照新模式重審（通過的直接接受，審核卡換成新格式）。
+        const modeChanged = !!existing && existing.mode !== (this.#auto ? "auto" : "suggest");
+        if (existing && !paidNow && !profileRecheck && !rulesChanged && !modeChanged) continue;
         const result = await service.review(order.orderId, AbortSignal.timeout(90_000)).catch((error: unknown) => {
           this.deps.log({ event: "order_review_failed", orderId: order.orderId, error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) });
           return null;
