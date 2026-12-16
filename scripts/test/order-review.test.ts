@@ -157,6 +157,21 @@ describe("訂單審核巡查", () => {
     expect(suggest.calls.email).toHaveLength(1);
   });
 
+  it("任何需要人工審核的訂單，客戶改過資料就重審；資料沒變不重審", async () => {
+    const ctx = { value: context() };
+    const judge = vi.fn(manualProfile);
+    const h = runnerHarness("suggest", ctx, judge);
+    await h.runner.sweep();
+    h.clock.value += 15 * 60_000;
+    await h.runner.sweep();
+    expect(judge).toHaveBeenCalledTimes(1);
+    ctx.value = context({ profileHash: "h2" });
+    h.clock.value += 15 * 60_000;
+    await h.runner.sweep();
+    expect(judge).toHaveBeenCalledTimes(2);
+    expect(h.store.getOrderReview("100")?.profileHash).toBe("h2");
+  });
+
   it("太舊的待審訂單視為積壓，不審也不貼卡", async () => {
     const h = runnerHarness("suggest", { value: context({ date: "2026-01-01 10:00:00" }) });
     await h.runner.sweep();

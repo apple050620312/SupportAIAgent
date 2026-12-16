@@ -106,6 +106,8 @@ export class OrderReviewService {
 
   pendingOrders(): Promise<readonly PendingOrderView[]> { return this.orders.pendingOrders(); }
   orderStatus(orderId: string): Promise<string | null> { return this.orders.orderStatus(orderId); }
+  /** 客戶帳號資料（姓名、地址、電話、email）的雜湊，用來判斷審核後客戶有沒有改過資料；不呼叫審核模型。 */
+  async profileHash(orderId: string): Promise<string> { return (await this.orders.reviewContext(orderId)).profileHash; }
   accept(orderId: string): Promise<{ orderId: string; status: string | null }> { return this.orders.acceptPendingOrder(orderId); }
   sendTemplateEmail(orderId: string, template: string): Promise<void> { return this.orders.sendTemplateEmail(orderId, template); }
 

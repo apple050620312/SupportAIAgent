@@ -37,10 +37,12 @@ export function whmcsErrorText(error: unknown): string {
 }
 
 /** 客戶更新帳號資料後多久重審一次（資料雜湊改變才真的重審）。 */
-const PROFILE_RECHECK_MS = 2 * 60 * 60_000;
+/** 已審核、還沒處理的訂單多久檢查一次客戶有沒有改過資料（只讀 WHMCS，不呼叫審核模型）。 */
+const PROFILE_CHECK_MS = 10 * 60_000;
 
 export class OrderReviewRunner {
   #running = false;
+  readonly #profileChecked = new Map<string, number>();
 
   constructor(private readonly deps: {
     readonly service: OrderReviewService; readonly store: AgentStore; readonly notifier: OrderNotifier; readonly log: Log;
@@ -63,25 +65,29 @@ export class OrderReviewRunner {
       const pendingIds = new Set(pending.map(order => order.orderId));
       let reviewed = 0;
       let accepted = 0;
-      const oldest = this.#now() - (this.deps.maxAgeDays ?? 14) * 86_400_000;
+      const oldest = this.#now() - (this.deps.maxAgeDays ?? 30) * 86_400_000;
       for (const order of pending) {
         const created = order.date ? Date.parse(order.date.replace(" ", "T") + "+08:00") : Number.NaN;
         if (Number.isFinite(created) && created < oldest) continue;
         const existing = store.getOrderReview(order.orderId);
         if (existing?.outcome) continue;
         const paidNow = existing?.verdict === "unpaid" && (order.paymentStatus === "Paid" || Number.parseFloat(order.amount ?? "0") <= 0);
-        const profileRecheck = existing?.issue === "profile" && this.#now() - existing.reviewedAt >= PROFILE_RECHECK_MS;
         const rulesChanged = !!existing && existing.rulesVersion < ORDER_RULES_VERSION;
         // 從建議模式切到全自動：還沒處理的訂單照新模式重審（通過的直接接受，審核卡換成新格式）。
         const modeChanged = !!existing && existing.mode !== (this.#auto ? "auto" : "suggest");
-        if (existing && !paidNow && !profileRecheck && !rulesChanged && !modeChanged) continue;
+        // 客戶審核後改過帳號資料（姓名、地址、電話、email）就重審；沒付款的等付款時重審就好。
+        let profileChanged = false;
+        if (existing && !paidNow && !rulesChanged && !modeChanged && existing.verdict !== "unpaid" && this.#profileCheckDue(order.orderId)) {
+          const hash = await service.profileHash(order.orderId).catch(() => null);
+          profileChanged = hash !== null && hash !== existing.profileHash;
+        }
+        if (existing && !paidNow && !profileChanged && !rulesChanged && !modeChanged) continue;
         const result = await service.review(order.orderId, AbortSignal.timeout(90_000)).catch((error: unknown) => {
           this.deps.log({ event: "order_review_failed", orderId: order.orderId, error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) });
           return null;
         });
         if (!result || result.verdict === "not_pending") continue;
-        // 帳號資料沒變的重審不算（避免每兩小時重貼同一張卡）。
-        if (profileRecheck && !rulesChanged && existing && result.profileHash === existing.profileHash && result.verdict !== "accept") continue;
+        if (profileChanged) this.deps.log({ event: "order_profile_changed", orderId: order.orderId });
         reviewed++;
         if (await this.#handle(result)) accepted++;
       }
@@ -125,6 +131,14 @@ export class OrderReviewRunner {
     await notifier.postReview(record, { emailButton: this.#emailButton(record), reminder: false }).catch((error: unknown) =>
       log({ event: "order_notify_failed", orderId: result.orderId, error: error instanceof Error ? error.message : String(error) }));
     return false;
+  }
+
+  /** 每張訂單每 PROFILE_CHECK_MS 才檢查一次資料有沒有改（巡查每 5 分鐘一次）。 */
+  #profileCheckDue(orderId: string): boolean {
+    const last = this.#profileChecked.get(orderId) ?? 0;
+    if (this.#now() - last < PROFILE_CHECK_MS) return false;
+    this.#profileChecked.set(orderId, this.#now());
+    return true;
   }
 
   #emailButton(record: OrderReviewRecord): boolean {

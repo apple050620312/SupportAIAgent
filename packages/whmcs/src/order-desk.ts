@@ -175,7 +175,8 @@ export class WhmcsOrderDesk {
       emailVerified: flag(client.email_verified), createdDate: text(client.datecreated)
     };
     const profileHash = createHash("sha256").update(JSON.stringify([profile.firstName, profile.lastName, profile.company, profile.address1,
-      profile.address2, profile.city, profile.state, profile.postcode, profile.country, text(client.phonenumber)])).digest("hex").slice(0, 16);
+      profile.address2, profile.city, profile.state, profile.postcode, profile.country, text(client.phonenumber), text(client.email), profile.emailVerified]))
+      .digest("hex").slice(0, 16);
     return { ...summary, status: text(order.status), client: profile, invoice, sameIpOtherClients, profileHash };
   }
 
