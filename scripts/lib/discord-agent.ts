@@ -195,10 +195,10 @@ export class DiscordAgentAdapter {
     return {
       postReview: async (review, options) => {
         await this.#dropOrderNotices(review.orderId);
-        // 需要人工審核的訂單提及客服身分組，每張訂單只提及一次（提醒與重審不再提及）。
+        // 需要人工審核的訂單提及客服身分組，每張訂單只提及一次（之後的提醒與重審不再提及；換了身分組才會再提及一次）。
         const ref = `order:${review.orderId}`;
-        const ping = review.verdict === "manual" && !!this.config.orderMentionRoleId && !options.reminder
-          && !this.store.eventsFor(ref).some(event => event.type === "order_pinged");
+        const ping = review.verdict === "manual" && !!this.config.orderMentionRoleId
+          && !this.store.eventsFor(ref).some(event => event.type === "order_pinged" && event.data?.roleId === this.config.orderMentionRoleId);
         const suggestAccept = review.verdict === "accept";
         const header = `${options.reminder ? "⏰ " : ""}${suggestAccept ? "🤖 **AI 建議接受這張訂單**" : "🙋 **訂單需要人工審核**"}${options.reminder ? "（還沒有人處理）" : ""}`;
         const buttons = [button(`ag:ord:acc:${review.orderId}`, "接受訂單並開通", suggestAccept ? ButtonStyle.Success : ButtonStyle.Secondary)];
@@ -206,7 +206,7 @@ export class DiscordAgentAdapter {
         await this.#post("order", { accent: suggestAccept ? ACCENT.learned : ACCENT.approval, header, body: describe(review),
           note: review.mode === "suggest" ? "建議模式：AI 只提供建議，由客服決定。在 WHMCS 後台接受或取消也可以，處理後這則會自動消失。" : "在 WHMCS 後台接受或取消後，這則會自動消失。",
           rows: [row(...buttons)] }, { kind: "order", refId: review.orderId }, ping ? this.config.orderMentionRoleId : undefined);
-        if (ping) this.store.logEvent("order_pinged", ref, { orderId: review.orderId });
+        if (ping) this.store.logEvent("order_pinged", ref, { orderId: review.orderId, roleId: this.config.orderMentionRoleId });
       },
       activity: async (review, header, detail) => {
         await this.#post("actionLog", { accent: header.startsWith("❌") ? ACCENT.handoff : ACCENT.info, header, body: [describe(review), detail ?? ""].filter(Boolean).join("\n") });
