@@ -189,6 +189,24 @@ describe("訂單審核巡查", () => {
     expect(h.store.eventsFor("order:100").filter(event => event.type === "order_profile_rechecked")).toHaveLength(3);
   });
 
+  it("曾因其他原因轉人工的訂單，改資料先變成帳號資料問題再改回來，也不會自動接受", async () => {
+    const ctx = { value: context() };
+    const answers: Awaited<ReturnType<OrderJudge>>[] = [
+      { decision: "manual", category: "other", reasons: ["疑似同一人多帳號"] },
+      { decision: "manual", category: "profile", reasons: ["姓名像暱稱"] }
+    ];
+    const judge = vi.fn<OrderJudge>(() => Promise.resolve(answers.shift() ?? { decision: "accept", category: "other", reasons: ["正常"] }));
+    const h = runnerHarness("auto", ctx, judge);
+    await h.runner.sweep();
+    for (let i = 2; i <= 3; i++) {
+      ctx.value = context({ profileHash: `h${i}` });
+      h.clock.value += 15 * 60_000;
+      await h.runner.sweep();
+    }
+    expect(h.calls.accept).toBe(0);
+    expect(h.store.getOrderReview("100")).toMatchObject({ verdict: "manual", issue: "other" });
+  });
+
   it("太舊的待審訂單視為積壓，不審也不貼卡", async () => {
     const h = runnerHarness("suggest", { value: context({ date: "2026-01-01 10:00:00" }) });
     await h.runner.sweep();

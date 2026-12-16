@@ -95,10 +95,15 @@ export class OrderReviewRunner {
         if (profileChanged && existing) {
           store.logEvent("order_profile_rechecked", `order:${order.orderId}`, { orderId: order.orderId, previousIssue: existing.issue });
           this.deps.log({ event: "order_profile_changed", orderId: order.orderId });
-          // 只有原本因帳號資料轉人工的訂單，改好資料後才能自動接受；其他原因（同一人多帳號、金額異常等）改資料也維持人工審核。
-          if (existing.verdict === "manual" && existing.issue !== "profile" && result.verdict === "accept") {
-            reviewedResult = { ...result, verdict: "manual", issue: existing.issue as OrderReviewResult["issue"],
-              reasons: [...result.reasons, `原本因「${existing.reasons[0] ?? existing.issue ?? "其他"}」轉人工，客戶改過資料後仍需人工確認`] };
+          // 只有一直都是因帳號資料轉人工的訂單，改好資料後才能自動接受。看整張訂單的重審歷史（不只最新一筆），
+          // 曾經因其他原因（同一人多帳號、金額異常等）轉人工的，客戶怎麼改資料都維持人工審核。
+          const history = store.eventsFor(`order:${order.orderId}`).filter(event => event.type === "order_profile_rechecked")
+            .map(event => event.data?.previousIssue);
+          const sticky = [...history, existing.verdict === "manual" ? existing.issue : null]
+            .find((issue): issue is string => typeof issue === "string" && issue !== "profile");
+          if (sticky && result.verdict !== "unpaid") {
+            reviewedResult = { ...result, verdict: "manual", issue: sticky as OrderReviewResult["issue"],
+              reasons: [...result.reasons, `這張訂單曾因「${sticky}」類問題轉人工，客戶改過資料後仍需人工確認`] };
           }
         }
         reviewed++;
