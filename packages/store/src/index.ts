@@ -84,10 +84,17 @@ export type StaffNoticeKind = "relay" | "relay_reminder" | "action" | "follow_up
 
 /** 訂單審核紀錄（2026-12-15 訂單全自動審核）。outcome 為 null 表示訂單還在等待。 */
 export type OrderOutcome = "accepted_by_ai" | "accepted" | "cancelled" | "fraud" | "other";
+/** 審核卡顯示的客戶資料（只在內部的訂單審核與操作紀錄頻道顯示）。 */
+export interface OrderCustomerSummary {
+  readonly name: string | null; readonly company: string | null; readonly address: string | null; readonly region: string | null;
+  readonly country: string | null; readonly status: string | null; readonly createdDate: string | null; readonly emailVerified: boolean | null;
+  readonly hasPhone: boolean; readonly paymentMethod: string | null; readonly promoCode: string | null; readonly sameIpOtherClients: number;
+}
 export interface OrderReviewRecord {
   readonly orderId: string; readonly clientId: string; readonly number: string | null;
   readonly verdict: "accept" | "manual" | "unpaid"; readonly issue: string | null; readonly reasons: readonly string[];
-  readonly summary: { readonly amount: string | null; readonly paymentStatus: string | null; readonly items: readonly string[]; readonly date: string | null };
+  readonly summary: { readonly amount: string | null; readonly paymentStatus: string | null; readonly items: readonly string[]; readonly date: string | null;
+    readonly customer?: OrderCustomerSummary };
   readonly mode: "suggest" | "auto"; readonly profileHash: string; readonly emailSentAt: number | null; readonly reminders: number;
   readonly outcome: OrderOutcome | null; readonly outcomeBy: string | null; readonly reviewedAt: number; readonly createdAt: number;
   readonly rulesVersion: number;
@@ -169,7 +176,7 @@ export type AgentEventType =
   | "action_requested" | "action_executed" | "action_rejected" | "action_reviewed" | "permission_set" | "ticket_closed" | "learned" | "knowledge_revoked" | "knowledge_approved" | "knowledge_rejected" | "error"
   | "close_requested" | "close_request_cancelled" | "close_forced" | "ticket_reopened" | "reply_skipped" | "reply_deleted"
   | "close_judged" | "follow_up_reminded" | "action_expired"
-  | "order_reviewed" | "order_auto_accepted" | "order_profile_email_sent" | "order_outcome";
+  | "order_reviewed" | "order_auto_accepted" | "order_profile_email_sent" | "order_outcome" | "order_pinged";
 
 /** 客服單代理每輪呼叫工具的統計（來自 turn 事件）。 */
 export interface ToolUsage {

@@ -33,7 +33,24 @@ export interface OrderReviewResult {
   readonly issue: OrderIssue | null;
   readonly reasons: readonly string[];
   readonly profileHash: string;
-  readonly summary: { readonly amount: string | null; readonly paymentStatus: string | null; readonly items: readonly string[]; readonly date: string | null };
+  readonly summary: { readonly amount: string | null; readonly paymentStatus: string | null; readonly items: readonly string[]; readonly date: string | null;
+    readonly customer?: {
+      readonly name: string | null; readonly company: string | null; readonly address: string | null; readonly region: string | null;
+      readonly country: string | null; readonly status: string | null; readonly createdDate: string | null; readonly emailVerified: boolean | null;
+      readonly hasPhone: boolean; readonly paymentMethod: string | null; readonly promoCode: string | null; readonly sameIpOtherClients: number;
+    } };
+}
+
+/** 審核卡用的客戶資料摘要（給客服核對；不給模型，也不寫進客服單）。 */
+function customerSummary(context: OrderReviewContextView): NonNullable<OrderReviewResult["summary"]["customer"]> {
+  const client = context.client;
+  const join = (parts: (string | null)[], separator: string) => parts.map(part => part?.trim()).filter(Boolean).join(separator) || null;
+  return {
+    name: join([client.firstName, client.lastName], " "), company: client.company?.trim() || null,
+    address: join([client.address1, client.address2], " "), region: join([client.city, client.state, client.postcode], " "),
+    country: client.country, status: client.status, createdDate: client.createdDate, emailVerified: client.emailVerified, hasPhone: client.hasPhone,
+    paymentMethod: context.invoice?.paymentMethod ?? null, promoCode: context.promoCode, sameIpOtherClients: context.sameIpOtherClients
+  };
 }
 
 /** 名字與地址是客戶自己填的：太長、含網址、標記或像指令的內容，一律交給人工，不交給模型判斷（防提示注入）。 */
@@ -97,7 +114,8 @@ export class OrderReviewService {
     const context = await this.orders.reviewContext(orderId);
     const base = {
       orderId: context.orderId, number: context.number, clientId: context.clientId, profileHash: context.profileHash,
-      summary: { amount: context.amount, paymentStatus: context.paymentStatus, items: context.items.map(itemLabel), date: context.date }
+      summary: { amount: context.amount, paymentStatus: context.paymentStatus, items: context.items.map(itemLabel), date: context.date,
+        customer: customerSummary(context) }
     };
     if (context.status !== "Pending") return { ...base, verdict: "not_pending", issue: null, reasons: [`訂單狀態是 ${context.status ?? "未知"}`] };
     const free = amountOf(context.amount) <= 0;

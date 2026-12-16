@@ -80,6 +80,7 @@ export function loadAgentDiscordConfig(env: Environment): DiscordAgentConfig & {
     ownerUserId: snowflake(env, "AGENT_OWNER_USER_ID", "TEACHING_OWNER_USER_ID"),
     ticketBotId: env.AGENT_TICKET_BOT_ID?.trim() || TICKET_BOT_ID,
     liveCategoryIds: snowflakes(env, "AGENT_LIVE_CATEGORY_IDS"),
+    ...(optionalSnowflake(env, "ORDER_REVIEW_MENTION_ROLE_ID") ? { orderMentionRoleId: optionalSnowflake(env, "ORDER_REVIEW_MENTION_ROLE_ID")! } : {}),
     whmcsServicePage,
     modelLabel: env.MODEL_ID?.trim() || "gpt"
   };

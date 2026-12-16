@@ -46,6 +46,8 @@ export interface StaffChannel {
   autoReturned?(ticket: TicketRecord, waitedMinutes: number): Promise<void>;
   /** 公司答應客戶會再回覆，但已經很久沒有進度（也沒有等待中的問真人）：提醒客服跟進。 */
   followUpNeeded?(ticket: TicketRecord, idleHours: number, reason: string, messageId: string): Promise<void>;
+  /** AI 因客戶多日沒回應直接關閉了客服單（記在操作紀錄）。 */
+  ticketForceClosed?(ticket: TicketRecord, reason: string): Promise<void>;
 }
 
 /**
@@ -452,6 +454,7 @@ export class TicketCoordinator {
         if (live) {
           if (!delivery.forceClose) return;
           await delivery.forceClose(ticket, "超過 3 天沒有回應，自動關閉");
+          await this.deps.staff.ticketForceClosed?.(ticket, "請求結單後客戶超過 3 天沒有回應").catch(() => undefined);
         } else {
           await delivery.postPreview(ticket, { kind: "notice", text: "（AI 會因為客戶超過 3 天沒有回應而直接關閉客服單）" });
         }

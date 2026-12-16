@@ -14,6 +14,8 @@ export interface OrderNotifier {
   /** 貼出（或提醒時重新貼出）審核卡；同一張訂單只保留最新一則。 */
   postReview(review: OrderReviewRecord, options: { readonly emailButton: boolean; readonly reminder: boolean }): Promise<void>;
   autoAccepted(review: OrderReviewRecord): Promise<void>;
+  /** 其他要記在操作紀錄頻道的訂單動作（客服接受、寄出更新帳戶資訊信、自動接受失敗）。 */
+  activity(review: OrderReviewRecord, header: string, detail?: string): Promise<void>;
   /** 刪掉這張訂單的審核卡（訂單不需要人看了）。 */
   clear(orderId: string): Promise<void>;
 }
@@ -21,7 +23,7 @@ export interface OrderNotifier {
 /** 審核卡按鈕的動作（Discord 介接呼叫）。 */
 export interface OrderButtonActions {
   accept(orderId: string, staffId: string): Promise<string>;
-  sendProfileEmail(orderId: string): Promise<string>;
+  sendProfileEmail(orderId: string, staffId: string): Promise<string>;
 }
 
 type Log = (entry: Record<string, unknown>) => void;
@@ -109,6 +111,7 @@ export class OrderReviewRunner {
         return true;
       } catch (error) {
         log({ event: "order_accept_failed", orderId: result.orderId, error: whmcsErrorText(error) });
+        await notifier.activity(record, "❌ **AI 自動接受訂單失敗，已轉人工審核**", `**WHMCS 回報：**${whmcsErrorText(error).slice(0, 300)}`).catch(() => undefined);
         record = store.saveOrderReview({ ...record, verdict: "manual", issue: "other", reasons: [...record.reasons, "自動接受失敗，請人工處理"], rulesVersion: ORDER_RULES_VERSION });
       }
     }
@@ -173,11 +176,14 @@ export class OrderReviewRunner {
     this.deps.store.setOrderOutcome(orderId, "accepted", staffId);
     this.deps.store.logEvent("order_outcome", null, { orderId, outcome: "accepted", by: "button" });
     await this.deps.notifier.clear(orderId).catch(() => undefined);
+    const review = this.deps.store.getOrderReview(orderId);
+    if (review) await this.deps.notifier.activity(review, `✅ **客服接受訂單並開通**（<@${staffId}>）`,
+      result.warning ? `**WHMCS 回報：**${result.warning.slice(0, 300)}` : undefined).catch(() => undefined);
     return `訂單已接受，目前狀態：${result.status ?? "未知"}${result.warning ? `\n-# WHMCS 回報：${result.warning}（訂單已經不是待處理，請到後台確認服務有開通）` : ""}`;
   }
 
   /** 寄「更新帳戶資訊」信（同一張訂單只寄一次）。 */
-  async sendProfileEmail(orderId: string): Promise<string> {
+  async sendProfileEmail(orderId: string, by?: string): Promise<string> {
     const { store, service, emailTemplate } = this.deps;
     if (!emailTemplate) return "沒有設定「更新帳戶資訊」信件範本（ORDER_PROFILE_EMAIL_TEMPLATE）。";
     const review = store.getOrderReview(orderId);
@@ -185,6 +191,8 @@ export class OrderReviewRunner {
     await service.sendTemplateEmail(orderId, emailTemplate);
     store.markOrderEmailSent(orderId);
     store.logEvent("order_profile_email_sent", null, { orderId });
+    const sent = store.getOrderReview(orderId);
+    if (sent) await this.deps.notifier.activity(sent, `📧 **已寄出「${emailTemplate}」信**${by ? `（<@${by}>）` : "（AI 自動寄出）"}`).catch(() => undefined);
     return "已寄出「更新帳戶資訊」信。客戶更新資料後，AI 會自動重新審核。";
   }
 }

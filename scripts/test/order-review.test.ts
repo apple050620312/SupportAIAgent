@@ -32,6 +32,7 @@ function provider(ctx: () => OrderReviewContextView, extra: Partial<PendingOrder
 }
 
 const accept: OrderJudge = () => Promise.resolve({ decision: "accept", category: "other", reasons: ["資料正常"] });
+const manualProfile: OrderJudge = () => Promise.resolve({ decision: "manual", category: "profile", reasons: ["姓名不像真名"] });
 
 describe("訂單審核規則（Support Core）", () => {
   it("全部通過且模型同意才建議接受；沒付款先跳過", async () => {
@@ -94,14 +95,16 @@ function runnerHarness(mode: "suggest" | "auto", ctx: { value: OrderReviewContex
   const { orders, calls } = provider(() => ctx.value);
   const posted: { review: OrderReviewRecord; emailButton: boolean; reminder: boolean }[] = [];
   const auto: string[] = [];
+  const activity: string[] = [];
   const notifier: OrderNotifier = {
     postReview: (review, options) => { posted.push({ review, ...options }); return Promise.resolve(); },
     clear: () => Promise.resolve(),
-    autoAccepted: (review) => { auto.push(review.orderId); return Promise.resolve(); }
+    autoAccepted: (review) => { auto.push(review.orderId); return Promise.resolve(); },
+    activity: (_review, header) => { activity.push(header); return Promise.resolve(); }
   };
   const runner = new OrderReviewRunner({ service: new OrderReviewService(orders, judge), store, notifier, log: () => undefined, mode, allowWrites,
     emailTemplate: "【需要動作】更新帳戶資訊", now: () => clock.value });
-  return { clock, store, calls, posted, auto, runner };
+  return { clock, store, calls, posted, auto, activity, runner };
 }
 
 describe("訂單審核巡查", () => {
@@ -167,7 +170,7 @@ describe("訂單審核巡查", () => {
     await h.runner.sweep();
     const failing = new OrderReviewService({ ...provider(() => ctx.value).orders,
       acceptPendingOrder: () => { ctx.value = context({ status: "Active" }); return Promise.reject(Object.assign(new Error("Provider read failed (http)"), { detail: "Module Command Error" })); } }, accept);
-    const runner = new OrderReviewRunner({ service: failing, store: h.store, notifier: { postReview: () => Promise.resolve(), autoAccepted: () => Promise.resolve(), clear: () => Promise.resolve() },
+    const runner = new OrderReviewRunner({ service: failing, store: h.store, notifier: { postReview: () => Promise.resolve(), autoAccepted: () => Promise.resolve(), clear: () => Promise.resolve(), activity: () => Promise.resolve() },
       log: () => undefined, mode: "suggest", allowWrites: true, emailTemplate: null });
     expect(await runner.acceptByStaff("100", "staff")).toContain("Module Command Error");
     expect(h.store.getOrderReview("100")?.outcome).toBe("accepted");
@@ -213,5 +216,15 @@ describe("主控台的 order review 是唯讀的", () => {
     await runConsoleCommand("order review 100", catalog, entry => entries.push(entry), new OrderReviewService(orders, accept));
     expect(entries[0]).toMatchObject({ event: "console_review", verdict: "accept" });
     expect(calls).toEqual({ accept: 0, email: [] });
+  });
+
+  it("客服接受訂單與寄出更新帳戶資訊信都記在操作紀錄；審核卡附上客戶資料", async () => {
+    const ctx = { value: context() };
+    const h = runnerHarness("suggest", ctx, manualProfile);
+    await h.runner.sweep();
+    expect(h.posted[0]!.review.summary.customer).toMatchObject({ name: expect.any(String) as unknown, sameIpOtherClients: 0 });
+    await h.runner.sendProfileEmail("100", "staff1");
+    await h.runner.acceptByStaff("100", "staff1");
+    expect(h.activity).toEqual([expect.stringContaining("已寄出"), expect.stringContaining("客服接受訂單")]);
   });
 });

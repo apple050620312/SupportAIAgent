@@ -120,7 +120,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     const runner = new OrderReviewRunner({ service: orderService, store, notifier: adapter.orderNotifier(), log, mode: orderMode, allowWrites,
       emailTemplate: env.ORDER_PROFILE_EMAIL_TEMPLATE?.trim() || null,
       maxAgeDays: Math.max(1, Number.parseInt(env.ORDER_REVIEW_MAX_AGE_DAYS ?? "14", 10) || 14) });
-    adapter.setOrderActions({ accept: (orderId, staffId) => runner.acceptByStaff(orderId, staffId), sendProfileEmail: orderId => runner.sendProfileEmail(orderId) });
+    adapter.setOrderActions({ accept: (orderId, staffId) => runner.acceptByStaff(orderId, staffId), sendProfileEmail: (orderId, staffId) => runner.sendProfileEmail(orderId, staffId) });
     const orderSweep = (startup = false) => {
       runner.sweep().then(result => { if (startup || result.reviewed || result.outcomes) log({ event: "order_review_sweep", mode: orderMode, startup, ...result }); })
         .catch(error => log({ event: "order_review_sweep_failed", error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) }));

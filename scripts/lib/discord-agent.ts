@@ -32,6 +32,8 @@ export interface DiscordAgentConfig {
   readonly liveCategoryIds: ReadonlySet<string>;
   /** WHMCS 後台服務頁網址，用於辨識開單訊息中的服務。 */
   readonly whmcsServicePage: URL | null;
+  /** 需要人工審核的訂單要提及的身分組（每張訂單一次）。 */
+  readonly orderMentionRoleId?: string;
   /** 免責聲明裡顯示的模型名稱。 */
   readonly modelLabel?: string;
 }
@@ -152,6 +154,11 @@ export class DiscordAgentAdapter {
   /** 訂單審核卡上的按鈕（接受訂單、寄更新帳戶資訊信）由訂單審核巡查處理。 */
   setOrderActions(actions: OrderButtonActions): void { this.#orderActions = actions; }
 
+  /** WHMCS 後台的客戶資料頁面。 */
+  #clientPage(clientId: string): string | null {
+    return this.config.whmcsServicePage && /^\d+$/u.test(clientId) ? new URL(`clientssummary.php?userid=${clientId}`, this.config.whmcsServicePage).href : null;
+  }
+
   /** WHMCS 後台的訂單頁面。 */
   #orderPage(orderId: string): string | null {
     return this.config.whmcsServicePage ? new URL(`orders.php?action=view&id=${encodeURIComponent(orderId)}`, this.config.whmcsServicePage).href : null;
@@ -161,27 +168,48 @@ export class DiscordAgentAdapter {
   orderNotifier(): OrderNotifier {
     const issueLabel: Record<string, string> = { profile: "帳號資料", product: "需要人工開通的產品", payment: "付款或金額", account: "帳戶狀態",
       duplicate: "疑似同一人多個帳號", other: "其他" };
+    // 客戶自己填的欄位：去掉 markdown 與提及符號，避免排版亂掉或夾帶連結、提及。
+    const plain = (value: string | null | undefined, max = 120) => value ? value.replace(/[`*_~|<>@#[\]()\\]/gu, "").replace(/\s+/gu, " ").trim().slice(0, max) : "";
+    const yesNo = (value: boolean | null | undefined, yes: string, no: string) => value === true ? yes : value === false ? no : "未知";
     const describe = (review: OrderReviewRecord) => {
       const page = this.#orderPage(review.orderId);
+      const client = this.#clientPage(review.clientId);
+      const c = review.summary.customer;
+      const customer = c ? [
+        `### 👤 客戶`,
+        `**姓名：**${plain(c.name) || "（未填）"}${c.company ? `（${plain(c.company)}）` : ""}`,
+        `**地址：**${[plain(c.address), plain(c.region), plain(c.country, 10)].filter(Boolean).join("，") || "（未填）"}`,
+        `**帳戶：**#${review.clientId}${client ? `（[客戶資料](<${client}>)）` : ""} ・ ${plain(c.status, 20) || "未知"}${c.createdDate ? ` ・ ${plain(c.createdDate, 20)} 註冊` : ""}`,
+        `-# Email ${yesNo(c.emailVerified, "已驗證", "未驗證")} ・ 電話${c.hasPhone ? "已填" : "未填"} ・ 同 IP 其他帳號 ${c.sameIpOtherClients} 個`
+      ] : [];
       return [
-        `**訂單：**${review.number ? `#${review.number}` : review.orderId}${page ? `（[WHMCS 後台](<${page}>)）` : ""}`,
-        `**項目：**${review.summary.items.join("、") || "（無）"}`,
-        `**金額：**${review.summary.amount ?? "未知"} ・ **付款：**${review.summary.paymentStatus ?? "未知"}`,
-        review.issue ? `**原因類別：**${issueLabel[review.issue] ?? review.issue}` : "",
-        `**理由：**\n${review.reasons.map(reason => `- ${reason}`).join("\n")}`,
+        `### 🧾 訂單 ${review.number ? `#${review.number}` : review.orderId}${page ? ` [WHMCS 後台](<${page}>)` : ""}`,
+        ...review.summary.items.map(item => `- ${plain(item, 200)}`),
+        `**金額：**${review.summary.amount ?? "未知"} ・ **付款：**${review.summary.paymentStatus ?? "未知"}${c?.paymentMethod ? `（${plain(c.paymentMethod, 40)}）` : ""}${c?.promoCode ? ` ・ **優惠碼：**${plain(c.promoCode, 40)}` : ""}`,
+        ...customer,
+        `### ${review.verdict === "accept" ? "✅" : "⚠️"} 審核${review.issue ? `：${issueLabel[review.issue] ?? review.issue}` : ""}`,
+        ...review.reasons.map(reason => `- ${reason}`),
         review.emailSentAt ? `📧 已寄出「更新帳戶資訊」信 <t:${Math.floor(review.emailSentAt / 1000)}:R>` : ""
       ].filter(Boolean).join("\n");
     };
     return {
       postReview: async (review, options) => {
         await this.#dropOrderNotices(review.orderId);
+        // 需要人工審核的訂單提及客服身分組，每張訂單只提及一次（提醒與重審不再提及）。
+        const ref = `order:${review.orderId}`;
+        const ping = review.verdict === "manual" && !!this.config.orderMentionRoleId && !options.reminder
+          && !this.store.eventsFor(ref).some(event => event.type === "order_pinged");
         const suggestAccept = review.verdict === "accept";
         const header = `${options.reminder ? "⏰ " : ""}${suggestAccept ? "🤖 **AI 建議接受這張訂單**" : "🙋 **訂單需要人工審核**"}${options.reminder ? "（還沒有人處理）" : ""}`;
         const buttons = [button(`ag:ord:acc:${review.orderId}`, "接受訂單並開通", suggestAccept ? ButtonStyle.Success : ButtonStyle.Secondary)];
         if (options.emailButton) buttons.push(button(`ag:ord:mail:${review.orderId}`, "寄送更新帳戶資訊信", ButtonStyle.Primary));
         await this.#post("order", { accent: suggestAccept ? ACCENT.learned : ACCENT.approval, header, body: describe(review),
           note: review.mode === "suggest" ? "建議模式：AI 只提供建議，由客服決定。在 WHMCS 後台接受或取消也可以，處理後這則會自動消失。" : "在 WHMCS 後台接受或取消後，這則會自動消失。",
-          rows: [row(...buttons)] }, { kind: "order", refId: review.orderId });
+          rows: [row(...buttons)] }, { kind: "order", refId: review.orderId }, ping ? this.config.orderMentionRoleId : undefined);
+        if (ping) this.store.logEvent("order_pinged", ref, { orderId: review.orderId });
+      },
+      activity: async (review, header, detail) => {
+        await this.#post("actionLog", { accent: header.startsWith("❌") ? ACCENT.handoff : ACCENT.info, header, body: [describe(review), detail ?? ""].filter(Boolean).join("\n") });
       },
       clear: (orderId) => this.#dropOrderNotices(orderId),
       autoAccepted: async (review) => {
@@ -447,12 +475,14 @@ export class DiscordAgentAdapter {
    * 發到管理群的某一類頻道；notice 表示這是有時效的訊息，處理完或過期後由 #sweepNotices 刪除。回傳最後一則訊息 ID。
    * 管理群一律不提及任何人或身分組（擁有者 2026-12-10 指示）。
    */
-  async #post(kind: StaffChannelKind, spec: Parameters<typeof cards>[0], notice?: { kind: StaffNoticeKind; refId: string }): Promise<string> {
+  async #post(kind: StaffChannelKind, spec: Parameters<typeof cards>[0], notice?: { kind: StaffNoticeKind; refId: string }, mentionRole?: string): Promise<string> {
     const channel = await this.#staffChannel(kind);
-    const containers = cards(spec);
+    // 要提及身分組時放在第一張卡的開頭，只通知這個身分組。
+    const containers = cards(mentionRole ? { ...spec, header: `<@&${mentionRole}> ${spec.header ?? ""}` } : spec);
     let last: Message | undefined;
-    for (const container of containers) {
-      last = await channel.send({ components: [container], flags: V2, allowedMentions: noMentions });
+    for (const [index, container] of containers.entries()) {
+      last = await channel.send({ components: [container], flags: V2,
+        allowedMentions: mentionRole && index === 0 ? { parse: [], roles: [mentionRole] } : noMentions });
       if (notice) this.store.addStaffNotice({ messageId: last.id, channelId: channel.id, kind: notice.kind, refId: notice.refId });
     }
     return last!.id;
@@ -543,6 +573,9 @@ export class DiscordAgentAdapter {
           body: reason ? `**目前狀況：**${reason.slice(0, 300)}` : "",
           note: "請到客服單跟進客戶（在客服單發言 AI 會停手，處理完可用 /ai 交還給ai）。客服單有新訊息或結單後，這則提醒會自動消失。" },
         { kind: "follow_up", refId: `${ticket.channelId}:${messageId}` });
+      },
+      ticketForceClosed: async (ticket, reason) => {
+        await this.#post("actionLog", { accent: ACCENT.info, header: `🔒 **AI 已直接關閉客服單**${where(ticket, "")}`, body: `**原因：**${reason}` });
       },
       actionFinished: async (ticket, action, who) => {
         const params = Object.entries(action.params).map(([key, value]) => `${key}: ${String(value).slice(0, 300)}`).join("\n");
@@ -967,7 +1000,7 @@ export class DiscordAgentAdapter {
         // 成功時審核卡會被刪掉，所以只回覆按的人。
         await this.#ephemeral(interaction, await this.#orderActions.accept(orderId, interaction.user.id));
       } else if (what === "mail") {
-        await this.#ephemeral(interaction, await this.#orderActions.sendProfileEmail(orderId));
+        await this.#ephemeral(interaction, await this.#orderActions.sendProfileEmail(orderId, interaction.user.id));
       }
     } catch (error) {
       await this.#ephemeral(interaction, `處理失敗：${error instanceof Error ? error.message.slice(0, 300) : "未知錯誤"}`);

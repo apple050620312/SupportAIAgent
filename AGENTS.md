@@ -70,7 +70,7 @@ Use Node.js 24.16 or newer. Keep secrets out of source, fixtures, logs, and comm
 3. ✅ `pnpm eval:holdout`：以保留測試集評估新代理（2026-12-08 起附客戶圖片，並由模擬器依真人處理推測帳戶工具結果；`--no-account`、`--no-images` 可關閉，模擬模型 `SIMULATOR_MODEL_ID` 預設同評審）（評審模型 `JUDGE_MODEL_ID`，預設 gpt-6.1-sol），分「文件可回答／需要帳戶狀態」。`pnpm ingest:history --transcripts transcripts --holdout-only` 可只建立名單，先取得匯入前的基準分數。
 4. ✅ 2026-12-08 已移除舊草稿路徑（`agent-loop`、`learning`、`ticket-observer`、`discord-shadow`、`draft-verdict`、`discord-management`、舊公開頻道代理、`eval:golden` 與黃金測試集腳本）。
 5. ⏳ 帳務寫入（需擁有者確認 WHMCS API 與權限）。
-6. ⏳ 訂單全自動審核（ADR 0012，2026-12-15 擁有者決定）：AI 巡查 WHMCS 所有待審訂單，硬性規則（已付款、pterodactyl 開通的產品、帳戶不是 Closed、帳號資料完整、同 IP 無其他帳號、金額正常）加審核模型判斷姓名與地址；帳號資料問題寄「【需要動作】更新帳戶資訊」信。panel 目前用 `ORDER_REVIEW_MODE=suggest`（審核卡貼在核准頻道，客服決定），`/ai 客服指標` 看一致率後由擁有者決定何時切 `auto`。WHMCS 只能在 panel 測：主控台輸入 `order pending`、`order review <訂單ID>`（唯讀）。
+6. ⏳ 訂單全自動審核（ADR 0012，2026-12-15 擁有者決定）：AI 巡查 WHMCS 所有待審訂單，硬性規則（已付款、pterodactyl 開通的產品、帳戶不是 Closed、帳號資料完整、同 IP 無其他帳號、金額正常）加審核模型判斷姓名與地址；帳號資料問題寄「【需要動作】更新帳戶資訊」信。2026-12-16 擁有者決定 panel 改用 `ORDER_REVIEW_MODE=auto`：通過的訂單 AI 直接接受並記在操作紀錄頻道，需要人工審核的貼在訂單審核頻道並提及 `ORDER_REVIEW_MENTION_ROLE_ID` 身分組一次；審核卡附客戶姓名、地址、帳戶狀態與付款方式。客服接受訂單、寄出更新帳戶資訊信、自動接受失敗、AI 直接關閉客服單也都記在操作紀錄。WHMCS 只能在 panel 測：主控台輸入 `order pending`、`order review <訂單ID>`（唯讀）。
 
 ### 驗證
 
