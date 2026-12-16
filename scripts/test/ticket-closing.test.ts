@@ -321,6 +321,36 @@ describe("結單缺口（2026-12-15）", () => {
     expect(h.requests).toEqual(["未收到資料"]);
   });
 
+  it("超過 48 小時判斷「先不要關」時，之後每天再判斷一次，不會永遠卡住", async () => {
+    const stages: number[] = [];
+    const h = harness({ judge: (_t, _m, _s, context) => { stages.push(Math.round(context!.idleHours)); return Promise.resolve({ close: stages.length >= 3, reason: "超過兩天沒有收到回覆" }); } });
+    await h.say("開不起來");
+    h.clock.value += 49 * HOUR;
+    await h.coordinator.sweepClosable(h.clock.value);
+    await h.coordinator.sweepClosable(h.clock.value + HOUR);
+    expect(stages).toHaveLength(1);
+    expect(h.requests).toEqual([]);
+    h.clock.value += 24 * HOUR;
+    await h.coordinator.sweepClosable(h.clock.value);
+    expect(stages).toHaveLength(2);
+    h.clock.value += 24 * HOUR;
+    await h.coordinator.sweepClosable(h.clock.value);
+    expect(h.requests).toEqual(["超過兩天沒有收到回覆"]);
+    expect(h.store.eventsFor("c1").filter(event => event.type === "close_judged").map(event => event.data?.stage)).toEqual(["silent", "silent+1", "silent+2"]);
+  });
+
+  it("跟進提問已經有客服回答、AI 也轉達後，就算判斷仍說公司欠答覆也不再問真人", async () => {
+    const h = harness({ judge: () => Promise.resolve({ close: false, reason: "仍在確認面板問題", followUp: true }) });
+    await h.say("面板 500");
+    const relay = h.store.createRelay("c1", "跟進：之前答應客戶會再回覆，但已經 24 小時沒有進度。", "");
+    h.store.answerRelay(relay.id, "再嘗試一次", "staff");
+    h.clock.value += 25 * HOUR;
+    await h.coordinator.sweepClosable(h.clock.value);
+    await h.coordinator.sweepClosable(h.clock.value + HOUR);
+    expect(h.asked).toEqual([]);
+    expect(h.store.openRelays("c1")).toHaveLength(0);
+  });
+
   it("答應會再回覆卻閒置超過 24 小時：AI 接回並問真人一次（真人接手的也一樣）", async () => {
     const h = harness({ judge: () => Promise.resolve({ close: false, reason: "等上游回覆維護狀態", followUp: true }) });
     await h.say("VPS 什麼時候好？");

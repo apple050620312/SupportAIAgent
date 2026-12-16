@@ -144,7 +144,7 @@ const SILENT_MS = 48 * 60 * 60_000;
 const FOLLOW_UP_MS = 24 * 60 * 60_000;
 const CLOSABLE_STATES = new Set(["AI_ACTIVE", "HUMAN"]);
 /** 結單判斷規則的版本：規則改了就換號碼，讓已判斷過的客服單用新規則重判一次。 */
-const CLOSE_JUDGE_VERSION = 2;
+const CLOSE_JUDGE_VERSION = 3;
 
 /**
  * 客戶實際看得到的最後一則訊息。正式模式下，測試模式時只貼在預覽討論串的 AI 回覆（delivered=false）客戶沒看到，不算已回覆；
@@ -495,12 +495,17 @@ export class TicketCoordinator {
     const judged = events.filter(event => event.type === "close_judged" && event.data?.messageId === last.id && event.data?.v === CLOSE_JUDGE_VERSION);
     // 舊版只貼提醒卡（沒有 relay 標記）的也改成問真人。
     const followedUp = events.some(event => event.type === "follow_up_reminded" && event.data?.messageId === last.id && event.data?.relay === true);
-    if (idle >= FOLLOW_UP_MS && judged.some(event => event.data?.followUp === true) && !followedUp) {
+    // 客戶最後一則訊息之後，跟進提問已經有客服回答過、AI 也轉達了：接下來是等客戶，不再問真人（避免一直跟進）。
+    const lastCustomerAt = transcript.filter(message => message.role === "customer").at(-1)?.createdAt ?? 0;
+    const followUpAnswered = store.answeredRelays(channelId).some(relay => relay.question.startsWith("跟進：") && (relay.answeredAt ?? 0) >= lastCustomerAt);
+    if (idle >= FOLLOW_UP_MS && judged.some(event => event.data?.followUp === true) && !followedUp && !followUpAnswered) {
       await this.#followUp(ticket, Math.round(idle / 3_600_000), typeof judged.at(-1)?.data?.reason === "string" ? judged.at(-1)!.data!.reason as string : "", last.id);
       return;
     }
-    // 同一則最後訊息判斷兩次：閒置剛滿時，以及客戶超過 48 小時沒回應時（判斷結果記在事件，重新啟動後不重判）。
-    const stage = idle >= SILENT_MS ? "silent" : "idle";
+    // 同一則最後訊息：閒置剛滿時判斷一次；客戶超過 48 小時沒回應時再判斷，之後每天再判斷一次，
+    // 避免一次「先不要關」就永遠卡住（判斷結果記在事件，重新啟動後不重判）。
+    const silentDays = Math.floor((idle - SILENT_MS) / (24 * 60 * 60_000));
+    const stage = idle < SILENT_MS ? "idle" : silentDays === 0 ? "silent" : `silent+${silentDays}`;
     if (judged.some(event => event.data?.stage === stage)) return;
     const idleHours = idle / 3_600_000;
     const staffAnswers = store.answeredRelays(channelId).map(relay => ({ question: relay.question, answer: relay.answer ?? "", at: relay.answeredAt ?? relay.createdAt }));
@@ -515,7 +520,7 @@ export class TicketCoordinator {
       await this.#requestClose(ticket, verdict.reason);
       return;
     }
-    if (verdict.followUp && idle >= FOLLOW_UP_MS && !followedUp) await this.#followUp(ticket, Math.round(idleHours), verdict.reason, last.id);
+    if (verdict.followUp && idle >= FOLLOW_UP_MS && !followedUp && !followUpAnswered) await this.#followUp(ticket, Math.round(idleHours), verdict.reason, last.id);
   }
 
   /**
