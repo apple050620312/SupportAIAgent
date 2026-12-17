@@ -333,6 +333,18 @@ export async function installStatus(http: PanelHttp, server: GameServer, uuid: s
   };
 }
 
+/**
+ * 等安裝跑完並收下完整的安裝腳本輸出（系統背景追蹤重新安裝用，代理不能直接呼叫）：
+ * 安裝中就一直連著主控台收「install output」直到安裝結束或逾時，再回傳最新的安裝狀態與輸出。
+ */
+export async function installWatch(http: PanelHttp, server: GameServer, uuid: string, timeoutMs = 9 * 60_000): Promise<unknown> {
+  const before = await applicationServer(http, server, uuid);
+  const lines = before.status === "installing"
+    ? await consoleSession(http, uuid, { untilInstalled: true, timeoutMs }).then(session => session.lines, () => [] as string[]) : [];
+  const status = record(await installStatus(http, server, uuid));
+  return { ...status, ...(lines.length ? { installOutput: lines } : {}) };
+}
+
 /** 不開放代理切換的 Nest（內部工具類，例如 VPS、管理用機器人）。 */
 const HIDDEN_NESTS = new Set(["Other"]);
 const EGG_CACHE_MS = 10 * 60_000;
@@ -475,7 +487,8 @@ export async function eggOverview(http: PanelHttp, server: GameServer, uuid: str
  * 主控台：連上 Wings 的 websocket。沒有 power 時只讀取最近的主控台輸出；
  * 有 power 時送出電源指令並看到伺服器進入 running、停下來或逾時為止（沿用 PteroAI 的確認方式）。
  */
-export async function consoleSession(http: PanelHttp, uuid: string, options: { power?: "start" | "restart"; command?: string; timeoutMs?: number }):
+export async function consoleSession(http: PanelHttp, uuid: string, options: { power?: "start" | "restart"; command?: string; timeoutMs?: number;
+  /** 一直收到安裝結束（install completed）或逾時，不因為暫時沒有輸出就結束；用來收完整的安裝腳本輸出。 */ untilInstalled?: boolean }):
 Promise<{ state: string; lines: string[] }> {
   const credentials = record(record(await panelRequest(http, "GET", `api/client/servers/${uuid}/websocket`)).data);
   const socket = credentials.socket;
@@ -496,10 +509,10 @@ Promise<{ state: string; lines: string[] }> {
       clearTimeout(overall); clearTimeout(idle);
       try { ws.close(); } catch { /* 已關閉 */ }
       if (error) reject(error);
-      else resolve({ state, lines: recentRedactedLogLines(output).slice(watch ? -60 : -100) });
+      else resolve({ state, lines: recentRedactedLogLines(output).slice(options.untilInstalled ? -150 : watch ? -60 : -100) });
     };
     const overall = setTimeout(() => finish(), timeoutMs);
-    const quiet = () => { clearTimeout(idle); idle = setTimeout(() => finish(), watch ? 30_000 : 2_500); };
+    const quiet = () => { if (options.untilInstalled) return; clearTimeout(idle); idle = setTimeout(() => finish(), watch ? 30_000 : 2_500); };
     ws.onopen = () => ws.send(JSON.stringify({ event: "auth", args: [token] }));
     ws.onerror = () => finish(new ProviderReadError("transport"));
     ws.onclose = () => finish();
@@ -523,6 +536,13 @@ Promise<{ state: string; lines: string[] }> {
           return;
         case "jwt error":
           finish(new ProviderReadError("http", 403));
+          return;
+        case "token expiring":
+          // 長時間連線（等安裝完成）時，面板的連線權杖約 10 分鐘就過期：換新的權杖繼續收。
+          void panelRequest(http, "GET", `api/client/servers/${uuid}/websocket`).then(fresh => {
+            const renewed = record(record(fresh).data).token;
+            if (typeof renewed === "string") ws.send(JSON.stringify({ event: "auth", args: [renewed] }));
+          }, () => undefined);
           return;
         case "status":
           state = args[0] ?? state;

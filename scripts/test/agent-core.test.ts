@@ -120,6 +120,7 @@ describe("SupportAgent", () => {
 });
 
 function harness(options: { mode?: "test" | "live"; permission?: PermissionMode | null; reviewer?: ActionReviewer;
+  toolOverrides?: Partial<CustomerTools>; installPollMs?: number;
   steps: Step[] | ((index: number, signal?: AbortSignal) => Step | Promise<Step>) }) {
   const store = new AgentStore(":memory:");
   const steps = options.steps;
@@ -163,7 +164,8 @@ function harness(options: { mode?: "test" | "live"; permission?: PermissionMode 
   const coordinator = new TicketCoordinator({
     store, agent: new SupportAgent({ model: mock }), knowledge: noKnowledge, delivery, staff, learner, quietMs: 0,
     executor: { execute: (_ticket, action) => { executed.push(action.kind); return Promise.resolve("伺服器已重新啟動，狀態 running"); } },
-    tools: () => Promise.resolve({ tools: fakeTools() }),
+    tools: () => Promise.resolve({ tools: fakeTools(options.toolOverrides) }),
+    ...(options.installPollMs !== undefined ? { installPollMs: options.installPollMs } : {}),
     validateAction: (kind, params) => kind === "write_file" && !params.path ? "缺少 path" : null,
     ...(options.reviewer ? { reviewer: options.reviewer } : {})
   });
@@ -566,6 +568,29 @@ describe("TicketCoordinator", () => {
     expect(h.sent.at(-1)).toContain("唯讀");
   });
 
+  it("重新安裝後追蹤安裝進度，裝好時通知 AI 接著處理（客服單 8266，2026-12-17）", async () => {
+    const statuses = ["installing", "installing", "ready"];
+    const h = harness({ mode: "live", permission: "auto", installPollMs: 5,
+      reviewer: { review: () => Promise.resolve({ approve: true, reason: "客戶已同意" }) },
+      toolOverrides: { queryServer: topic => Promise.resolve(topic === "install_watch"
+        ? { status: statuses.shift() ?? "ready", installOutput: ["Downloading forge-1.20.1-47.4.0-installer.jar"] } : []) },
+      steps: [
+        call("request_server_action", { action: "reinstall", reason: "安裝 Forge 核心", customer_notice: "我幫你重新安裝。" }),
+        call("reply_to_customer", { message: "正在重新安裝，裝好後我會接著處理。" }),
+        call("reply_to_customer", { message: "安裝完成，接著幫你啟動伺服器。" })
+      ] });
+    h.say("請直接幫我安裝");
+    await h.coordinator.idle();
+    expect(h.executed).toEqual(["reinstall"]);
+    expect(promptOf(h.mock, 1)).toContain("系統會自動追蹤安裝進度");
+    for (let i = 0; i < 40 && h.sent.length < 3; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    await h.coordinator.idle();
+    expect(h.sent).toEqual(["我幫你重新安裝。", "正在重新安裝，裝好後我會接著處理。", "安裝完成，接著幫你啟動伺服器。"]);
+    expect(promptOf(h.mock, 2)).toContain("已經安裝完成");
+    expect(promptOf(h.mock, 2)).toContain("forge-1.20.1-47.4.0-installer.jar");
+    h.coordinator.dispose();
+  });
+
   it("交給 AI 審核模式：核准就直接執行，拒絕就把原因交給代理", async () => {
     const verdicts = [{ approve: true, reason: "符合需求" }, { approve: false, reason: "應先備份" }];
     const reviewer: ActionReviewer = { review: () => Promise.resolve(verdicts.shift()!) };
@@ -726,7 +751,7 @@ describe("開單問候（程式只叫 AI 查資料並打招呼）", () => {
     const h = greetingSetup("live");
     h.open(true);
     await h.coordinator.idle();
-    expect(h.sent).toEqual(["嗨～我來看看！"]);
+    expect(h.sent).toEqual(["<@cust> 嗨～我來看看！"]);
     const prompt = promptOf(h.mock, 0);
     expect(prompt).toContain("剛開了這張客服單");
     expect(prompt).toContain("直接在這裡打字");

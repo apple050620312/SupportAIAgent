@@ -105,7 +105,7 @@ export const MUTATION_OPERATIONS = ["power", "write_file", "move_file", "update_
 /** 伺服器的唯讀查詢（客戶在面板上看得到的資料）。 */
 export const ServerQuerySchema = Type.Union([
   Type.Object({ topic: Type.Union([Type.Literal("details"), Type.Literal("backups"), Type.Literal("databases"), Type.Literal("schedules"),
-    Type.Literal("allocations"), Type.Literal("subusers"), Type.Literal("activity"), Type.Literal("console"), Type.Literal("eggs"), Type.Literal("install_status"), Type.Literal("panel_config")]) }, { additionalProperties: false }),
+    Type.Literal("allocations"), Type.Literal("subusers"), Type.Literal("activity"), Type.Literal("console"), Type.Literal("eggs"), Type.Literal("install_status"), Type.Literal("install_watch"), Type.Literal("panel_config")]) }, { additionalProperties: false }),
   Type.Object({ topic: Type.Literal("schedule"), schedule: numericId }, { additionalProperties: false }),
   Type.Object({ topic: Type.Literal("file_download_link"), path: filePath }, { additionalProperties: false }),
   Type.Object({ topic: Type.Literal("backup_download_link"), backup: uuid }, { additionalProperties: false })
@@ -134,7 +134,10 @@ export const FileContentsResponseSchema = Type.Object({ path: filePath, content:
 export type FileListResponse = Static<typeof FileListResponseSchema>;
 export type FileContentsResponse = Static<typeof FileContentsResponseSchema>;
 export const StartupVariableSchema = Type.Object({
-  key: Type.String({ minLength: 1, maxLength: 128 }), value: Type.String({ maxLength: 4096 }), editable: Type.Boolean()
+  key: Type.String({ minLength: 1, maxLength: 128 }), value: Type.String({ maxLength: 4096 }), editable: Type.Boolean(),
+  // Egg 定義的名稱、說明、預設值與驗證規則：讓 AI 照正確格式填值（例如 Forge 版本要寫 1.20.1-47.4.0）。
+  name: Type.Optional(Type.String({ maxLength: 191 })), description: Type.Optional(Type.String({ maxLength: 1024 })),
+  defaultValue: Type.Optional(Type.String({ maxLength: 512 })), rules: Type.Optional(Type.String({ maxLength: 300 }))
 }, { additionalProperties: false });
 export const StartupConfigResponseSchema = Type.Object({
   startupCommand: Type.String({ maxLength: 4096 }), dockerImages: Type.Array(Type.String({ maxLength: 512 }), { maxItems: 32 }),

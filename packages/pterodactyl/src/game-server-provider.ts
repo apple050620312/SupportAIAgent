@@ -6,7 +6,7 @@ import {
 } from "@support-ai-agent/contracts";
 import { count, httpsInstallationBase, positiveId, ProviderReadError, readJson, record, safeLabel } from "@support-ai-agent/provider-http";
 import { recentRedactedLogLines } from "./server-log-lines.js";
-import { consoleSession, eggOverview, executeExtended, installStatus, panelConfig, queryServer, type PanelHttp } from "./server-control.js";
+import { consoleSession, eggOverview, executeExtended, installStatus, installWatch, panelConfig, queryServer, type PanelHttp } from "./server-control.js";
 
 export interface ReadOnlyPterodactylConfig {
   readonly baseUrl: string;
@@ -177,7 +177,12 @@ export class PterodactylGameServerProvider {
       const item = record(record(entry).attributes);
       if (typeof item.env_variable !== "string" || typeof item.server_value !== "string" ||
           typeof item.is_editable !== "boolean") throw new ProviderReadError("response");
-      return { key: item.env_variable, value: item.server_value, editable: item.is_editable };
+      const optional = (raw: unknown, max: number) => typeof raw === "string" && raw.trim() ? { value: raw.trim().slice(0, max) } : null;
+      const name = optional(item.name, 191), description = optional(item.description, 1024);
+      const defaultValue = optional(item.default_value, 512), rules = optional(item.rules, 300);
+      return { key: item.env_variable, value: item.server_value, editable: item.is_editable,
+        ...(name ? { name: name.value } : {}), ...(description ? { description: description.value } : {}),
+        ...(defaultValue ? { defaultValue: defaultValue.value } : {}), ...(rules ? { rules: rules.value } : {}) };
     });
     return { startupCommand, dockerImages, variables };
   }
@@ -188,6 +193,7 @@ export class PterodactylGameServerProvider {
     if (!Value.Check(ServerQuerySchema, query)) throw new ProviderReadError("policy");
     if (query.topic === "eggs") return eggOverview(this.#http(), server, this.uuid(server));
     if (query.topic === "install_status") return installStatus(this.#http(), server, this.uuid(server));
+    if (query.topic === "install_watch") return installWatch(this.#http(), server, this.uuid(server));
     if (query.topic === "panel_config") return panelConfig(this.#http(), server, this.uuid(server));
     return queryServer(this.#http(), this.uuid(server), query);
   }

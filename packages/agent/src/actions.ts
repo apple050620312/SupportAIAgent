@@ -28,7 +28,7 @@ export const ACTIONS = {
   decompress_file: { label: "解壓縮檔案", params: "root、file（壓縮檔名稱）" },
   chmod_file: { label: "修改檔案權限", params: "root、file、mode（例如 755）" },
   pull_file: { label: "從網址下載檔案到伺服器", params: "url（https）、directory（/ 開頭）、filename（選填）" },
-  update_startup_variable: { label: "修改啟動參數", params: "key（環境變數名稱，取自 get_startup_config）、value" },
+  update_startup_variable: { label: "修改啟動參數", params: "key（環境變數名稱，取自 get_startup_config）、value（照這個變數的說明、規則與目前值或預設值的格式填，例如 Forge 版本要寫成「Minecraft版本-Forge版本」如 1.20.1-47.4.0，不是只寫 47.4.0）" },
   update_docker_image: { label: "更換 Docker 映像（例如切換 Java 版本）", params: "image（必須是 get_startup_config 列出的映像之一）" },
   reinstall: { label: "重新執行安裝腳本", params: "", destructive: true },
   rename_server: { label: "修改伺服器名稱", params: "name" },
@@ -55,7 +55,7 @@ export const ACTIONS = {
   delete_subuser: { label: "移除子使用者", params: "user（子使用者 uuid）" },
   change_egg: { label: "切換 Egg（遊戲類型或伺服器核心）", params: "egg（Egg id，用 server_info 的 eggs 查）、image（選填，Docker 映像）", destructive: true },
   update_startup_command: { label: "修改啟動指令（管理員層級）", params: "startup（完整啟動指令，可用 {{變數}}；先用 server_info 的 panel_config 看目前的指令與 Egg 預設）", destructive: true },
-  set_startup_environment: { label: "設定啟動變數（管理員層級，含客戶不能改的變數）", params: "key（變數名稱，例如 SERVER_JARFILE）、value" },
+  set_startup_environment: { label: "設定啟動變數（管理員層級，含客戶不能改的變數）", params: "key（變數名稱，例如 SERVER_JARFILE）、value（照這個變數的說明、規則與目前值或預設值的格式填，例如 Forge 版本要寫成 1.20.1-47.4.0）" },
   set_skip_install_scripts: { label: "設定是否跳過安裝腳本", params: "skipScripts（true／false）" },
   accept_order: { label: "審核（接受）訂單並開通", params: "orderId（訂單 ID，取自 account_info 的 orders）", staff: true }
 } as const satisfies Record<string, ActionSpec>;

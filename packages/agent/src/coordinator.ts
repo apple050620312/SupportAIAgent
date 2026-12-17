@@ -124,6 +124,8 @@ export interface CoordinatorDependencies {
   readonly humanIdleMs?: number;
   /** 真人客服在客服單打字或發言後，AI 暫停回覆的時間（預設 5 分鐘）。 */
   readonly staffQuietMs?: number;
+  /** 重新安裝後多久查一次安裝進度（預設 30 秒；測試可調短）。 */
+  readonly installPollMs?: number;
   /** 結單時間（毫秒）：最後 AI 回覆後閒置多久才判斷、請求關閉後多久提醒一次、多久沒回應直接關閉。 */
   readonly closeTiming?: { readonly idleMs?: number; readonly remindMs?: number; readonly closeAfterMs?: number };
   /** 把圖片寫成文字說明（看圖模型）；未提供時圖片只標示存在。 */
@@ -167,6 +169,16 @@ const CLOSE_JUDGE_VERSION = 4;
  * 客戶實際看得到的最後一則訊息。正式模式下，測試模式時只貼在預覽討論串的 AI 回覆（delivered=false）客戶沒看到，不算已回覆；
  * 測試模式維持原樣（預覽就是那一輪的回覆）。
  */
+/** 客服在回答或轉達裡要求提及客戶（例如「提及客戶」「@客戶」「tag 客戶」）。 */
+const MENTION_CUSTOMER_REQUEST = /(提及|標記|標註|tag|@|＠|叫|通知|cue)\s*(一下\s*)?(客戶|客人|對方|他|她|用戶|開單的人)/iu;
+
+/** 保險：客服要求提及客戶，AI 的回覆卻沒寫客戶的 <@ID> 時，由程式補在開頭（客服單 8266，2026-12-17）。 */
+export function withRequestedMention(decision: AgentDecision, staffText: string | undefined, customerId: string): AgentDecision {
+  if (decision.type !== "reply" || !staffText || !MENTION_CUSTOMER_REQUEST.test(staffText)) return decision;
+  if (/^NO_REPLY\b/u.test(decision.text.trim()) || new RegExp(`<@!?${customerId}>`, "u").test(decision.text)) return decision;
+  return { ...decision, text: `<@${customerId}> ${decision.text}` };
+}
+
 /** 客戶最近的一則訊息（被刪掉的不在逐字稿裡）。 */
 function lastCustomerMessage(transcript: readonly TranscriptMessage[]): TranscriptMessage | undefined {
   return transcript.findLast(message => message.role === "customer");
@@ -189,6 +201,11 @@ const CUSTOMER_TYPING_MAX_WAIT_MS = 2 * 60_000;
 const FIRST_REPLY_NOTE = "這張客服單交給你處理，但你還沒有實際回覆過客戶（之前可能是真人客服在處理）。讀完整段對話後接續目前的狀況回覆客戶：問題還沒解決就依真人客服說過的內容繼續協助或追問需要的資料，不要推翻真人的說法、也不要重複他們已經說過的話；看起來已經解決就簡短確認客戶是否還需要協助，確認已解決時 resolved 設為 true。需要真人確認的事用 ask_staff。";
 
 /** 客服單協調器：狀態機、合併訊息、執行代理並套用它的決定。與 Discord 無關，可離線測試。 */
+/** 會在背景跑安裝腳本、要等一段時間才完成的操作。 */
+const INSTALL_ACTIONS = new Set(["reinstall", "fix_stuck_install"]);
+/** 安裝進度最多追蹤多久。 */
+const INSTALL_WATCH_MS = 30 * 60_000;
+
 /** 客戶連續打斷 AI 的上限：超過後這輪做完才看新訊息，避免客戶一直補充時 AI 永遠回不了。 */
 const MAX_INTERRUPTS = 3;
 
@@ -245,6 +262,50 @@ export class TicketCoordinator {
     this.#disposed = true;
     for (const timer of this.#timers.values()) clearTimeout(timer);
     this.#timers.clear();
+    for (const timer of this.#installWatches.values()) clearTimeout(timer);
+    this.#installWatches.clear();
+  }
+
+  readonly #installWatches = new Map<string, ReturnType<typeof setTimeout>>();
+
+  /**
+   * 重新安裝要幾分鐘到十幾分鐘：操作送出後定期查安裝進度，裝好或失敗時交給 AI 接著處理（客服單 8266，2026-12-17）。
+   * 最多追 INSTALL_WATCH_MS；超過也通知 AI，由它向客戶說明。只追蹤記憶體，重新啟動後就不再追（AI 下次回覆時可以自己查）。
+   */
+  #watchInstall(channelId: string, serviceRef: string | null, label: string): void {
+    clearTimeout(this.#installWatches.get(channelId));
+    const startedAt = Date.now();
+    const every = this.deps.installPollMs ?? 30_000;
+    // 每次查詢會一直連著主控台收安裝腳本的輸出，直到安裝結束（最多約 9 分鐘）；多次查詢的輸出接起來交給 AI。
+    let output: string[] = [];
+    const check = async (): Promise<void> => {
+      this.#installWatches.delete(channelId);
+      if (this.#disposed) return;
+      const ticket = this.deps.store.getTicket(channelId);
+      if (!ticket || !ACTIVE_STATES.has(ticket.state)) return;
+      let status: Record<string, unknown> | null = null;
+      try {
+        const account = await this.deps.tools(ticket);
+        const value = await account.tools?.queryServer("install_watch", {}, serviceRef ?? undefined);
+        status = value && typeof value === "object" ? value as Record<string, unknown> : null;
+        const lines = Array.isArray(status?.installOutput) ? status.installOutput.filter((line): line is string => typeof line === "string") : [];
+        if (lines.length) output = [...output, ...lines].slice(-150);
+      } catch { /* 安裝中面板常暫時拒絕查詢，下次再查 */ }
+      const timedOut = Date.now() - startedAt >= INSTALL_WATCH_MS;
+      if ((!status || status.status === "installing") && !timedOut) {
+        this.#installWatches.set(channelId, setTimeout(() => void check(), every));
+        return;
+      }
+      const done = status?.status === "ready";
+      this.#log({ event: "install_watch_done", channelId, status: status?.status ?? "unknown", timedOut: timedOut && !done });
+      const summary = status ? JSON.stringify({ ...status, installOutput: undefined }).slice(0, 1_000) : "無法讀取安裝狀態";
+      const detail = `${summary}${output.length ? `\n安裝腳本輸出（最後 ${output.length} 行）：\n${output.join("\n").slice(-8_000)}` : "\n（沒有收到安裝腳本輸出）"}`;
+      const note = done ? `「${label}」已經安裝完成。安裝狀態：${detail}\n先看安裝腳本輸出有沒有錯誤（安裝腳本出錯時面板仍可能顯示完成），再檢查結果（例如啟動伺服器、看主控台或日誌確認能正常運作），繼續原本要幫客戶完成的事；確認之前不要說已經修好。`
+        : timedOut ? `「${label}」送出後超過 ${Math.round(INSTALL_WATCH_MS / 60_000)} 分鐘仍未完成。目前狀態：${detail}\n向客戶說明目前狀況並決定下一步（可以再用 server_info 的 install_status 查）。`
+        : `「${label}」安裝失敗。安裝狀態：${detail}\n從安裝腳本輸出找出出錯的步驟與原因（例如版本格式不對、下載失敗），能修的就修正設定後再請求重新安裝，並向客戶說明；不要不改任何東西就原樣重試。`;
+      await this.#enqueue(channelId, async () => { await this.#runTurn(channelId, { systemNote: note }); });
+    };
+    this.#installWatches.set(channelId, setTimeout(() => void check(), every));
   }
 
   /** 納入客服單。greet 只用於剛開的新單（重啟補登的舊單不問候）。 */
@@ -663,7 +724,7 @@ export class TicketCoordinator {
           const fresh = this.deps.store.getTicket(relay.channelId);
           if (fresh?.state === "WAITING_STAFF" && this.deps.store.getRelay(relay.id)?.status === "open") {
             const text = await this.#writeNotice(fresh, `${serviceHoursLine(new Date())}。目前不是服務時間的話，要讓客戶知道同事會在服務時間內回覆。\n客戶的問題已經轉給同事確認一段時間（約 ${waited} 分鐘）還沒有結果。寫一則訊息讓客戶知道還在確認中、有結果會在這裡回覆，可以簡短帶到正在確認的事（不要說內部細節）。正在確認的事：${relay.question.replace(/\s+/gu, " ").slice(0, 300)}`, WAITING_NOTICE);
-            await this.#deliver(fresh, "notice", text, "提問等待較久，自動告知客戶仍在確認");
+            await this.#deliver(fresh, "notice", text, "提問等待較久，自動告知客戶仍在確認", undefined, "latest");
           }
         });
       }
@@ -734,8 +795,13 @@ export class TicketCoordinator {
     await board.then(progress => progress?.(finished?.status === "failed" ? "failed" : "ok")).catch(() => undefined);
     if (finished) await this.deps.staff.actionFinished?.(ticket, finished, who).catch(() => undefined);
     this.#releaseApproval(ticket);
+    // 重新安裝這類要跑一段時間的操作：先告訴客戶正在安裝，裝好後系統會再通知 AI 接著處理。
+    const installing = finished?.status === "executed" && INSTALL_ACTIONS.has(current.kind);
     await this.#runTurn(ticket.channelId, { depth: depth + 1,
-      systemNote: `${result}\n修改後要確認結果（例如查看主控台或日誌確認伺服器能正常啟動），確認之前不要說已經修好。` });
+      systemNote: installing
+        ? `${result}\n安裝通常要幾分鐘到十幾分鐘。系統會自動追蹤安裝進度，裝好或失敗時會再通知你，到時再檢查結果並繼續；現在先告訴客戶正在安裝、完成後你會接著處理，不要說已經完成，也不要現在就去查狀態或啟動伺服器。`
+        : `${result}\n修改後要確認結果（例如查看主控台或日誌確認伺服器能正常啟動），確認之前不要說已經修好。` });
+    if (installing) this.#watchInstall(ticket.channelId, current.serviceRef, label);
     return { ok: true, message: "已確認，正在處理。" };
   }
 
@@ -1114,7 +1180,7 @@ export class TicketCoordinator {
       decision: result.decision.type, tools: result.toolCalls.map(call => `${call.name}${call.ok ? "" : "!"}`),
       knowledge: result.passages.map(passage => passage.ref), rewrites: result.rewrites, ms: Date.now() - startedAt
     });
-    return this.#apply(current, result.decision, depth);
+    return this.#apply(current, withRequestedMention(result.decision, extra.staffAnswer?.answer, current.customerId), depth);
   }
 
   async #deliver(ticket: TicketRecord, kind: "reply" | "notice" | "action", text: string, note?: string, createdAt?: number,
@@ -1124,6 +1190,8 @@ export class TicketCoordinator {
     // 最後一則不是客戶說的也一樣（例如 AI 執行完操作後接著說明、客服用「請ai轉達」），客戶都會收到通知。
     const latest = replyTarget === "latest" ? lastCustomerMessage(this.deps.store.transcript(ticket.channelId, 200)) : undefined;
     const reply = replyTarget === "latest" ? (latest ? { replyTo: latest.id, ping: true } : undefined) : replyTarget;
+    // 客戶還沒說過話（例如開單問候）：沒有訊息可以回覆，改在開頭提及客戶，讓他一樣收到通知。
+    if (replyTarget === "latest" && !latest && ticket.mode === "live" && !new RegExp(`<@!?${ticket.customerId}>`, "u").test(text)) text = `<@${ticket.customerId}> ${text}`;
     const delivered = ticket.mode === "live";
     const offered = suggestions?.length ? suggestions : undefined;
     // 測試模式把建議追問寫在預覽的備註裡，給客服看 AI 會附哪些按鈕。

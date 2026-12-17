@@ -2,7 +2,7 @@ export * from "./types.js";
 export { SupportAgent, ToolFailure, isSingleEmoji, separateUrls, type AgentOptions, type GroundingChecker } from "./agent.js";
 export { SYSTEM_PROMPT, buildTurnPrompt, renderTranscript } from "./prompt.js";
 export { CombinedRetriever, LearnedKnowledgeRetriever, cosine, knowledgeText, lexicalScore, scopeOf, tokenize, type Embedder } from "./retrieval.js";
-export { TicketCoordinator, isAcknowledgement, permissionLabel, reminderDueMinutes, replySources, type ActionActor, type ActionExecutor, type CoordinatorDependencies, type Learner, type StaffChannel, type TicketDelivery } from "./coordinator.js";
+export { TicketCoordinator, isAcknowledgement, withRequestedMention, permissionLabel, reminderDueMinutes, replySources, type ActionActor, type ActionExecutor, type CoordinatorDependencies, type Learner, type StaffChannel, type TicketDelivery } from "./coordinator.js";
 export { KnowledgeLearner, scrubPersonalData, scrubSecrets, type KnowledgeLearnerOptions } from "./learning.js";
 export { createGroundingChecker } from "./grounding.js";
 export { createCloseJudge, type CloseJudge, type CloseVerdict } from "./closing.js";

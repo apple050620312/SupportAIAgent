@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { TicketCoordinator, type AgentDecision, type CloseJudge, type NoticeWriter, type StaffChannel, type TicketDelivery } from "@support-ai-agent/agent";
+import { TicketCoordinator, withRequestedMention, type AgentDecision, type CloseJudge, type NoticeWriter, type StaffChannel, type TicketDelivery } from "@support-ai-agent/agent";
 import { AgentStore } from "@support-ai-agent/store";
 
 const DAY = 24 * 60 * 60_000;
@@ -208,11 +208,11 @@ describe("減少多餘的回覆", () => {
     const h = harness({ decisions: [{ type: "reply", text: "收到授權，開始檢查。", resolved: false }, { type: "reply", text: "不該出現", resolved: false }] });
     expect((await h.coordinator.setPermission("c1", "ask", { kind: "customer", id: "cust" })).ok).toBe(true);
     await h.coordinator.idle();
-    expect(h.sent).toEqual(["收到授權，開始檢查。"]);
+    expect(h.sent).toEqual(["<@cust> 收到授權，開始檢查。"]);
     expect((await h.coordinator.setPermission("c1", "ask", { kind: "customer", id: "cust" })).message).toContain("目前已是");
     await h.coordinator.setPermission("c1", "auto", { kind: "customer", id: "cust" });
     await h.coordinator.idle();
-    expect(h.sent).toEqual(["收到授權，開始檢查。"]);
+    expect(h.sent).toEqual(["<@cust> 收到授權，開始檢查。"]);
     expect(h.store.getTicket("c1")?.permissionMode).toBe("auto");
   });
 
@@ -398,5 +398,18 @@ describe("請 AI 轉達（2026-12-17）", () => {
     expect(h.store.eventsFor("c1").some(event => event.type === "staff_relayed")).toBe(true);
     h.store.updateTicket("c1", { state: "CLOSED" });
     expect(await h.coordinator.adminRelay("c1", "staff1", "再補充")).toBe("這張客服單已經關閉。");
+  });
+});
+
+describe("客服要求提及（客服單 8266，2026-12-17）", () => {
+  it("轉達或回答裡要求提及客戶，AI 沒寫時由程式補上；沒要求或已經寫了就不動", async () => {
+    const h = harness({ decisions: [{ type: "reply", text: "收到", resolved: false }, { type: "reply", text: "退款已經處理好了。", resolved: false }] });
+    await h.say("退款好了嗎");
+    await h.coordinator.adminRelay("c1", "staff1", "跟他說退款好了，提及客戶");
+    expect(h.sent.at(-1)).toBe("<@cust> 退款已經處理好了。");
+    const reply = { type: "reply", text: "好了", resolved: false } as const;
+    expect(withRequestedMention(reply, "退款好了", "cust")).toEqual(reply);
+    expect(withRequestedMention({ ...reply, text: "<@cust> 好了" }, "@他一下", "cust")).toMatchObject({ text: "<@cust> 好了" });
+    expect(withRequestedMention(reply, "tag 客戶", "cust")).toMatchObject({ text: "<@cust> 好了" });
   });
 });
