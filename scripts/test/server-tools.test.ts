@@ -202,6 +202,12 @@ describe("Pterodactyl 面板操作", () => {
 });
 
 describe("讀取伺服器日誌", () => {
+  it.each([["/home/container", "/"], ["/home/container/plugins", "/plugins"], ["/plugins", "/plugins"]])("列出檔案時 %s 換成面板的 %s", async (given, expected) => {
+    const { provider, fetchMock } = panel(Response.json({ data: [] }));
+    await provider.listFiles(server, given, actor);
+    expect(new URL(String(fetchMock.mock.calls[0]![0])).searchParams.get("directory")).toBe(expected);
+  });
+
   it.each([404, 500])("沒有 /logs/latest.log（例如基岩版，面板回 %i）時改讀主控台最近的輸出", async status => {
     class FakeSocket {
       onopen?: () => void; onmessage?: (message: { data: string }) => void; onerror?: () => void; onclose?: () => void;

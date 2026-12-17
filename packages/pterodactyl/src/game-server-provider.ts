@@ -24,12 +24,16 @@ const MAX_FILE_BYTES = 262_144;
 /** 面板狀態（Application API 的 status）中仍允許查詢的種類。suspended 不在內。 */
 const PANEL_STATES = new Set(["installing", "install_failed", "reinstall_failed", "restoring_backup"]);
 
+/** 容器內的伺服器根目錄；面板 API 的 / 就是這裡，日誌裡常見的 /home/container/xxx 要轉成 /xxx。 */
+const CONTAINER_ROOT = "/home/container";
+
 function safePath(value: string): string {
   if (typeof value !== "string" || value.length < 1 || value.length > 512 || !value.startsWith("/") ||
       value.includes("\0") || value.includes("\r") || value.includes("\n") || value.split("/").some((part) => part === "..")) {
     throw new ProviderReadError("policy");
   }
-  return value;
+  if (value === CONTAINER_ROOT || value === `${CONTAINER_ROOT}/`) return "/";
+  return value.startsWith(`${CONTAINER_ROOT}/`) ? value.slice(CONTAINER_ROOT.length) : value;
 }
 
 function nonnegative(value: unknown): number {
