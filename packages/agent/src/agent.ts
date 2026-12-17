@@ -17,7 +17,9 @@ export class ToolFailure extends Error {
 /** 回覆涉及政策、價格、期限等事實時的依據檢查。回傳 null 表示沒有問題。 */
 export type GroundingChecker = (input: { reply: string; passages: readonly KnowledgePassage[]; transcript: string;
   /** 真人客服實際說過的話（客服單內的客服訊息與這次的內部回覆），只由系統紀錄組成，客戶無法偽造。 */
-  staffStatements?: readonly string[]; signal?: AbortSignal }) =>
+  staffStatements?: readonly string[];
+  /** 這輪用工具從帳務系統與伺服器面板即時查到的資料（服務、方案、帳單、伺服器狀態），經 Support Core 取得，客戶無法偽造。 */
+  systemData?: readonly string[]; signal?: AbortSignal }) =>
   Promise<{ supported: boolean; issue: string } | null>;
 
 export interface AgentOptions {
@@ -46,6 +48,10 @@ const ACCOUNT_TOPICS = ["profile", "services", "invoices", "invoice", "orders", 
 /** 回覆中出現這些內容時，才需要檢查是否有知識庫依據。 */
 const POLICY_CLAIM = /退款|退費|補償|賠償|價格|費用|收費|折扣|優惠|方案|保證|承諾|期限|天內|小時內|工作天|NT\$|\$\s?\d|\d+\s?(?:元|塊|%|％)|政策|規定|條款|終止|刪除|停用|暫停|到期|續費|自動扣款|自動升級|自動開通|補繳|差額|升級|降級|轉移|轉讓|保留|refund|price|guarantee|policy/iu;
 const MAX_TOOL_TEXT = 6_000;
+/** 查到的資料算依據的工具：帳務與伺服器面板的即時資料（2026-12-17：開單問候列出服務與帳單時，因這些不算依據而被誤判、轉成問真人）。 */
+const SYSTEM_DATA_TOOLS = new Set(["account_info", "list_my_services", "select_service", "get_server_status", "get_server_resources", "get_startup_config", "server_info"]);
+/** 依據檢查失敗、客戶又還沒說過話（例如開單問候）時改送的招呼：不含任何需要依據的說法，也不打擾真人。 */
+const SAFE_GREETING = "你好！我是超大咖託管的客服 AI 👋 有什麼問題直接在這裡打字告訴我，附上截圖或錯誤訊息會更快找到原因。";
 /** 每輪附給模型的原圖上限（文字說明不限）。 */
 const MAX_RAW_IMAGES = 8;
 
@@ -93,8 +99,9 @@ export class SupportAgent {
     const timeout = AbortSignal.timeout(this.options.timeoutMs ?? 300_000);
     const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
     const passages = new Map<string, KnowledgePassage>();
+    const systemData: string[] = [];
     const images = await this.#loadImages(input, signal);
-    let first = await this.#attempt(input, signal, passages, undefined, images);
+    let first = await this.#attempt(input, signal, passages, undefined, images, systemData);
     let rewrites = 0;
     const transcriptText = renderTranscript(images.transcript);
     // 依據檢查也要看得到真人客服說過的話：真人說的就是依據，不能因為知識庫沒寫就要求改寫或再問一次真人。
@@ -102,19 +109,21 @@ export class SupportAgent {
     const staffStatements = [...images.transcript.filter(message => message.role === "staff").map(message => message.content),
       ...(input.staffAnswer ? [input.staffAnswer.answer] : [])].map(text => text.slice(0, 2_000)).slice(-20);
     if (first.decision.type === "reply" && this.options.grounding && POLICY_CLAIM.test(first.decision.text)) {
-      const check = await this.options.grounding({ reply: first.decision.text, passages: [...passages.values()], transcript: transcriptText, staffStatements, signal })
+      const check = await this.options.grounding({ reply: first.decision.text, passages: [...passages.values()], transcript: transcriptText, staffStatements, systemData, signal })
         .catch(() => ({ supported: false, issue: "無法驗證這段說法的依據" }));
       if (check && !check.supported) {
         rewrites = 1;
         const retry = await this.#attempt(input, signal, passages,
-          `你上一版回覆有沒有依據的內容：${check.issue}\n可以再查一次知識庫。仍找不到依據的說法就刪掉或改成不斷言的說法，其餘有用的內容保留，照樣回覆客戶。只有客戶的核心問題本身就取決於這項公司規定時，才改用 ask_staff。`, images);
+          `你上一版回覆有沒有依據的內容：${check.issue}\n可以再查一次知識庫。仍找不到依據的說法就刪掉或改成不斷言的說法，其餘有用的內容保留，照樣回覆客戶。只有客戶的核心問題本身就取決於這項公司規定時，才改用 ask_staff。`, images, systemData);
         const again = retry.decision.type === "reply" && POLICY_CLAIM.test(retry.decision.text)
-          ? await this.options.grounding({ reply: retry.decision.text, passages: [...passages.values()], transcript: transcriptText, staffStatements, signal }).catch(() => ({ supported: false, issue: "無法驗證這段說法的依據" }))
+          ? await this.options.grounding({ reply: retry.decision.text, passages: [...passages.values()], transcript: transcriptText, staffStatements, systemData, signal }).catch(() => ({ supported: false, issue: "無法驗證這段說法的依據" }))
           : null;
-        first = again && !again.supported
-          ? { ...retry, decision: { type: "ask_staff", question: `客戶的問題需要確認公司規定：${again.issue}`,
+        // 客戶還沒說過話（例如開單問候）：沒有問題可以問真人，改送不含規定說法的招呼。
+        const customerSpoke = images.transcript.some(message => message.role === "customer");
+        first = !again || again.supported ? retry
+          : customerSpoke ? { ...retry, decision: { type: "ask_staff", question: `客戶的問題需要確認公司規定：${again.issue}`,
             customerNotice: "這部分我需要跟同事確認一下最新的規定，確認後馬上回覆你，請稍等。" } }
-          : retry;
+          : { ...retry, decision: { type: "reply", text: SAFE_GREETING, resolved: false } };
       }
     }
     return { decision: first.decision, toolCalls: first.toolCalls, passages: [...passages.values()], rewrites };
@@ -152,7 +161,7 @@ export class SupportAgent {
   }
 
   async #attempt(input: AgentTurnInput, signal: AbortSignal, passages: Map<string, KnowledgePassage>, correction: string | undefined,
-    images: TurnImages = { transcript: input.transcript, parts: [] }):
+    images: TurnImages = { transcript: input.transcript, parts: [] }, systemData: string[] = []):
   Promise<{ decision: AgentDecision; toolCalls: AgentToolCall[] }> {
     const calls: AgentToolCall[] = [];
     let decision: AgentDecision | undefined;
@@ -160,7 +169,9 @@ export class SupportAgent {
       try {
         const result = await run();
         calls.push({ name, ok: true });
-        return stringify(result);
+        const text = stringify(result);
+        if (SYSTEM_DATA_TOOLS.has(name) && systemData.length < 12) systemData.push(`${name}：${text.slice(0, 3_000)}`);
+        return text;
       } catch (error) {
         calls.push({ name, ok: false });
         signal.throwIfAborted();

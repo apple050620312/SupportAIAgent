@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { MockLanguageModelV4 } from "ai/test";
-import { AgentStore, type ActionRecord, type KnowledgeEntry, type PermissionMode, type TicketRecord } from "@support-ai-agent/store";
+import { AgentStore, type ActionRecord, type KnowledgeEntry, type PermissionMode, type TicketRecord, type TranscriptMessage } from "@support-ai-agent/store";
 import {
   KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, ToolFailure, scrubPersonalData,
   type ActionReviewer, type CustomerTools, type KnowledgeRetriever, type Learner, type StaffChannel, type TicketDelivery
@@ -38,6 +38,10 @@ function fakeTools(overrides: Partial<CustomerTools> = {}): CustomerTools & { ca
     setPermissionMode: track("setPermissionMode", {}),
     ...overrides
   };
+}
+
+function asked(content: string): TranscriptMessage {
+  return { id: "q1", channelId: "c1", role: "customer", authorId: "cust", content, delivered: true, createdAt: Date.now() };
 }
 
 function ticketRecord(store: AgentStore, mode: "test" | "live" = "test"): TicketRecord {
@@ -81,10 +85,29 @@ describe("SupportAgent", () => {
     const store = new AgentStore(":memory:");
     const grounding = vi.fn().mockResolvedValue({ supported: false, issue: "七天內退款沒有依據" });
     const mock = model(call("reply_to_customer", { message: "購買七天內可以全額退款。" }), call("reply_to_customer", { message: "七天內可以退款。" }));
-    const result = await new SupportAgent({ model: mock, grounding }).run({ ticket: ticketRecord(store), transcript: [], tools: null, knowledge: noKnowledge });
+    const result = await new SupportAgent({ model: mock, grounding }).run({ ticket: ticketRecord(store), transcript: [asked("可以退款嗎？")], tools: null, knowledge: noKnowledge });
     expect(result.decision.type).toBe("ask_staff");
     expect(result.rewrites).toBe(1);
     expect(promptOf(mock, 1)).toContain("七天內退款沒有依據");
+  });
+
+  it("客戶還沒說話（開單問候）時兩次都沒依據：改送簡單招呼，不問真人", async () => {
+    const store = new AgentStore(":memory:");
+    const grounding = vi.fn().mockResolvedValue({ supported: false, issue: "方案說法沒有依據" });
+    const mock = model(call("reply_to_customer", { message: "你好！你的方案 TW-S-8G 已到期。" }), call("reply_to_customer", { message: "你好！方案已到期。" }));
+    const result = await new SupportAgent({ model: mock, grounding }).run({ ticket: ticketRecord(store), transcript: [], tools: null, knowledge: noKnowledge });
+    expect(result.decision).toMatchObject({ type: "reply", resolved: false });
+    expect(result.decision.type === "reply" && result.decision.text).toContain("直接在這裡打字");
+  });
+
+  it("用工具查到的帳戶與伺服器資料會交給依據檢查當作依據", async () => {
+    const store = new AgentStore(":memory:");
+    const grounding = vi.fn().mockResolvedValue(null);
+    const mock = model(call("account_info", { topic: "invoices" }), call("reply_to_customer", { message: "你最近一張帳單 NT$779 已繳清。" }));
+    const tools = fakeTools({ queryAccount: () => Promise.resolve([{ id: 1, total: "779.00", status: "Paid" }]) });
+    await new SupportAgent({ model: mock, grounding }).run({ ticket: ticketRecord(store), transcript: [asked("帳單繳了嗎")], tools, knowledge: noKnowledge });
+    const input = grounding.mock.calls[0]![0] as { systemData: string[] };
+    expect(input.systemData.join()).toContain("779.00");
   });
 
   it("一般操作建議不觸發依據檢查", async () => {

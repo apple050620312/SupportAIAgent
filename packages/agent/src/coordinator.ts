@@ -240,6 +240,7 @@ export class TicketCoordinator {
     await this.#runTurn(channelId, { systemNote: [
       `客戶${displayName ? `（${displayName}）` : ""}剛開了這張客服單。先用工具查這位客戶的基本資料（list_my_services 看服務、需要時 get_server_status 看伺服器狀態、account_info 的 invoices 看有沒有未付帳單），`,
       "再用你自己的話親切地打招呼（語氣自由發揮，可以活潑一點，不要每次都一樣），用條列簡短整理查到的重點（伺服器名稱與狀態、未付帳單等；沒有異常的一句帶過，查不到或帳號沒綁定就照實說），",
+      "只陳述查到的事實，不要解釋公司規定或後果（例如到期多久會刪除、要不要補繳），客戶還沒提問就不要用 ask_staff，",
       "最後請客戶直接在這裡打字描述遇到的問題，附上截圖或錯誤訊息會更快找到原因。客戶如果已經說了問題，打完招呼就直接開始處理。"
     ].join("") });
     this.#log({ event: "ticket_greeted", channelId });
