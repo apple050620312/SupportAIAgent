@@ -71,6 +71,20 @@ function cleanCustomerText(text: string): string {
 }
 
 /** 單輪代理：讀完整對話、自行查詢、以一個結束動作收尾。 */
+/** 整理建議追問：去掉 Markdown、提及與網址，去除重複，最多 3 個（按鈕文字上限 80 字）。 */
+export function cleanSuggestions(values: readonly string[] | undefined): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of values ?? []) {
+    const text = value.replace(/<[@#][!&]?\d+>|https?:\/\/\S+|[*_`~>#|[\]]/gu, "").replace(/\s+/gu, " ").trim().slice(0, 80);
+    if (text.length < 2 || seen.has(text)) continue;
+    seen.add(text);
+    result.push(text);
+    if (result.length === 3) break;
+  }
+  return result;
+}
+
 export class SupportAgent {
   constructor(private readonly options: AgentOptions) {}
 
@@ -219,13 +233,17 @@ export class SupportAgent {
       ...(input.tools ? this.#accountTools(input.tools, record, optionalService) : {}),
       reply_to_customer: tool({
         description: "結束這輪並回覆客戶（回答、步驟、追問或寒暄）。",
-        inputSchema: jsonSchema<{ message: string; resolved?: boolean; ping?: boolean }>({ type: "object", properties: {
+        inputSchema: jsonSchema<{ message: string; resolved?: boolean; ping?: boolean; suggestions?: string[] }>({ type: "object", properties: {
           message: { type: "string", minLength: 1, maxLength: 3_500, description: "要發給客戶的完整訊息" },
           resolved: { type: "boolean", description: "客戶的問題已確認解決時為 true" },
-          ping: { type: "boolean", description: "以回覆（reply）客戶最新那則訊息的方式送出並通知他。客戶可能已經離開時用（例如轉達真人的回答、操作完成、等了一段時間才有結果），一來一往的即時對話不用" }
+          ping: { type: "boolean", description: "以回覆（reply）客戶最新那則訊息的方式送出並通知他。客戶可能已經離開時用（例如轉達真人的回答、操作完成、等了一段時間才有結果），一來一往的即時對話不用" },
+          suggestions: { type: "array", maxItems: 3, items: { type: "string", minLength: 2, maxLength: 40 },
+            description: "客戶看完這則回覆後最可能接著問的 0～3 個追問、補問或下一步問題，會顯示成按鈕讓客戶一鍵送出。用客戶的口吻寫成可以直接送出的短問句（約 20 字內），要具體貼合這次對話，不要重複回覆已經講清楚的內容。問題已解決、只是寒暄、正在等客戶提供資料或回覆同意時不要給" }
         }, required: ["message"], additionalProperties: false }),
-        execute: ({ message, resolved, ping }) => {
-          decision ??= { type: "reply", text: cleanCustomerText(message), resolved: resolved === true, ...(ping ? { ping: true } : {}) };
+        execute: ({ message, resolved, ping, suggestions }) => {
+          const questions = cleanSuggestions(suggestions);
+          decision ??= { type: "reply", text: cleanCustomerText(message), resolved: resolved === true, ...(ping ? { ping: true } : {}),
+            ...(questions.length && resolved !== true ? { suggestions: questions } : {}) };
           return "已送出";
         }
       }),

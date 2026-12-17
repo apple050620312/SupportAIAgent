@@ -151,6 +151,11 @@ export function imageUrls(message: Pick<Message, "attachments">): string[] {
 const SOURCE_LABELS: Readonly<Record<string, string>> = KNOWLEDGE_SOURCES;
 
 /** Discord 與客服單協調器之間的介接層。 */
+/** AI 回覆下方的建議追問按鈕（最多 3 個，按鈕文字就是要送出的問題）。 */
+export function suggestionRow(questions: readonly string[]) {
+  return row(...questions.slice(0, 3).map((question, index) => button(`ag:sq:${index}`, question, ButtonStyle.Secondary).setEmoji("💬")));
+}
+
 export class DiscordAgentAdapter {
   #coordinator: TicketCoordinator | undefined;
   #staffCache: { at: number; ids: Set<string> } | undefined;
@@ -288,6 +293,9 @@ export class DiscordAgentAdapter {
     return guild;
   }
 
+  /** 每張客服單目前掛著建議追問按鈕的訊息（AI 又回覆或客戶自己打字時收掉）。 */
+  readonly #suggestionMessages = new Map<string, string>();
+
   async #textChannel(id: string): Promise<TextChannel> {
     const channel = await this.client.channels.fetch(id);
     if (channel?.type !== ChannelType.GuildText) throw new Error("無法存取文字頻道");
@@ -330,16 +338,23 @@ export class DiscordAgentAdapter {
     return {
       sendToCustomer: async (ticket, text, options, sources) => {
         const channel = await this.#textChannel(ticket.channelId);
+        // AI 又說話了：上一組建議追問已經過時，先收掉。
+        await this.#clearSuggestions(ticket.channelId);
         let first: string | undefined;
         const ids: string[] = [];
+        const chunks = contentChunks(text);
+        const suggestions = options?.suggestions ?? [];
         // 給客戶的回覆用一般訊息內文（不是 Components V2），Discord 才會產生連結預覽。
-        for (const content of contentChunks(text)) {
+        for (const [index, content] of chunks.entries()) {
           // 客服單內可以提及人：只通知這張單的客戶與在單裡發言過的人、客服與管理員身分組，每則最多 5 人，
           // 避免客戶用話術誘導 AI 大量提及其他人（@everyone／@here 已在代理端移除）。
           // 第一則可以用回覆（reply）客戶的訊息送出並通知他（repliedUser）；原訊息不見了就照常送出。
           const reply = !first && options?.replyTo ? { reply: { messageReference: options.replyTo, failIfNotExists: false } } : {};
-          const sent = await channel.send({ content, ...reply,
+          // 建議追問附在最後一段下方（一般按鈕列；回覆本身維持一般訊息內文，連結預覽才會出現）。
+          const offer = index === chunks.length - 1 && suggestions.length ? { components: [suggestionRow(suggestions)] } : {};
+          const sent = await channel.send({ content, ...reply, ...offer,
             allowedMentions: { ...this.#ticketMentions(ticket, text), repliedUser: !first && options?.ping === true } });
+          if (offer.components) this.#suggestionMessages.set(ticket.channelId, sent.id);
           first ??= sent.id;
           ids.push(sent.id);
         }
@@ -742,6 +757,7 @@ export class DiscordAgentAdapter {
     }
     const content = message.content;
     if (message.author.id === ticket.customerId) {
+      void this.#clearSuggestions(channel.id);
       this.#agent.customerMessage({ channelId: channel.id, messageId: message.id, authorId: message.author.id, content, createdAt: message.createdTimestamp, images });
       return;
     }
@@ -1036,12 +1052,43 @@ export class DiscordAgentAdapter {
         case "ret": return this.#returnButton(interaction, arg1 ?? "");
         case "kn": return this.#knowledgeButton(interaction, arg1 ?? "", arg2 ?? "");
         case "ord": return this.#orderButton(interaction, arg1 ?? "", arg2 ?? "");
+        case "sq": return this.#suggestionButton(interaction);
       }
       return;
     }
     if (kind === "fbm") return this.#feedbackModal(interaction, arg1 ?? "");
     if (kind === "ansm") return this.#answerModal(interaction, arg1 ?? "");
     if (kind === "fixm") return this.#fixModal(interaction, arg1 ?? "", arg2 ?? "");
+  }
+
+  /** 收掉這張單目前掛著的建議追問按鈕（客戶自己打字或 AI 又回覆時，建議就過時了）。 */
+  async #clearSuggestions(channelId: string): Promise<void> {
+    const messageId = this.#suggestionMessages.get(channelId);
+    if (!messageId) return;
+    this.#suggestionMessages.delete(channelId);
+    const channel = await this.#textChannel(channelId).catch(() => null);
+    await channel?.messages.edit(messageId, { components: [] }).catch(() => undefined);
+  }
+
+  /** 客戶按了建議追問：把問題貼到客服單（就像客戶自己問的），交給 AI 照一般流程回答。 */
+  async #suggestionButton(interaction: ButtonInteraction): Promise<void> {
+    const ticket = this.store.getTicket(interaction.channelId);
+    if (!ticket || ticket.state === "CLOSED") return this.#ephemeral(interaction, "這張客服單已經關閉。");
+    if (interaction.user.id !== ticket.customerId) return this.#ephemeral(interaction, "這些建議問題只有開這張客服單的客戶可以使用，有問題可以直接在這裡留言。");
+    const component = interaction.component;
+    const question = ("label" in component && typeof component.label === "string" ? component.label : "").trim();
+    // 只有 AI 最新一則回覆上的建議有效；之後已經有新訊息（例如重新啟動後沒收掉的舊按鈕）就視為過期。
+    const latest = this.store.transcript(ticket.channelId, 5).filter(message => message.role !== "system").at(-1);
+    if (!question || latest?.id !== interaction.message.id) {
+      await interaction.update({ components: [] }).catch(() => undefined);
+      return this.#ephemeral(interaction, "這組建議已經過期了，有其他問題請直接在這裡打字告訴我。");
+    }
+    this.#suggestionMessages.delete(ticket.channelId);
+    await interaction.update({ components: [] }).catch(() => undefined);
+    const channel = await this.#textChannel(ticket.channelId);
+    const posted = await channel.send({ content: `💬 <@${ticket.customerId}>：${question}`, allowedMentions: noMentions });
+    this.store.logEvent("suggestion_used", ticket.channelId, { messageId: interaction.message.id });
+    this.#agent.customerMessage({ channelId: ticket.channelId, messageId: posted.id, authorId: ticket.customerId, content: question, createdAt: posted.createdTimestamp });
   }
 
   async #ephemeral(interaction: ButtonInteraction | ModalSubmitInteraction, content: string): Promise<void> {

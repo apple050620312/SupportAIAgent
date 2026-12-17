@@ -51,7 +51,9 @@ export interface KnowledgeRetriever {
 
 
 export type AgentDecision =
-  | { readonly type: "reply"; readonly text: string; readonly resolved: boolean; readonly ping?: boolean }
+  | { readonly type: "reply"; readonly text: string; readonly resolved: boolean; readonly ping?: boolean;
+      /** 客戶接下來可能想問的追問（顯示成按鈕，客戶按下等於送出這句話）。 */
+      readonly suggestions?: readonly string[] }
   | { readonly type: "ask_staff"; readonly question: string; readonly customerNotice: string; readonly urgent?: boolean }
   | { readonly type: "action"; readonly kind: ServerActionKind; readonly serviceRef: string | null;
       readonly params: Readonly<Record<string, string>>; readonly reason: string; readonly customerNotice: string }

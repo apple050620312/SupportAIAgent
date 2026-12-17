@@ -10,7 +10,7 @@ import type { AgentDecision, AgentTurnInput, CustomerTools, KnowledgeRetriever, 
 export interface TicketDelivery {
   /** 正式模式：發到客服單頻道，回傳第一則訊息 ID。 */
   /** sources：這則回覆在回應的客戶訊息 ID；客戶把它們全部刪掉時，AI 的回覆也跟著刪除。 */
-  sendToCustomer(ticket: TicketRecord, text: string, options?: { readonly replyTo?: string; readonly ping?: boolean }, sources?: readonly string[]): Promise<string>;
+  sendToCustomer(ticket: TicketRecord, text: string, options?: { readonly replyTo?: string; readonly ping?: boolean; readonly suggestions?: readonly string[] }, sources?: readonly string[]): Promise<string>;
   /** 測試模式：貼到私人審閱討論串並附回饋按鈕，回傳訊息 ID。 */
   postPreview(ticket: TicketRecord, preview: { kind: "reply" | "notice" | "action"; text: string; note?: string }): Promise<string>;
   /** 每次詢問模式的同意按鈕（正式模式給客戶按；測試模式貼在審閱討論串）。 */
@@ -924,12 +924,16 @@ export class TicketCoordinator {
   }
 
   async #deliver(ticket: TicketRecord, kind: "reply" | "notice" | "action", text: string, note?: string, createdAt?: number,
-    reply?: { readonly replyTo: string; readonly ping: boolean }): Promise<{ messageId: string; text: string; delivered: boolean }> {
+    reply?: { readonly replyTo: string; readonly ping: boolean }, suggestions?: readonly string[]): Promise<{ messageId: string; text: string; delivered: boolean }> {
     const at = createdAt === undefined ? {} : { createdAt };
     const delivered = ticket.mode === "live";
+    const offered = suggestions?.length ? suggestions : undefined;
+    // 測試模式把建議追問寫在預覽的備註裡，給客服看 AI 會附哪些按鈕。
+    const previewNote = [note, offered ? `建議追問按鈕：${offered.join("｜")}` : undefined].filter(Boolean).join("\n");
     const id = delivered
-      ? await this.deps.delivery.sendToCustomer(ticket, text, reply, replySources(this.deps.store.transcript(ticket.channelId, 30)))
-      : await this.deps.delivery.postPreview(ticket, { kind, text, ...(note ? { note } : {}) });
+      ? await this.deps.delivery.sendToCustomer(ticket, text, reply || offered ? { ...reply, ...(offered ? { suggestions: offered } : {}) } : undefined,
+        replySources(this.deps.store.transcript(ticket.channelId, 30)))
+      : await this.deps.delivery.postPreview(ticket, { kind, text, ...(previewNote ? { note: previewNote } : {}) });
     this.deps.store.appendMessage({ id, channelId: ticket.channelId, role: "agent", authorId: null, content: text, delivered, ...at });
     return { messageId: id, text, delivered };
   }
@@ -949,8 +953,10 @@ export class TicketCoordinator {
         const latest = lastVisible(ticket, store.transcript(ticket.channelId, 20));
         const customerMessage = latest?.role === "customer" ? latest : undefined;
         const ping = !!customerMessage && (decision.ping === true || Date.now() - customerMessage.createdAt > 5 * 60_000);
-        const sent = await this.#deliver(ticket, "reply", decision.text, undefined, undefined, ping ? { replyTo: customerMessage.id, ping: true } : undefined);
-        store.logEvent("reply", ticket.channelId, { resolved: decision.resolved, ...(ping ? { ping: true } : {}) });
+        const sent = await this.#deliver(ticket, "reply", decision.text, undefined, undefined, ping ? { replyTo: customerMessage.id, ping: true } : undefined,
+          decision.suggestions);
+        store.logEvent("reply", ticket.channelId, { resolved: decision.resolved, ...(ping ? { ping: true } : {}),
+          ...(decision.suggestions?.length ? { suggestions: decision.suggestions.length } : {}) });
         if (decision.resolved) await this.#requestClose(ticket, "問題已解決");
         return sent;
       }

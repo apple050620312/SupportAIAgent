@@ -115,8 +115,9 @@ function harness(options: { mode?: "test" | "live"; permission?: PermissionMode 
   const accessRequests: number[] = [];
   let messageId = 0;
   const timeline: string[] = [];
+  const offered: (readonly string[] | undefined)[] = [];
   const delivery: TicketDelivery = {
-    sendToCustomer: (_ticket, value) => { sent.push(value); timeline.push(`回覆：${value}`); return Promise.resolve(`out-${++messageId}`); },
+    sendToCustomer: (_ticket, value, sendOptions) => { sent.push(value); offered.push(sendOptions?.suggestions); timeline.push(`回覆：${value}`); return Promise.resolve(`out-${++messageId}`); },
     toolProgress: () => ({ push: event => { if (event.name === "server_action") timeline.push(`進度：${event.name}:${event.status}`); }, finish: () => Promise.resolve() }),
     postPreview: (_ticket, preview) => { previews.push(preview); return Promise.resolve(`preview-${++messageId}`); },
     postActionConfirmation: (_ticket, action) => { confirmations.push(action); return Promise.resolve(); },
@@ -149,7 +150,7 @@ function harness(options: { mode?: "test" | "live"; permission?: PermissionMode 
   let customerMessage = 0;
   const say = (content: string, authorId = "cust") =>
     coordinator.customerMessage({ channelId: "c1", messageId: `m${++customerMessage}`, authorId, content });
-  return { store, mock, coordinator, sent, previews, confirmations, asked, supplements, reminders, replied, approvals, executed, accessRequests, permissionChanges, learner, say, timeline };
+  return { store, mock, coordinator, sent, previews, confirmations, asked, supplements, reminders, replied, approvals, executed, accessRequests, permissionChanges, learner, say, timeline, offered };
 }
 
 describe("TicketCoordinator", () => {
@@ -160,6 +161,27 @@ describe("TicketCoordinator", () => {
     expect(h.sent).toEqual([]);
     expect(h.previews).toEqual([{ kind: "reply", text: "請重新啟動伺服器試試。" }]);
     expect(h.store.transcript("c1").at(-1)).toMatchObject({ role: "agent", delivered: false });
+  });
+
+  it("AI 附上的建議追問會整理後連同回覆送出（測試模式寫在預覽備註）", async () => {
+    const reply = { message: "Java 版本不符，需要改用 Java 21。",
+      suggestions: ["怎麼切換 **Java** 版本？", "怎麼切換 **Java** 版本？", "改完要重開嗎 <@123>", "https://x.example 這是什麼", "還有其他原因嗎？"] };
+    const live = harness({ mode: "live", steps: [call("reply_to_customer", reply)] });
+    live.say("伺服器開不起來");
+    await live.coordinator.idle();
+    expect(live.offered).toEqual([["怎麼切換 Java 版本？", "改完要重開嗎", "這是什麼"]]);
+    expect(live.store.eventsFor("c1").find(event => event.type === "reply")?.data).toMatchObject({ suggestions: 3 });
+    const test = harness({ steps: [call("reply_to_customer", reply)] });
+    test.say("伺服器開不起來");
+    await test.coordinator.idle();
+    expect(test.previews[0]?.note).toBe("建議追問按鈕：怎麼切換 Java 版本？｜改完要重開嗎｜這是什麼");
+  });
+
+  it("問題已解決時不附建議追問", async () => {
+    const h = harness({ mode: "live", steps: [call("reply_to_customer", { message: "不客氣！", resolved: true, suggestions: ["還有其他問題嗎？"] })] });
+    h.say("好了，謝謝");
+    await h.coordinator.idle();
+    expect(h.offered).toEqual([undefined]);
   });
 
   it("正式模式直接回覆客戶", async () => {

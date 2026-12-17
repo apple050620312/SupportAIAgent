@@ -122,3 +122,64 @@ describe("/ai 指令處理", () => {
     expect(result.text).toContain("只限客服人員");
   });
 });
+
+describe("建議追問按鈕", () => {
+  async function setup(options: { clicker?: string; stale?: boolean } = {}) {
+    const { ChannelType } = await import("discord.js");
+    const { AgentStore } = await import("@support-ai-agent/store");
+    const { DiscordAgentAdapter, suggestionRow } = await import("../lib/discord-agent.js");
+    const store = new AgentStore(":memory:");
+    store.openTicket({ channelId: "c1", guildId: "g1", customerId: "cust", mode: "live", serviceRef: null });
+    store.appendMessage({ id: "ai-1", channelId: "c1", role: "agent", authorId: null, content: "需要改用 Java 21。", delivered: true });
+    if (options.stale) store.appendMessage({ id: "m-2", channelId: "c1", role: "customer", authorId: "cust", content: "我改好了", delivered: true });
+    const posted: { content: string }[] = [];
+    const channel = { type: ChannelType.GuildText, send: (payload: { content: string }) => { posted.push(payload); return Promise.resolve({ id: "q-1", createdTimestamp: 1 }); },
+      messages: { edit: () => Promise.resolve() } };
+    const client = { guilds: { cache: new Map() }, channels: { fetch: () => Promise.resolve(channel) } };
+    const config = { guildId: "g1", categoryIds: new Set<string>(), staffRoleIds: new Set<string>(), managementChannelId: "m", adminRoleId: "r",
+      ownerUserId: "owner", ticketBotId: "bot", mode: "live" as const, liveCategoryIds: new Set<string>(), whmcsServicePage: null };
+    const adapter = new DiscordAgentAdapter(client as never, config, store, () => undefined);
+    const received: { messageId: string; content: string; authorId: string }[] = [];
+    adapter.bind({ customerMessage: (message: { messageId: string; content: string; authorId: string }) => { received.push(message); return true; } } as never);
+    const updates: unknown[] = [];
+    const ephemerals: string[] = [];
+    const row = suggestionRow(["怎麼切換 Java 版本？", "改完要重開嗎？"]).toJSON();
+    const interaction = {
+      isChatInputCommand: () => false, isButton: () => true, isModalSubmit: () => false, inGuild: () => true,
+      customId: "ag:sq:0", channelId: "c1", user: { id: options.clicker ?? "cust", bot: false },
+      component: { label: "怎麼切換 Java 版本？" }, message: { id: "ai-1" }, replied: false, deferred: false,
+      update: (payload: unknown) => { updates.push(payload); return Promise.resolve(); },
+      reply: (payload: { components: ContainerBuilder[] }) => { ephemerals.push(payload.components.flatMap(texts).join("\n")); return Promise.resolve(); },
+      followUp: (payload: { components: ContainerBuilder[] }) => { ephemerals.push(payload.components.flatMap(texts).join("\n")); return Promise.resolve(); }
+    };
+    await adapter.onInteraction(interaction as never);
+    return { store, posted, received, updates, ephemerals, row };
+  }
+
+  it("按鈕文字就是問題，最多 3 個", async () => {
+    const { suggestionRow } = await import("../lib/discord-agent.js");
+    const json = suggestionRow(["一", "二", "三", "四"]).toJSON();
+    expect(json.components.map(component => "label" in component ? component.label : "")).toEqual(["一", "二", "三"]);
+  });
+
+  it("客戶按下後：收掉按鈕、把問題貼到客服單並交給 AI", async () => {
+    const result = await setup();
+    expect(result.updates).toEqual([{ components: [] }]);
+    expect(result.posted[0]!.content).toBe("💬 <@cust>：怎麼切換 Java 版本？");
+    expect(result.received).toMatchObject([{ messageId: "q-1", content: "怎麼切換 Java 版本？", authorId: "cust" }]);
+    expect(result.store.eventsFor("c1").some(event => event.type === "suggestion_used")).toBe(true);
+  });
+
+  it("不是這張單的客戶不能按", async () => {
+    const result = await setup({ clicker: "someone" });
+    expect(result.received).toEqual([]);
+    expect(result.ephemerals.join()).toContain("只有開這張客服單的客戶");
+  });
+
+  it("之後已有新訊息時視為過期", async () => {
+    const result = await setup({ stale: true });
+    expect(result.received).toEqual([]);
+    expect(result.updates).toEqual([{ components: [] }]);
+    expect(result.ephemerals.join()).toContain("已經過期");
+  });
+});
