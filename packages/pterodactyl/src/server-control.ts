@@ -423,7 +423,9 @@ export async function panelConfig(http: PanelHttp, server: GameServer, uuid: str
     const value = typeof raw === "string" || typeof raw === "number" || typeof raw === "boolean" ? String(raw) : "";
     // 客戶看不到的變數是管理員內部設定，值一律不交給代理；看起來是機密的也一樣。
     const hidden = variable.user_viewable !== true || SECRET_NAME.test(env);
-    return { env, name: text(variable.name, 191), value: hidden ? (value ? "（已設定，已隱藏）" : "（未設定）") : text(value, 512),
+    // 說明是 Egg 作者寫的格式與範例（例如 Forge 版本要寫 1.20.1-47.4.0），讓 AI 改變數時照正確格式填。
+    return { env, name: text(variable.name, 191), description: hidden ? undefined : text(variable.description, 1024),
+      value: hidden ? (value ? "（已設定，已隱藏）" : "（未設定）") : text(value, 512),
       default: hidden ? undefined : text(variable.default_value, 512), rules: text(variable.rules, 300),
       customerCanEdit: variable.user_editable === true, customerCanSee: variable.user_viewable === true };
   });

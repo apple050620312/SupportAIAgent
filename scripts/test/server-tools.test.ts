@@ -152,7 +152,8 @@ describe("Pterodactyl 面板操作", () => {
       container: { startup_command: "java -jar {{SERVER_JARFILE}}", image: "ghcr.io/java:21", skip_scripts: false, installed: 1,
         environment: { SERVER_JARFILE: "server.jar", BOT_TOKEN: "abc" } },
       limits: { memory: 4096 }, feature_limits: { backups: 0 },
-      relationships: { variables: { data: [{ attributes: { env_variable: "SERVER_JARFILE", server_value: "server.jar", user_editable: false, user_viewable: true } },
+      relationships: { variables: { data: [{ attributes: { env_variable: "SERVER_JARFILE", server_value: "server.jar", user_editable: false, user_viewable: true,
+        description: "伺服器的 jar 檔名，例如 server.jar" } },
         { attributes: { env_variable: "BOT_TOKEN", server_value: "abc", user_editable: true, user_viewable: true } }] },
         node: { attributes: { name: "TW-1", maintenance_mode: false } }, egg: { attributes: { id: 57, name: "NeoForge", config: { startup: "{\"done\":\"Done\"}", stop: "stop" }, script: { container: "alpine", install: "echo hi" } } },
         allocations: { data: [{ attributes: { id: 3, ip: "1.2.3.4", alias: "a.cfh.tw", port: 25565 } }] } } } });
@@ -167,7 +168,8 @@ describe("Pterodactyl 面板操作", () => {
     // 客戶看不到的變數：不能改，值也不顯示。
     const hiddenServer = () => Response.json({ attributes: { id: 12, uuid, external_id: "5", egg: 57, status: null,
       container: { startup_command: "x", image: "i", environment: { LICENSE_TIER: "gold" } },
-      relationships: { variables: { data: [{ attributes: { env_variable: "LICENSE_TIER", server_value: "gold", user_editable: false, user_viewable: false } }] },
+      relationships: { variables: { data: [{ attributes: { env_variable: "LICENSE_TIER", server_value: "gold", user_editable: false, user_viewable: false,
+        description: "內部授權等級說明" } }] },
         node: { attributes: {} }, egg: { attributes: { script: { install: "API_KEY=supersecret ./install.sh" } } }, allocations: { data: [] } } } });
     const hidden = panel(hiddenServer());
     await expect(hidden.provider.execute({ operation: "set_startup_environment", serviceRef: "whmcs-service:5", key: "LICENSE_TIER", value: "platinum" }, server, actor)).rejects.toThrow();
@@ -175,11 +177,13 @@ describe("Pterodactyl 面板操作", () => {
     const hv = JSON.stringify(await hiddenView.provider.query(server, { topic: "panel_config" }, actor));
     expect(hv).not.toContain("gold");
     expect(hv).not.toContain("supersecret");
+    expect(hv).not.toContain("內部授權等級說明");
     const config = panel(server12());
     const view = await config.provider.query(server, { topic: "panel_config" }, actor) as Record<string, unknown>;
     expect(JSON.stringify(view)).not.toContain("abc");
     expect(view).toMatchObject({ startupCommand: "java -jar {{SERVER_JARFILE}}", featureLimits: { backups: 0 }, node: { name: "TW-1", maintenance: false },
       egg: { stopCommand: "stop" }, allocations: [{ ip: "a.cfh.tw", port: 25565, primary: true }] });
+    expect(JSON.stringify(view)).toContain("伺服器的 jar 檔名，例如 server.jar");
   });
 
   it("拒絕路徑跳脫與不在結構內的操作", async () => {
