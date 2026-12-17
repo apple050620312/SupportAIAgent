@@ -1,7 +1,7 @@
 import {
   ButtonStyle, ChannelType, ComponentType, Events, LabelBuilder, MessageFlags, ModalBuilder, PermissionFlagsBits, SectionBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle,
   type ButtonInteraction, type ChatInputCommandInteraction, type Client, type Guild, type GuildMember, type Interaction, type Message, type ModalSubmitInteraction,
-  type PartialMessage, type TextChannel, type ThreadChannel
+  type PartialMessage, type TextChannel, type ThreadChannel, type Typing
 } from "discord.js";
 import { actionLabel, isAllowedImageUrl, permissionLabel, type StaffChannel, type TicketCoordinator, type TicketDelivery } from "@support-ai-agent/agent";
 import { PERMISSION_MODES, type ActionRecord, type AgentStore, type DeliveryMode, type KnowledgeEntry, type OrderReviewRecord, type PermissionMode, type RelayRecord, type StaffNoticeKind, type TicketRecord } from "@support-ai-agent/store";
@@ -675,6 +675,7 @@ export class DiscordAgentAdapter {
     const onMessage = (message: Message) => { void this.onMessage(message).catch(error => this.#fail("message", error)); };
     const onInteraction = (interaction: Interaction) => { void this.onInteraction(interaction).catch(error => this.#fail("interaction", error)); };
     const onChannelDelete = (channel: { id: string }) => { void this.#agent.closeTicket(channel.id).catch(error => this.#fail("channel_delete", error)); };
+    const onTyping = (typing: Typing) => { void this.#onTyping(typing).catch(error => this.#fail("typing", error)); };
     const onMessageUpdate = (_old: Message | PartialMessage, message: Message | PartialMessage) => {
       if (!message.partial) void this.onMessage(message, true).catch(error => this.#fail("message_update", error));
     };
@@ -682,6 +683,7 @@ export class DiscordAgentAdapter {
     this.client.on(Events.MessageUpdate, onMessageUpdate);
     this.client.on(Events.InteractionCreate, onInteraction);
     this.client.on(Events.ChannelDelete, onChannelDelete);
+    this.client.on(Events.TypingStart, onTyping);
     const sweep = setInterval(() => { void this.#sweepNotices().catch(error => this.#fail("sweep_notices", error)); }, NOTICE_SWEEP_MS);
     sweep.unref();
     return () => {
@@ -690,7 +692,19 @@ export class DiscordAgentAdapter {
       this.client.off(Events.MessageUpdate, onMessageUpdate);
       this.client.off(Events.InteractionCreate, onInteraction);
       this.client.off(Events.ChannelDelete, onChannelDelete);
+      this.client.off(Events.TypingStart, onTyping);
     };
+  }
+
+  /** 有人在客服單打字：客戶打字時 AI 等他打完再回；真人客服打字時 AI 暫停回覆。 */
+  async #onTyping(typing: Typing): Promise<void> {
+    const user = typing.user;
+    if (!typing.inGuild() || user.bot || user.id === this.client.user?.id) return;
+    const ticket = this.store.getTicket(typing.channel.id);
+    if (!ticket || ticket.state === "CLOSED") return;
+    if (ticket.customerId === user.id) { this.#agent.customerTyping(typing.channel.id, typing.startedTimestamp); return; }
+    if (!await this.isStaff(user.id)) return;
+    this.#agent.staffTyping(typing.channel.id, typing.startedTimestamp);
   }
 
   #fail(stage: string, error: unknown): void {

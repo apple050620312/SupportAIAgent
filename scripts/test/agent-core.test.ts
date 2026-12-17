@@ -231,7 +231,7 @@ describe("TicketCoordinator", () => {
     expect(promptOf(h.mock, 0)).toContain("第二句");
   });
 
-  it("代理思考期間真人接手時丟棄結果", async () => {
+  it("代理思考期間真人客服發言：丟棄結果，但不自動接手", async () => {
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const h = harness({ mode: "live", steps: async () => { await gate; return call("reply_to_customer", { message: "過時的回覆" }); } });
@@ -242,12 +242,70 @@ describe("TicketCoordinator", () => {
     release();
     await pending;
     expect(h.sent).toEqual([]);
-    expect(h.store.getTicket("c1")?.state).toBe("HUMAN");
+    expect(h.store.getTicket("c1")?.state).toBe("AI_ACTIVE");
+    expect(h.store.eventsFor("c1").map(event => event.type)).toContain("staff_replied");
   });
 
-  it("真人接手後不再回覆，交還後補回最後一則客戶訊息", async () => {
+  it("真人客服發言或打字後 5 分鐘內 AI 不回；之後客戶的訊息還沒人回才接續", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness({ mode: "live", steps: [call("reply_to_customer", { message: "AI 接續回覆" })] });
+      h.coordinator.staffMessage({ channelId: "c1", messageId: "s1", authorId: "staff", content: "我看一下" });
+      h.say("還在嗎");
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      expect(h.sent).toEqual([]);
+      h.coordinator.staffTyping("c1");
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      expect(h.sent).toEqual([]);
+      await vi.advanceTimersByTimeAsync(2 * 60_000);
+      expect(h.sent).toEqual(["AI 接續回覆"]);
+      expect(h.store.getTicket("c1")?.state).toBe("AI_ACTIVE");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("真人客服回了客戶之後，AI 不重複回覆", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness({ mode: "live", steps: [call("reply_to_customer", { message: "不該送出" })] });
+      h.say("可以幫我看嗎");
+      h.coordinator.staffMessage({ channelId: "c1", messageId: "s1", authorId: "staff", content: "好，我來看" });
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(h.sent).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("客戶還在打字時等他打完再回（最多等 2 分鐘）", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness({ mode: "live", steps: [call("reply_to_customer", { message: "一起回覆" })] });
+      h.say("我的伺服器");
+      h.coordinator.customerTyping("c1");
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(h.sent).toEqual([]);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(h.sent).toEqual(["一起回覆"]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("客戶一直在打字：最多等 2 分鐘就回", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness({ mode: "live", steps: [call("reply_to_customer", { message: "等太久先回" })] });
+      h.say("我的伺服器");
+      for (let second = 0; second < 110; second += 10) {
+        h.coordinator.customerTyping("c1");
+        await vi.advanceTimersByTimeAsync(10_000);
+      }
+      expect(h.sent).toEqual([]);
+      h.coordinator.customerTyping("c1");
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(h.sent).toEqual(["等太久先回"]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("按「直接接手」後不再回覆，交還後補回最後一則客戶訊息", async () => {
     const h = harness({ mode: "live", steps: [call("reply_to_customer", { message: "AI 回來了" })] });
-    h.coordinator.staffMessage({ channelId: "c1", messageId: "s1", authorId: "staff", content: "我看一下" });
+    h.store.updateTicket("c1", { state: "HUMAN" });
     h.say("還在嗎");
     await h.coordinator.idle();
     expect(h.sent).toEqual([]);

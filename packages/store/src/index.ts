@@ -173,7 +173,7 @@ export interface FeedbackRecord {
 
 export type AgentEventType =
   | "admin_retry" | "admin_permission_reset" | "admin_pending_cancelled" | "suggestion_used"
-  | "ticket_opened" | "turn" | "reply" | "ask_staff" | "staff_answered" | "handoff" | "human_takeover" | "returned_to_ai" | "reply_corrected"
+  | "ticket_opened" | "turn" | "reply" | "ask_staff" | "staff_answered" | "handoff" | "human_takeover" | "staff_replied" | "returned_to_ai" | "reply_corrected"
   | "action_requested" | "action_executed" | "action_rejected" | "action_reviewed" | "permission_set" | "ticket_closed" | "learned" | "knowledge_revoked" | "knowledge_approved" | "knowledge_rejected" | "error"
   | "close_requested" | "close_request_cancelled" | "close_forced" | "ticket_reopened" | "reply_skipped" | "reply_deleted"
   | "close_judged" | "follow_up_reminded" | "action_expired"
@@ -862,7 +862,8 @@ export class AgentStore {
     const count = (type: AgentEventType) => num(this.#db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = ? AND at >= ?").get(type, since) as Row, "n");
     const closed = (condition: string) => num(this.#db.prepare(`SELECT COUNT(*) AS n FROM events e WHERE e.type = 'ticket_closed' AND e.at >= ? AND ${condition}`).get(since) as Row, "n");
     const had = (types: string) => `EXISTS (SELECT 1 FROM events h WHERE h.channel_id = e.channel_id AND h.type IN (${types}))`;
-    const takeover = had("'handoff', 'human_takeover'");
+    // 客服直接在客服單回覆（不再自動接手，記為 staff_replied）也算真人處理。
+    const takeover = had("'handoff', 'human_takeover', 'staff_replied'");
     const askedStaff = had("'ask_staff'");
     const closedHumanTakeover = closed(takeover);
     const closedStaffAssisted = closed(`NOT ${takeover} AND ${askedStaff}`);

@@ -117,6 +117,8 @@ export interface CoordinatorDependencies {
   readonly closeJudge?: CloseJudge;
   /** 真人接手後，客戶最新的訊息超過這麼久（毫秒）沒有客服回覆，AI 自動接回；0 表示不自動接回。預設 30 分鐘。 */
   readonly humanIdleMs?: number;
+  /** 真人客服在客服單打字或發言後，AI 暫停回覆的時間（預設 5 分鐘）。 */
+  readonly staffQuietMs?: number;
   /** 結單時間（毫秒）：最後 AI 回覆後閒置多久才判斷、請求關閉後多久提醒一次、多久沒回應直接關閉。 */
   readonly closeTiming?: { readonly idleMs?: number; readonly remindMs?: number; readonly closeAfterMs?: number };
   /** 把圖片寫成文字說明（看圖模型）；未提供時圖片只標示存在。 */
@@ -170,6 +172,10 @@ function lastVisible(ticket: TicketRecord, transcript: readonly TranscriptMessag
 }
 
 /** 交給 AI 的客服單裡，AI 還沒有實際回覆過客戶時給代理的指示。 */
+/** Discord 的「打字中」約持續 10 秒；客戶一直在打字時最多多等 2 分鐘。 */
+const TYPING_WINDOW_MS = 11_000;
+const CUSTOMER_TYPING_MAX_WAIT_MS = 2 * 60_000;
+
 const FIRST_REPLY_NOTE = "這張客服單交給你處理，但你還沒有實際回覆過客戶（之前可能是真人客服在處理）。讀完整段對話後接續目前的狀況回覆客戶：問題還沒解決就依真人客服說過的內容繼續協助或追問需要的資料，不要推翻真人的說法、也不要重複他們已經說過的話；看起來已經解決就簡短確認客戶是否還需要協助，確認已解決時 resolved 設為 true。需要真人確認的事用 ask_staff。";
 
 /** 客服單協調器：狀態機、合併訊息、執行代理並套用它的決定。與 Discord 無關，可離線測試。 */
@@ -205,6 +211,9 @@ export class TicketCoordinator {
       for (const [channelId, timer] of this.#timers) {
         clearTimeout(timer);
         this.#timers.delete(channelId);
+        // 真人客服還在處理的客服單照正式規則不回（測試用：直接略過，不等 5 分鐘）。
+        if (this.#staffBusyUntil(channelId) !== null) continue;
+        this.#pendingSince.delete(channelId);
         void this.#enqueue(channelId, async () => { await this.#runTurn(channelId, {}); });
       }
       await Promise.all([...this.#queues.values()]);
@@ -285,16 +294,56 @@ export class TicketCoordinator {
     });
   }
 
-  #schedule(channelId: string): void {
+  #schedule(channelId: string, delayMs = this.deps.quietMs ?? 8_000): void {
     if (this.#disposed) return;
     clearTimeout(this.#timers.get(channelId));
+    if (!this.#pendingSince.has(channelId)) this.#pendingSince.set(channelId, Date.now());
     this.#timers.set(channelId, setTimeout(() => {
       this.#timers.delete(channelId);
+      const now = Date.now();
+      // 真人客服正在打字或剛說完話：先不回，等安靜下來再看客戶的訊息是否還沒有人回。
+      const busyUntil = this.#staffBusyUntil(channelId, now);
+      if (busyUntil !== null) { this.#schedule(channelId, busyUntil - now + 1_000); return; }
+      // 客戶還在打字（Discord 打字中約持續 10 秒）：等他打完再一起回；最多等 CUSTOMER_TYPING_MAX_WAIT_MS，避免一直不回。
+      const typingUntil = (this.#customerTypingAt.get(channelId) ?? 0) + TYPING_WINDOW_MS;
+      if (typingUntil > now && now - (this.#pendingSince.get(channelId) ?? now) < CUSTOMER_TYPING_MAX_WAIT_MS) {
+        this.#schedule(channelId, typingUntil - now + 1_000);
+        return;
+      }
+      this.#pendingSince.delete(channelId);
       void this.#enqueue(channelId, async () => { await this.#runTurn(channelId, {}); });
-    }, this.deps.quietMs ?? 8_000));
+    }, Math.max(0, delayMs)));
   }
 
-  /** 真人客服在客服單發言：代理讓出，直到客服交還。 */
+  /** 客戶訊息開始等待回覆的時間（客戶一直在打字時，用來限制最多等多久）。 */
+  readonly #pendingSince = new Map<string, number>();
+  readonly #customerTypingAt = new Map<string, number>();
+
+  /** 客戶在客服單打字：AI 等他打完再回（只影響還沒開始處理的回覆）。 */
+  customerTyping(channelId: string, at = Date.now()): void {
+    this.#customerTypingAt.set(channelId, Math.max(this.#customerTypingAt.get(channelId) ?? 0, at));
+  }
+
+  /** 真人客服最近在客服單打字或發言的時間（只存記憶體：重新啟動後最多讓 AI 早一點開口）。 */
+  readonly #staffActiveAt = new Map<string, number>();
+
+  /** 真人客服還在處理（打字中或剛說完話）時回傳 AI 可以再開口的時間，否則回傳 null。 */
+  #staffBusyUntil(channelId: string, now = Date.now()): number | null {
+    const at = this.#staffActiveAt.get(channelId);
+    const until = at === undefined ? 0 : at + (this.deps.staffQuietMs ?? 5 * 60_000);
+    return until > now ? until : null;
+  }
+
+  /** 真人客服在客服單打字（Discord 打字中事件，約每 10 秒一次）。 */
+  staffTyping(channelId: string, at = Date.now()): void {
+    if (this.deps.store.getTicket(channelId)?.state === "CLOSED") return;
+    this.#staffActiveAt.set(channelId, Math.max(this.#staffActiveAt.get(channelId) ?? 0, at));
+  }
+
+  /**
+   * 真人客服在客服單發言：AI 不再自動讓出（2026-12-17 擁有者決定），只在客服打字中或說完話 5 分鐘內暫停回覆；
+   * 之後客戶的訊息還沒有人回才由 AI 接續。要完全交給真人請按「直接接手」。
+   */
   staffMessage(message: { channelId: string; messageId: string; authorId: string; content: string; createdAt?: number; images?: readonly string[] }): void {
     const ticket = this.deps.store.getTicket(message.channelId);
     if (!ticket || ticket.state === "CLOSED") return;
@@ -303,14 +352,17 @@ export class TicketCoordinator {
       content: message.content.trim().slice(0, 4_000) || (images.length ? "（客服傳了圖片）" : ""), delivered: true,
       ...(message.createdAt ? { createdAt: message.createdAt } : {}), ...(images.length ? { images } : {}) });
     if (added && images.length) void this.noteImages(message.channelId, message.messageId);
-    clearTimeout(this.#timers.get(message.channelId));
-    this.#timers.delete(message.channelId);
+    this.staffTyping(message.channelId, message.createdAt ?? Date.now());
     if (ticket.state !== "HUMAN") {
-      this.deps.store.updateTicket(message.channelId, { state: "HUMAN" });
-      this.deps.store.clearCloseRequest(message.channelId);
-      // 客服直接在客服單處理：AI 先前的提問不再等待（否則交還後會一直卡在等真人回答）。
-      this.deps.store.cancelRelays(message.channelId);
-      this.deps.store.logEvent("human_takeover", message.channelId, { staffId: message.authorId });
+      if (!this.deps.store.eventsFor(message.channelId).some(event => event.type === "staff_replied")) {
+        this.deps.store.logEvent("staff_replied", message.channelId, { staffId: message.authorId });
+      }
+      // 客服直接在客服單處理：AI 先前的提問不再等待（客服在這裡說的話 AI 看得到）。
+      if (this.deps.store.openRelays(message.channelId).length) this.deps.store.cancelRelays(message.channelId);
+      if (ticket.closeRequestedAt !== null) {
+        this.deps.store.clearCloseRequest(message.channelId);
+        this.deps.store.logEvent("close_request_cancelled", message.channelId, { by: "staff" });
+      }
     } else if (ticket.closeRequestedAt !== null) {
       // 真人接手中的客服單也可能在等客戶同意關閉；客服再發言就取消。
       this.deps.store.clearCloseRequest(message.channelId);
@@ -451,6 +503,8 @@ export class TicketCoordinator {
     const { store, delivery } = this.deps;
     const ticket = store.getTicket(channelId);
     if (!ticket || !CLOSABLE_STATES.has(ticket.state)) return;
+    // 真人客服正在處理：這一輪不提醒、不判斷結單。
+    if (this.#staffBusyUntil(channelId, now) !== null) return;
     const human = ticket.state === "HUMAN";
     if (ticket.closeRequestedAt !== null) {
       const live = ticket.mode === "live";
@@ -876,6 +930,7 @@ export class TicketCoordinator {
     }
     const transcript = this.deps.store.transcript(channelId);
     if (!extra.staffAnswer && !extra.systemNote && lastVisible(ticket, transcript)?.role !== "customer") return null;
+    const turnStartedAt = Date.now();
     const pendingQuestions = this.deps.store.openRelays(channelId).map(withSupplements);
     const pendingActions: PendingActionView[] = this.deps.store.pendingActions(channelId).filter(action => action.status === "pending_customer")
       .map(action => ({ id: action.id, kind: action.kind, summary: `${actionLabel(action.kind)} ${JSON.stringify(action.params).slice(0, 300)}` }));
@@ -911,7 +966,14 @@ export class TicketCoordinator {
     const changed = !current || current.revision !== ticket.revision;
     // 這輪不會有訊息給客戶（結果作廢，或客戶只回「好的」而 AI 不回覆）：進度訊息也刪掉，避免留下沒有下文的進度。
     const silent = result.decision.type === "reply" && /^NO_REPLY\b/u.test(result.decision.text.trim()) && !result.decision.resolved;
-    await progress?.finish(changed || silent).catch(() => undefined);
+    // 回覆客戶訊息的這一輪，AI 思考期間真人客服開始打字或發言：作廢，等客服安靜下來再看還需不需要回。
+    const staffStepped = !extra.staffAnswer && !extra.systemNote && (this.#staffActiveAt.get(channelId) ?? 0) >= turnStartedAt;
+    await progress?.finish(changed || silent || staffStepped).catch(() => undefined);
+    if (staffStepped && !changed) {
+      this.#log({ event: "turn_discarded", channelId, reason: "staff_active" });
+      this.#schedule(channelId, 0);
+      return null;
+    }
     // 代理思考期間被真人接手或關閉：丟棄這次結果。
     if (!current || current.revision !== ticket.revision) {
       this.#log({ event: "turn_discarded", channelId, reason: "ticket_changed" });

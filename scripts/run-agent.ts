@@ -53,7 +53,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   const docPages = docs ? await loadDocPages(resolve(env.KB_INDEX_PATH || ".kb-index/passages.json")).catch(() => []) : [];
 
   const client = new Client({
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMembers],
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessageTyping],
     partials: [Partials.Message, Partials.Channel]
   });
   client.on(Events.Error, error => log({ event: "gateway_error", error: error.message }));
@@ -91,7 +91,8 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     ...(env.AGENT_TICKET_GREETING === "false" ? {} : { greet: true }),
     quietMs: Number(env.AGENT_QUIET_MS ?? 8_000),
     // 真人接手後客戶等多久沒人回由 AI 接回（分鐘，0 表示不自動接回）。
-    humanIdleMs: Number(env.AGENT_HUMAN_IDLE_MINUTES ?? 30) * 60_000
+    humanIdleMs: Number(env.AGENT_HUMAN_IDLE_MINUTES ?? 30) * 60_000,
+    staffQuietMs: Number(env.AGENT_STAFF_QUIET_MINUTES ?? 5) * 60_000
   });
   adapter.bind(coordinator);
   const detach = adapter.attach();

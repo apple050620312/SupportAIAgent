@@ -135,6 +135,7 @@ describe("真人接手後客戶久等", () => {
   it("客戶最新訊息超過 30 分鐘沒有客服回覆，AI 接回並回覆；客服有回就不接回", async () => {
     const h = harness({ decisions: [{ type: "reply", text: "我來接手協助你。", resolved: false }] });
     h.coordinator.staffMessage({ channelId: "c1", messageId: "s1", authorId: "staff", content: "我看一下", createdAt: h.clock.value });
+    h.store.updateTicket("c1", { state: "HUMAN" }); // 客服按「直接接手」（發言不再自動接手）
     expect(h.store.getTicket("c1")?.state).toBe("HUMAN");
     h.coordinator.customerMessage({ channelId: "c1", messageId: "q1", authorId: "cust", content: "請問好了嗎？", createdAt: h.clock.value });
     h.clock.value += 10 * 60_000;
@@ -148,6 +149,7 @@ describe("真人接手後客戶久等", () => {
 
     const answered = harness();
     answered.coordinator.staffMessage({ channelId: "c1", messageId: "s1", authorId: "staff", content: "我看一下", createdAt: answered.clock.value });
+    answered.store.updateTicket("c1", { state: "HUMAN" }); // 客服按「直接接手」（發言不再自動接手）
     answered.coordinator.customerMessage({ channelId: "c1", messageId: "q1", authorId: "cust", content: "好了嗎？", createdAt: answered.clock.value });
     answered.coordinator.staffMessage({ channelId: "c1", messageId: "s2", authorId: "staff", content: "快好了", createdAt: answered.clock.value + 60_000 });
     answered.clock.value += 60 * 60_000;
@@ -260,6 +262,7 @@ describe("結單缺口（2026-12-15）", () => {
     const h = harness({ judge: (_t, _m, _s, context) => { contexts.push(context); return Promise.resolve({ close: true, reason: "已說明" }); } });
     await h.say("怎麼加購？");
     h.coordinator.staffMessage({ channelId: "c1", messageId: "s1", authorId: "staff", content: "請重新開售後單", createdAt: h.clock.value });
+    h.store.updateTicket("c1", { state: "HUMAN" }); // 客服按「直接接手」（發言不再自動接手）
     h.clock.value += 13 * HOUR;
     await h.coordinator.sweepClosable(h.clock.value);
     expect(contexts).toHaveLength(0);
