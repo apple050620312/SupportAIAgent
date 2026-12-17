@@ -42,7 +42,22 @@ describe("verified WHMCS client candidate", () => {
     expect(JSON.stringify(result)).not.toContain("email");
   });
   it("未啟用（Inactive）的客戶取得唯讀身分", async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(json({ result: "success", client: { id: 1, status: "Inactive" } }));
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(json({ result: "success", client: { id: 1, status: "Inactive" } }))
+      .mockResolvedValueOnce(json({ result: "success", products: { product: [{ id: 7, clientid: 1, status: "Terminated" }] } }));
+    expect(await new VerifiedWhmcsCustomerResolver(candidates, config, fetchMock).resolveActor(actor)).toEqual({ ...customer, access: "read_only" });
+  });
+  it("客戶狀態還是 Inactive 但名下已有啟用中的服務（剛買新方案）：完整存取", async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(json({ result: "success", client: { id: 1, status: "Inactive" } }))
+      .mockResolvedValueOnce(json({ result: "success", products: { product: [{ id: 7, clientid: 1, status: "Terminated" }, { id: 8, clientid: 1, status: "Active" }] } }));
+    expect(await new VerifiedWhmcsCustomerResolver(candidates, config, fetchMock).resolveActor(actor)).toEqual(customer);
+    expect((fetchMock.mock.calls[1]![1]?.body as URLSearchParams).get("action")).toBe("GetClientsProducts");
+  });
+  it("別人的服務不算", async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(json({ result: "success", client: { id: 1, status: "Inactive" } }))
+      .mockResolvedValueOnce(json({ result: "success", products: { product: [{ id: 9, clientid: 2, status: "Active" }] } }));
     expect(await new VerifiedWhmcsCustomerResolver(candidates, config, fetchMock).resolveActor(actor)).toEqual({ ...customer, access: "read_only" });
   });
   it.each(["Closed", "Unknown", undefined])("rejects non-Active client state %s", async (status) => {
