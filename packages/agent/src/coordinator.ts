@@ -18,6 +18,10 @@ export interface TicketDelivery {
   /** 免責聲明與授權方式選擇（唯讀／每次詢問／交給 AI 審核／不同意）。 */
   postAccessRequest(ticket: TicketRecord): Promise<void>;
   showTyping?(ticket: TicketRecord): Promise<void>;
+  /** 對客服單裡的一則訊息加上或移除（只移除自己加的）表情回應。 */
+  react?(ticket: TicketRecord, messageId: string, emoji: string, op: "add" | "remove"): Promise<void>;
+  /** 這張客服單 AI 可以提及的人與身分組（每行一個，含顯示名稱）。 */
+  mentionables?(ticket: TicketRecord): Promise<string>;
   /** 透過開單機器人請求關閉（客戶按「同意」才關閉）。 */
   requestClose?(ticket: TicketRecord, reason: string): Promise<void>;
   /** 透過開單機器人直接關閉（只在請求關閉多日沒有回應時使用）。 */
@@ -809,6 +813,71 @@ export class TicketCoordinator {
     }).then(() => outcome);
   }
 
+  /** AI 自己加過、還在的表情回應（依事件紀錄推算）：key 是「訊息 ID 表情」。 */
+  #myReactions(channelId: string): Map<string, { messageId: string; emoji: string }> {
+    const current = new Map<string, { messageId: string; emoji: string }>();
+    for (const event of this.deps.store.eventsFor(channelId)) {
+      if (event.type !== "reacted" && event.type !== "reaction_removed") continue;
+      const data = event.data as { messageId?: unknown; emoji?: unknown } | null;
+      if (typeof data?.messageId !== "string" || typeof data.emoji !== "string") continue;
+      const key = `${data.messageId} ${data.emoji}`;
+      if (event.type === "reacted") current.set(key, { messageId: data.messageId, emoji: data.emoji });
+      else current.delete(key);
+    }
+    return current;
+  }
+
+  /**
+   * 表情回應工具（2026-12-17 擁有者要求）：AI 呼叫時馬上加上或移除，要用什麼表情由 AI 決定。
+   * 只能對這張單對話紀錄裡的客戶或真人訊息加，只能移除自己加過的；測試模式只記錄、不碰客戶的訊息。
+   */
+  #reactionTools(ticket: TicketRecord, transcript: readonly TranscriptMessage[]): Pick<AgentTurnInput, "onReaction" | "myReactions"> {
+    if (!this.deps.delivery.react) return {};
+    const channelId = ticket.channelId;
+    const latestCustomer = transcript.findLast(message => message.role === "customer");
+    const mine = this.#myReactions(channelId);
+    const byId = new Map(transcript.map(message => [message.id, message]));
+    const lines = [...mine.values()].map(({ messageId, emoji }) => {
+      const message = byId.get(messageId);
+      const quote = message ? `「${message.content.replace(/\s+/gu, " ").slice(0, 30)}」` : "（較早的訊息）";
+      return `- message_id ${messageId}${message?.id === latestCustomer?.id ? "（客戶最新的訊息）" : ""}${quote}：${emoji}`;
+    });
+    return {
+      ...(lines.length ? { myReactions: lines.join("\n") } : {}),
+      onReaction: async ({ op, emoji, messageId }) => {
+        const id = messageId ?? latestCustomer?.id;
+        const target = id ? byId.get(id) : undefined;
+        if (!id || !target || (target.role !== "customer" && target.role !== "staff")) throw new Error("找不到可以加表情的訊息");
+        const key = `${id} ${emoji}`;
+        const live = this.deps.store.getTicket(channelId)?.mode === "live";
+        if (op === "remove" && !this.#myReactions(channelId).has(key)) throw new Error("你沒有在這則訊息加過這個表情");
+        if (op === "add" && this.#myReactions(channelId).has(key)) return;
+        if (live) await this.deps.delivery.react!(ticket, id, emoji, op);
+        this.deps.store.logEvent(op === "add" ? "reacted" : "reaction_removed", channelId, { messageId: id, emoji, delivered: live });
+      }
+    };
+  }
+
+  /**
+   * 客服輸入要說的話，AI 依這張單的上下文整理後，以 AI 的身分發給客戶（2026-12-17 擁有者要求）。
+   * 真人接手中的單也能用，而且不會改變接手狀態；內容只適用這次，不學習。
+   */
+  adminRelay(channelId: string, staffId: string, content: string): Promise<string> {
+    let outcome = "找不到這張客服單。";
+    const text = content.trim();
+    return this.#enqueue(channelId, async () => {
+      const ticket = this.deps.store.getTicket(channelId);
+      if (!ticket) return;
+      if (ticket.state === "CLOSED") { outcome = "這張客服單已經關閉。"; return; }
+      if (!text) { outcome = "請輸入要轉達的內容。"; return; }
+      this.deps.store.logEvent("staff_relayed", channelId, { staffId });
+      const reply = await this.#runTurn(channelId, { allowHuman: true, staffAnswer: { scope: "once", answer: text,
+        question: "（不是回答你的提問）客服在客服單裡請你把下面這段話轉達給客戶。依對話上下文整理成通順、完整的回覆，直接用 reply_to_customer 回覆客戶，不要再問真人或請求操作。" } });
+      outcome = !reply ? "AI 這次沒有發出訊息（可能判斷不適合直接轉達），請改用一般方式回覆。"
+        : reply.delivered ? `✅ 已發給客戶：\n${reply.text}` : `🧪 測試模式，已貼到預覽討論串：\n${reply.text}`;
+    }).then(() => outcome);
+  }
+
   /** 立刻做一次結單判斷；可以結單就送出結單請求。 */
   adminJudgeClose(channelId: string, staffId: string, now = Date.now()): Promise<string> {
     let outcome = "找不到這張客服單。";
@@ -916,10 +985,11 @@ export class TicketCoordinator {
   }
 
   /** 執行一輪；有回覆客戶時回傳那則訊息。 */
-  async #runTurn(channelId: string, extra: { staffAnswer?: { question: string; answer: string; scope?: "general" | "once" }; systemNote?: string; depth?: number }):
+  async #runTurn(channelId: string, extra: { staffAnswer?: { question: string; answer: string; scope?: "general" | "once" }; systemNote?: string; depth?: number;
+    /** 客服用「請ai轉達」時，真人接手中的客服單也照樣處理 */ allowHuman?: boolean }):
   Promise<{ messageId: string; text: string; delivered: boolean } | null> {
     const ticket = this.deps.store.getTicket(channelId);
-    if (!ticket || !ACTIVE_STATES.has(ticket.state)) return null;
+    if (!ticket || !(ACTIVE_STATES.has(ticket.state) || (extra.allowHuman && ticket.state === "HUMAN"))) return null;
     const depth = extra.depth ?? 0;
     if (depth >= MAX_CHAIN) {
       // 連續自動處理太多輪：停下來請真人看。
@@ -938,6 +1008,7 @@ export class TicketCoordinator {
     let account: Awaited<ReturnType<CoordinatorDependencies["tools"]>>;
     try { account = await this.deps.tools(ticket); }
     catch { account = { tools: null, unavailableReason: "帳戶系統暫時無法連線" }; }
+    const mentionables = await this.deps.delivery.mentionables?.(ticket).catch(() => undefined);
     const startedAt = Date.now();
     const progress = this.deps.delivery.toolProgress?.(ticket, replySources(transcript));
     let result;
@@ -948,6 +1019,8 @@ export class TicketCoordinator {
         ...(this.deps.serverChannels?.() ? { serverChannels: this.deps.serverChannels()! } : {}),
         ...(extra.staffAnswer ? { staffAnswer: extra.staffAnswer } : {}),
         ...(extra.systemNote ? { systemNote: extra.systemNote } : {}),
+        ...(mentionables ? { mentionables } : {}),
+        ...this.#reactionTools(ticket, transcript),
         ...(account.unavailableReason ? { accountUnavailableReason: account.unavailableReason } : {}),
         ...(pendingQuestions.length ? { pendingQuestions } : {}),
         ...(pendingActions.length ? { pendingActions } : {}),
@@ -987,8 +1060,11 @@ export class TicketCoordinator {
   }
 
   async #deliver(ticket: TicketRecord, kind: "reply" | "notice" | "action", text: string, note?: string, createdAt?: number,
-    reply?: { readonly replyTo: string; readonly ping: boolean }, suggestions?: readonly string[]): Promise<{ messageId: string; text: string; delivered: boolean }> {
+    replyTarget?: { readonly replyTo: string; readonly ping: boolean } | "latest", suggestions?: readonly string[]): Promise<{ messageId: string; text: string; delivered: boolean }> {
     const at = createdAt === undefined ? {} : { createdAt };
+    // 這輪結束時給客戶的訊息（查完工具之後的那一則）：以回覆客戶最新訊息的方式送出並 @ 他；最新一則不是客戶的就照常送出。
+    const latest = replyTarget === "latest" ? lastVisible(ticket, this.deps.store.transcript(ticket.channelId, 20)) : undefined;
+    const reply = replyTarget === "latest" ? (latest?.role === "customer" ? { replyTo: latest.id, ping: true } : undefined) : replyTarget;
     const delivered = ticket.mode === "live";
     const offered = suggestions?.length ? suggestions : undefined;
     // 測試模式把建議追問寫在預覽的備註裡，給客服看 AI 會附哪些按鈕。
@@ -1012,12 +1088,10 @@ export class TicketCoordinator {
           store.logEvent("reply_skipped", ticket.channelId, skipped?.role === "customer" ? { messageId: skipped.id } : undefined);
           return null;
         }
-        // 以回覆客戶最新訊息的方式通知他：代理要求時，或客戶的訊息已經等了 5 分鐘以上（多半已經離開）。
+        // 2026-12-17 擁有者要求：結束這輪的回覆一律以回覆客戶最新訊息的方式送出並 @ 他（工具進度不提及）。
         const latest = lastVisible(ticket, store.transcript(ticket.channelId, 20));
-        const customerMessage = latest?.role === "customer" ? latest : undefined;
-        const ping = !!customerMessage && (decision.ping === true || Date.now() - customerMessage.createdAt > 5 * 60_000);
-        const sent = await this.#deliver(ticket, "reply", decision.text, undefined, undefined, ping ? { replyTo: customerMessage.id, ping: true } : undefined,
-          decision.suggestions);
+        const ping = latest?.role === "customer";
+        const sent = await this.#deliver(ticket, "reply", decision.text, undefined, undefined, "latest", decision.suggestions);
         store.logEvent("reply", ticket.channelId, { resolved: decision.resolved, ...(ping ? { ping: true } : {}),
           ...(decision.suggestions?.length ? { suggestions: decision.suggestions.length } : {}) });
         if (decision.resolved) await this.#requestClose(ticket, "問題已解決");
@@ -1028,13 +1102,13 @@ export class TicketCoordinator {
         const open = store.openRelays(ticket.channelId).at(-1);
         if (open) {
           const supplemented = store.supplementRelay(open.id, decision.question, { urgent: decision.urgent === true }) ?? open;
-          await this.#deliver(ticket, "notice", decision.customerNotice, `已補充到管理頻道的提問：${decision.question}`);
+          await this.#deliver(ticket, "notice", decision.customerNotice, `已補充到管理頻道的提問：${decision.question}`, undefined, "latest");
           store.logEvent("ask_staff", ticket.channelId, { relayId: open.id, supplement: true });
           await this.deps.staff.supplementQuestion?.(store.getTicket(ticket.channelId)!, supplemented, decision.question).catch(() => undefined);
           return null;
         }
         const relay = store.createRelay(ticket.channelId, decision.question, this.#context(ticket), { urgent: decision.urgent === true });
-        await this.#deliver(ticket, "notice", decision.customerNotice, `已向管理頻道提問：${decision.question}`);
+        await this.#deliver(ticket, "notice", decision.customerNotice, `已向管理頻道提問：${decision.question}`, undefined, "latest");
         store.updateTicket(ticket.channelId, { state: "WAITING_STAFF" }, ticket.revision);
         store.logEvent("ask_staff", ticket.channelId, { relayId: relay.id, urgent: decision.urgent === true });
         const messageId = await this.deps.staff.askStaff(store.getTicket(ticket.channelId)!, relay);
@@ -1045,7 +1119,7 @@ export class TicketCoordinator {
         await this.#requestAction(ticket, decision, depth);
         return null;
       case "access": {
-        await this.#deliver(ticket, "notice", decision.customerNotice, "請客戶閱讀免責聲明並選擇授權方式");
+        await this.#deliver(ticket, "notice", decision.customerNotice, "請客戶閱讀免責聲明並選擇授權方式", undefined, "latest");
         await this.deps.delivery.postAccessRequest(store.getTicket(ticket.channelId)!);
         store.logEvent("permission_set", ticket.channelId, { requested: true });
         return null;
@@ -1058,7 +1132,7 @@ export class TicketCoordinator {
         const genuine = decision.approve ? recent.includes(quote) : recent.some(text => text.includes(quote));
         if (!action || action.channelId !== ticket.channelId || action.status !== "pending_customer" || quote.length < 1 || !genuine) {
           this.#log({ event: "confirm_rejected", channelId: ticket.channelId, actionId: decision.actionId });
-          return this.#deliver(ticket, "reply", `想確認一下：要我執行「${action ? actionLabel(action.kind) : "這個操作"}」嗎？可以直接按上方的按鈕，或回覆「同意」或「取消」。`);
+          return this.#deliver(ticket, "reply", `想確認一下：要我執行「${action ? actionLabel(action.kind) : "這個操作"}」嗎？可以直接按上方的按鈕，或回覆「同意」或「取消」。`, undefined, undefined, "latest");
         }
         await this.#decide(action.id, decision.approve, { kind: "customer", id: ticket.customerId }, depth);
         return null;
@@ -1080,14 +1154,14 @@ export class TicketCoordinator {
     const spec = actionSpec(kind);
     const serviceRef = decision.serviceRef ?? ticket.serviceRef ?? (isStaffAction(kind) ? "account" : null);
     if (!serviceRef) {
-      await this.#deliver(ticket, "reply", "請問你要操作的是哪一台伺服器？告訴我服務名稱，我就幫你處理。");
+      await this.#deliver(ticket, "reply", "請問你要操作的是哪一台伺服器？告訴我服務名稱，我就幫你處理。", undefined, undefined, "latest");
       return;
     }
     const params = { ...decision.params };
     const summary = `${label} ${JSON.stringify(params).slice(0, 300)}`;
     if (isStaffAction(kind)) {
       // 審核訂單等帳務操作一律由客服核准，不受客戶授權模式影響。
-      await this.#deliver(ticket, "action", decision.customerNotice, `等待客服核准：${summary}`);
+      await this.#deliver(ticket, "action", decision.customerNotice, `等待客服核准：${summary}`, undefined, "latest");
       const fresh = store.getTicket(ticket.channelId)!;
       const waiting = store.updateTicket(ticket.channelId, { state: "WAITING_APPROVAL" }, fresh.revision) ?? fresh;
       const action = store.createAction({ channelId: ticket.channelId, kind, serviceRef, params, risk: "high",
@@ -1099,19 +1173,19 @@ export class TicketCoordinator {
     const mode = store.getTicket(ticket.channelId)?.permissionMode ?? null;
     if (mode === null) {
       this.#intents.set(ticket.channelId, summary);
-      await this.#deliver(ticket, "notice", decision.customerNotice, `需要先取得授權：${summary}`);
+      await this.#deliver(ticket, "notice", decision.customerNotice, `需要先取得授權：${summary}`, undefined, "latest");
       await this.deps.delivery.postAccessRequest(store.getTicket(ticket.channelId)!);
       return;
     }
     if (mode === "read_only" || mode === "declined") {
       await this.#deliver(ticket, "reply", mode === "read_only"
         ? `這張客服單目前是唯讀模式，我只能查看、不能修改，所以沒有執行「${label}」。如果你希望我幫你處理，請直接告訴我你授權我修改（例如「我授權你幫我改」），我會照你選的方式進行。`
-        : `你先前選擇不讓 AI 操作伺服器，所以我沒有執行「${label}」。如果改變主意，告訴我「我同意讓 AI 處理」就可以。`);
+        : `你先前選擇不讓 AI 操作伺服器，所以我沒有執行「${label}」。如果改變主意，告訴我「我同意讓 AI 處理」就可以。`, undefined, undefined, "latest");
       return;
     }
     const risk = spec?.destructive ? "high" : "low";
     if (mode === "ask" || !this.deps.reviewer) {
-      await this.#deliver(ticket, "action", decision.customerNotice, `等待客戶同意：${summary}`);
+      await this.#deliver(ticket, "action", decision.customerNotice, `等待客戶同意：${summary}`, undefined, "latest");
       const fresh = store.getTicket(ticket.channelId)!;
       const action = store.createAction({ channelId: ticket.channelId, kind, serviceRef, params, risk,
         reason: decision.reason, status: "pending_customer", ticketRevision: fresh.revision });
@@ -1120,7 +1194,7 @@ export class TicketCoordinator {
       return;
     }
     // 交給 AI 審核：審核模型決定後直接執行。
-    await this.#deliver(ticket, "action", decision.customerNotice, `交給審核模型：${summary}`);
+    await this.#deliver(ticket, "action", decision.customerNotice, `交給審核模型：${summary}`, undefined, "latest");
     const fresh = store.getTicket(ticket.channelId)!;
     const action = store.createAction({ channelId: ticket.channelId, kind, serviceRef, params, risk,
       reason: decision.reason, status: "pending_review", ticketRevision: fresh.revision });

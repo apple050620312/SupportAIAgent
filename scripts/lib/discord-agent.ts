@@ -1,5 +1,5 @@
 import {
-  ButtonStyle, ChannelType, ComponentType, Events, LabelBuilder, MessageFlags, ModalBuilder, PermissionFlagsBits, SectionBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle,
+  ButtonStyle, ChannelType, ComponentType, Events, LabelBuilder, MessageFlags, ModalBuilder, OverwriteType, PermissionFlagsBits, SectionBuilder, TextDisplayBuilder, TextInputBuilder, TextInputStyle,
   type ButtonInteraction, type ChatInputCommandInteraction, type Client, type Guild, type GuildMember, type Interaction, type Message, type ModalSubmitInteraction,
   type PartialMessage, type TextChannel, type ThreadChannel, type Typing
 } from "discord.js";
@@ -353,7 +353,7 @@ export class DiscordAgentAdapter {
           // 建議追問附在最後一段下方（一般按鈕列；回覆本身維持一般訊息內文，連結預覽才會出現）。
           const offer = index === chunks.length - 1 && suggestions.length ? { components: [suggestionRow(suggestions)] } : {};
           const sent = await channel.send({ content, ...reply, ...offer,
-            allowedMentions: { ...this.#ticketMentions(ticket, text), repliedUser: !first && options?.ping === true } });
+            allowedMentions: { ...await this.#ticketMentions(ticket, content), repliedUser: !first && options?.ping === true } });
           if (offer.components) this.#suggestionMessages.set(ticket.channelId, sent.id);
           first ??= sent.id;
           ids.push(sent.id);
@@ -403,6 +403,12 @@ export class DiscordAgentAdapter {
         }
       },
       showTyping: async ticket => { await (await this.#textChannel(ticket.channelId)).sendTyping(); },
+      mentionables: ticket => this.#mentionList(ticket),
+      react: async (ticket, messageId, emoji, op) => {
+        const message = await (await this.#textChannel(ticket.channelId)).messages.fetch(messageId);
+        if (op === "add") await message.react(emoji);
+        else await message.reactions.resolve(emoji)?.users.remove(this.client.user!.id);
+      },
       // 結單透過開單機器人（Coffee-Host/ticket 的 events/aiTicketBridge.js）：送出指令訊息，由它貼出請求或關閉，並刪除指令訊息。
       requestClose: async (ticket, reason) => { await this.#ticketBotCommand(ticket, "close-request", reason); },
       forceClose: async (ticket, reason) => { await this.#ticketBotCommand(ticket, "close", reason); },
@@ -431,12 +437,57 @@ export class DiscordAgentAdapter {
     };
   }
 
-  /** AI 在客服單可以通知的對象：文字中提及、且是這張單的客戶或發言過的人；身分組只限客服與管理員。 */
-  #ticketMentions(ticket: TicketRecord, text: string): { users: string[]; roles: string[] } {
-    const participants = new Set([ticket.customerId, ...this.store.transcript(ticket.channelId, 200).map(message => message.authorId).filter((id): id is string => !!id)]);
-    const users = [...new Set([...text.matchAll(/<@!?(\d{17,20})>/gu)].map(match => match[1]!))].filter(id => participants.has(id)).slice(0, 5);
-    const allowedRoles = new Set([this.config.adminRoleId, ...this.config.staffRoleIds]);
-    const roles = [...new Set([...text.matchAll(/<@&(\d{17,20})>/gu)].map(match => match[1]!))].filter(id => allowedRoles.has(id)).slice(0, 2);
+  /**
+   * AI 在這張客服單可以提及的人：客戶、在單裡發言過的人、回答過這張單提問的客服，以及被加進這個頻道的成員
+   * （開單機器人用頻道權限加人）。身分組只限客服與管理員。
+   */
+  async #mentionTargets(ticket: TicketRecord): Promise<{ users: Map<string, string>; roles: Map<string, string> }> {
+    const users = new Map<string, string>([[ticket.customerId, "客戶"]]);
+    for (const message of this.store.transcript(ticket.channelId, 200)) {
+      if (message.authorId && !users.has(message.authorId)) users.set(message.authorId, message.role === "staff" ? "真人客服" : "這張單的成員");
+    }
+    for (const relay of this.store.answeredRelays(ticket.channelId)) {
+      if (relay.answeredBy && !users.has(relay.answeredBy)) users.set(relay.answeredBy, "回答過這張單提問的真人客服");
+    }
+    const channel = await this.#textChannel(ticket.channelId).catch(() => null);
+    for (const overwrite of channel?.permissionOverwrites.cache.values() ?? []) {
+      if (overwrite.type === OverwriteType.Member && overwrite.id !== this.client.user?.id && !users.has(overwrite.id)
+        && overwrite.allow.has(PermissionFlagsBits.ViewChannel)) users.set(overwrite.id, "被加進這張單的成員");
+    }
+    const guild = this.#guild();
+    const roles = new Map<string, string>();
+    for (const id of [this.config.adminRoleId, ...this.config.staffRoleIds]) {
+      const role = guild.roles.cache.get(id);
+      if (role) roles.set(id, `${role.name}（${id === this.config.adminRoleId ? "管理員" : "客服"}身分組）`);
+    }
+    return { users, roles };
+  }
+
+  /** 給代理看的可提及清單：每人附 Discord 顯示名稱，讓客戶用名字稱呼某人時對得上。 */
+  async #mentionList(ticket: TicketRecord): Promise<string> {
+    const { users, roles } = await this.#mentionTargets(ticket);
+    const guild = this.#guild();
+    const lines: string[] = [];
+    for (const [id, role] of [...users].slice(0, 15)) {
+      const member = guild.members.cache.get(id) ?? await this.#member(id);
+      if (member?.user.bot) continue;
+      lines.push(`- <@${id}> ${member?.displayName ?? "（已離開伺服器）"}：${role}`);
+    }
+    for (const [id, label] of roles) lines.push(`- <@&${id}> ${label}`);
+    return lines.join("\n");
+  }
+
+  /** 實際發出通知的對象：只限可提及清單裡的人與身分組，每則最多 5 人、2 個身分組；被擋下的寫進 log 方便排查。 */
+  async #ticketMentions(ticket: TicketRecord, text: string): Promise<{ users: string[]; roles: string[] }> {
+    const { users: allowedUsers, roles: allowedRoles } = await this.#mentionTargets(ticket);
+    const wantedUsers = [...new Set([...text.matchAll(/<@!?(\d{17,20})>/gu)].map(match => match[1]!))];
+    const wantedRoles = [...new Set([...text.matchAll(/<@&(\d{17,20})>/gu)].map(match => match[1]!))];
+    const users = wantedUsers.filter(id => allowedUsers.has(id)).slice(0, 5);
+    const roles = wantedRoles.filter(id => allowedRoles.has(id)).slice(0, 2);
+    if (users.length < wantedUsers.length || roles.length < wantedRoles.length) {
+      this.log({ event: "mention_blocked", channelId: ticket.channelId,
+        users: wantedUsers.filter(id => !users.includes(id)), roles: wantedRoles.filter(id => !roles.includes(id)) });
+    }
     return { users, roles };
   }
 
@@ -867,6 +918,16 @@ export class DiscordAgentAdapter {
           .catch((error: unknown) => `⚠️ 執行失敗：${error instanceof Error ? error.message.slice(0, 300) : "未知錯誤"}`);
         this.log({ event: "admin_force", channelId: ticket.channelId, action, staffId });
         await interaction.editReply({ flags: MessageFlags.IsComponentsV2, components: cards({ accent: ACCENT.info, header: "🛠️ **強制動作**", body: clip(text) }), allowedMentions: noMentions });
+        return;
+      }
+      case "relay": {
+        const ticket = this.store.getTicket(interaction.channelId);
+        if (!ticket) return reply({ body: "請在 AI 管理的客服單頻道裡使用這個指令。" });
+        await interaction.deferReply({ flags: EPHEMERAL_V2 });
+        const text = await this.#agent.adminRelay(ticket.channelId, interaction.user.id, interaction.options.getString("content", true))
+          .catch((error: unknown) => `⚠️ 執行失敗：${error instanceof Error ? error.message.slice(0, 300) : "未知錯誤"}`);
+        this.log({ event: "admin_relay", channelId: ticket.channelId, staffId: interaction.user.id });
+        await interaction.editReply({ flags: MessageFlags.IsComponentsV2, components: cards({ accent: ACCENT.info, header: "📨 **請 AI 轉達**", body: clip(text) }), allowedMentions: noMentions });
         return;
       }
       case "return": {

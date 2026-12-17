@@ -234,11 +234,11 @@ describe("網址與後面的文字分開", () => {
 });
 
 describe("回覆並通知客戶（reply mention）", () => {
-  it("即時對話不通知；客戶訊息等了 5 分鐘以上或代理要求時，回覆那則訊息並通知", async () => {
+  it("結束這輪的回覆一律回覆客戶最新的訊息並通知他（2026-12-17）", async () => {
     const h = harness({ decisions: [{ type: "reply", text: "馬上回", resolved: false }, { type: "reply", text: "晚點回", resolved: false },
-      { type: "reply", text: "操作完成", resolved: false, ping: true }] });
+      { type: "reply", text: "操作完成", resolved: false }] });
     await h.say("問題一");
-    expect(h.replies.at(-1)).toBeNull();
+    expect(h.replies.at(-1)).toMatchObject({ ping: true });
     // 客戶的訊息等了 10 分鐘才有人處理（例如真人接手後交還）。
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
@@ -380,5 +380,20 @@ describe("結單缺口（2026-12-15）", () => {
     expect(h.store.getTicket("c1")?.state).toBe("WAITING_STAFF");
     expect(h.store.openRelays("c1")).toHaveLength(1);
     expect(h.requests).toEqual([]);
+  });
+});
+
+describe("請 AI 轉達（2026-12-17）", () => {
+  it("真人接手中也能請 AI 依上下文轉達，發出後仍維持真人接手；已關閉的單不處理", async () => {
+    const h = harness({ decisions: [{ type: "reply", text: "第一題的回覆", resolved: false }, { type: "reply", text: "你好，退款已經處理好了，約 3～5 個工作天入帳。", resolved: false }] });
+    await h.say("退款好了嗎");
+    h.store.updateTicket("c1", { state: "HUMAN" });
+    const outcome = await h.coordinator.adminRelay("c1", "staff1", "退款好了 3-5天");
+    expect(outcome).toContain("已發給客戶");
+    expect(h.sent.at(-1)).toBe("你好，退款已經處理好了，約 3～5 個工作天入帳。");
+    expect(h.store.getTicket("c1")?.state).toBe("HUMAN");
+    expect(h.store.eventsFor("c1").some(event => event.type === "staff_relayed")).toBe(true);
+    h.store.updateTicket("c1", { state: "CLOSED" });
+    expect(await h.coordinator.adminRelay("c1", "staff1", "再補充")).toBe("這張客服單已經關閉。");
   });
 });

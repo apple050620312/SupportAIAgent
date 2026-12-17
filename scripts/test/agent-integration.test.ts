@@ -6,7 +6,7 @@ import { HostingSupportService } from "../../apps/support-core/dist/src/services
 import { UpstreamUnavailableError, upstreamDiagnostic } from "../../apps/support-core/dist/src/domain/errors.js";
 import { coreActionExecutor, validateActionParams, customerToolsFor, failureCause, mutationFor, publicFailure, stripDocImages } from "../lib/agent-services.js";
 import { chunkText, isClosedNotice, parseOpening } from "../lib/discord-agent.js";
-import { PUBLIC_CASUAL_PROBABILITY, isHostingQuestion } from "../lib/public-agent.js";
+import { PUBLIC_CASUAL_PROBABILITY, isHostingQuestion, publicMention } from "../lib/public-agent.js";
 
 const CUSTOMER = "123456789012345678";
 const OTHER = "223456789012345678";
@@ -190,5 +190,14 @@ describe("公開頻道", () => {
 describe("文件知識", () => {
   it("移除圖片語法，只留文字", () => {
     expect(stripDocImages("步驟一\n![面板截圖](https://x/a.png)\n\n\n步驟二<img src=\"b.png\"/>")).toBe("步驟一\n\n步驟二");
+  });
+});
+
+describe("公開頻道提及（2026-12-17）", () => {
+  it("最多通知一個對話裡出現過的人，身分組與沒出現過的人都不通知", () => {
+    const people = new Set(["111111111111111111", "222222222222222222"]);
+    expect(publicMention("<@999999999999999999> 跟 <@222222222222222222> 還有 <@111111111111111111>", people)).toEqual(["222222222222222222"]);
+    expect(publicMention("<@&333333333333333333> 請看", people)).toEqual([]);
+    expect(publicMention("沒有提及", people)).toEqual([]);
   });
 });

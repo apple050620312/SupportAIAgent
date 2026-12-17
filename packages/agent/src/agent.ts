@@ -75,8 +75,23 @@ export function separateUrls(text: string): string {
   return text.replace(/(https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+)(?=[^\sA-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%>`*_|])/gu, "$1 ");
 }
 
+/** 不顯示在工具進度的工具。 */
+const HIDDEN_FROM_PROGRESS = new Set(["react_to_message", "remove_reaction"]);
+
+const reactionSchema = jsonSchema<{ emoji: string; message_id?: string }>({ type: "object", properties: {
+  emoji: { type: "string", minLength: 1, maxLength: 16, description: "一個 Unicode 表情符號，例如 👍" },
+  message_id: { type: "string", maxLength: 24, description: "要加或移除表情的訊息 ID（取自「你加過的表情回應」）；省略就是客戶最新的訊息" }
+}, required: ["emoji"], additionalProperties: false });
+
+
+/** 是否為單一個 Unicode 表情（含膚色、變體選擇字元、ZWJ 組合與國旗）；不接受文字或伺服器自訂表情。 */
+export function isSingleEmoji(value: string): boolean {
+  const segments = [...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(value)];
+  return segments.length === 1 && /^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3)/u.test(value);
+}
+
 function cleanCustomerText(text: string): string {
-  // 不允許 @everyone／@here；個人與身分組提及保留（客服單內會發通知，公開頻道只顯示不通知）。移除模型可能留下的知識代號。
+  // 不允許 @everyone／@here；個人與身分組提及保留（客服單內可通知個人與客服身分組，公開頻道最多通知一個人）。移除模型可能留下的知識代號。
   return separateUrls(text).replace(/@(everyone|here)/gu, "@​$1").replace(/\s*\[K\d+\]/gu, "").trim();
 }
 
@@ -246,12 +261,39 @@ export class SupportAgent {
         })
       } : {}),
       ...(input.tools ? this.#accountTools(input.tools, record, optionalService) : {}),
+      // 表情回應（2026-12-17 擁有者要求）：不是結束動作、不顯示在工具進度；要加什麼表情由 AI 決定。
+      ...(input.onReaction ? (() => {
+        const react = input.onReaction;
+        let count = 0;
+        const run = async (op: "add" | "remove", emoji: string, messageId?: string): Promise<string | { error: string }> => {
+          const value = emoji.trim();
+          if (!isSingleEmoji(value)) return { error: "只能用一個 Unicode 表情符號" };
+          if (++count > 6) return { error: "這輪的表情回應已經夠多了" };
+          const id = messageId?.trim();
+          return react({ op, emoji: value, ...(id ? { messageId: id } : {}) }).then(() => op === "add" ? "已加上" : "已移除",
+            (error: unknown) => ({ error: error instanceof Error ? error.message : "表情回應失敗" }));
+        };
+        return {
+          react_to_message: tool({
+            description: "對一則訊息加上 Discord 表情回應（reaction），馬上生效，預設是客戶最新的訊息。不會結束這輪，之後仍要用結束動作收尾。"
+              + "要不要加、加什麼由你決定，常見用法（參考 Hermes Agent）：開始查資料或處理需要一點時間時先加 👀 表示收到了，處理完用 remove_reaction 拿掉 👀 再加 ✅（成功）或 ❌（失敗、做不到）；"
+              + "客戶道謝可以加 ❤️ 或 🙏；問題解決可以加 🎉。客戶只是道謝或回「好的」而你沒有新內容要說時，可以只加表情並回 NO_REPLY。不要每則訊息都加。",
+            inputSchema: reactionSchema,
+            execute: ({ emoji, message_id }) => run("add", emoji, message_id)
+          }),
+          remove_reaction: tool({
+            description: "移除你自己加過的表情回應（見「你加過的表情回應」），例如處理完把 👀 拿掉換成 ✅。預設是客戶最新的訊息。不會結束這輪。",
+            inputSchema: reactionSchema,
+            execute: ({ emoji, message_id }) => run("remove", emoji, message_id)
+          })
+        };
+      })() : {}),
       reply_to_customer: tool({
         description: "結束這輪並回覆客戶（回答、步驟、追問或寒暄）。",
         inputSchema: jsonSchema<{ message: string; resolved?: boolean; ping?: boolean; suggestions?: string[] }>({ type: "object", properties: {
           message: { type: "string", minLength: 1, maxLength: 3_500, description: "要發給客戶的完整訊息" },
           resolved: { type: "boolean", description: "客戶的問題已確認解決時為 true" },
-          ping: { type: "boolean", description: "以回覆（reply）客戶最新那則訊息的方式送出並通知他。客戶可能已經離開時用（例如轉達真人的回答、操作完成、等了一段時間才有結果），一來一往的即時對話不用" },
+          ping: { type: "boolean", description: "（可省略）回覆一律會以回覆客戶最新訊息的方式送出並通知他" },
           suggestions: { type: "array", maxItems: 3, items: { type: "string", minLength: 2, maxLength: 40 },
             description: "客戶看完這則回覆後最可能接著問的 0～3 個追問、補問或下一步問題，會顯示成按鈕讓客戶一鍵送出。用客戶的口吻寫成可以直接送出的短問句（約 20 字內），要具體貼合這次對話，不要重複回覆已經講清楚的內容。問題已解決、只是寒暄、正在等客戶提供資料或回覆同意時不要給" }
         }, required: ["message"], additionalProperties: false }),
@@ -325,7 +367,7 @@ export class SupportAgent {
       let seq = 0;
       for (const [name, entry] of Object.entries(tools)) {
         const original = entry.execute;
-        if (!original) continue;
+        if (!original || HIDDEN_FROM_PROGRESS.has(name)) continue;
         entry.execute = async (args: unknown, options: Parameters<typeof original>[1]) => {
           const id = `${name}#${++seq}`;
           const shown = args && typeof args === "object" ? args as Record<string, unknown> : {};

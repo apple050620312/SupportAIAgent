@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { MockLanguageModelV4 } from "ai/test";
 import { AgentStore, type ActionRecord, type KnowledgeEntry, type PermissionMode, type TicketRecord, type TranscriptMessage } from "@support-ai-agent/store";
 import {
-  KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, ToolFailure, scrubPersonalData,
+  KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, ToolFailure, isSingleEmoji, scrubPersonalData,
   type ActionReviewer, type CustomerTools, type KnowledgeRetriever, type Learner, type StaffChannel, type TicketDelivery
 } from "@support-ai-agent/agent";
 
@@ -714,5 +714,81 @@ describe("開單問候（程式只叫 AI 查資料並打招呼）", () => {
     replay.open(false);
     await replay.coordinator.idle();
     expect(replay.sent).toEqual([]);
+  });
+});
+
+describe("可以提及的對象（2026-12-17）", () => {
+  it("把可提及的人與身分組（含顯示名稱）放進提示詞", async () => {
+    const store = new AgentStore(":memory:");
+    const mock = new MockLanguageModelV4({ doGenerate: [call("reply_to_customer", { message: "好的" })] });
+    const coordinator = new TicketCoordinator({
+      store, knowledge: noKnowledge, quietMs: 0, agent: new SupportAgent({ model: mock }),
+      delivery: {
+        sendToCustomer: () => Promise.resolve("out-1"), postPreview: () => Promise.resolve("p-1"),
+        postActionConfirmation: () => Promise.resolve(), postAccessRequest: () => Promise.resolve(),
+        mentionables: () => Promise.resolve("- <@111111111111111111> 小明：客戶\n- <@&222222222222222222> 客服（客服身分組）")
+      },
+      staff: { askStaff: () => Promise.resolve(undefined), requestApproval: () => Promise.resolve() },
+      tools: () => Promise.resolve({ tools: null })
+    });
+    coordinator.openTicket({ channelId: "c1", guildId: "g1", customerId: "111111111111111111", mode: "live", serviceRef: null });
+    coordinator.customerMessage({ channelId: "c1", messageId: "m1", authorId: "111111111111111111", content: "請叫客服來看" });
+    await coordinator.idle();
+    const prompt = promptOf(mock, 0);
+    expect(prompt).toContain("可以提及的對象");
+    expect(prompt).toContain("小明：客戶");
+    expect(prompt).toContain("<@&222222222222222222>");
+  });
+});
+
+describe("表情回應（2026-12-17）", () => {
+  it("只接受單一個 Unicode 表情", () => {
+    for (const ok of ["👍", "❤️", "🙏🏻", "👨‍💻", "🇹🇼", "1️⃣"]) expect(isSingleEmoji(ok)).toBe(true);
+    for (const bad of ["好", "👍👍", "<:coffee:123456789012345678>", "", ":)"]) expect(isSingleEmoji(bad)).toBe(false);
+  });
+
+  function reactionSetup(mode: "live" | "test", steps: Step[]) {
+    const store = new AgentStore(":memory:");
+    const mock = new MockLanguageModelV4({ doGenerate: steps });
+    const reacted: string[] = [];
+    const progress: string[] = [];
+    const coordinator = new TicketCoordinator({
+      store, knowledge: noKnowledge, quietMs: 0, agent: new SupportAgent({ model: mock }),
+      delivery: {
+        sendToCustomer: () => Promise.resolve("out-1"), postPreview: () => Promise.resolve("p-1"),
+        postActionConfirmation: () => Promise.resolve(), postAccessRequest: () => Promise.resolve(),
+        react: (_ticket, messageId, emoji, op) => { reacted.push(`${op}:${messageId}:${emoji}`); return Promise.resolve(); },
+        toolProgress: () => ({ push: event => { progress.push(event.name); }, finish: () => Promise.resolve() })
+      },
+      staff: { askStaff: () => Promise.resolve(undefined), requestApproval: () => Promise.resolve() },
+      tools: () => Promise.resolve({ tools: null })
+    });
+    coordinator.openTicket({ channelId: "c1", guildId: "g1", customerId: "cust", mode, serviceRef: null });
+    return { store, mock, reacted, progress, coordinator };
+  }
+
+  it("AI 呼叫時馬上加在客戶最新訊息上，不顯示在工具進度；測試模式只記錄", async () => {
+    for (const mode of ["live", "test"] as const) {
+      const h = reactionSetup(mode, [call("react_to_message", { emoji: "🙏" }), call("reply_to_customer", { message: "NO_REPLY" })]);
+      h.coordinator.customerMessage({ channelId: "c1", messageId: "m1", authorId: "cust", content: "謝謝你！" });
+      await h.coordinator.idle();
+      expect(h.reacted).toEqual(mode === "live" ? ["add:m1:🙏"] : []);
+      expect(h.progress).not.toContain("react_to_message");
+      expect(h.store.eventsFor("c1").find(event => event.type === "reacted")?.data).toMatchObject({ messageId: "m1", emoji: "🙏", delivered: mode === "live" });
+    }
+  });
+
+  it("可以移除自己加過的表情（👀 換成 ✅），下一輪看得到加過哪些；沒加過的不能移除", async () => {
+    const h = reactionSetup("live", [
+      call("react_to_message", { emoji: "👀" }), call("reply_to_customer", { message: "我查一下" }),
+      call("remove_reaction", { emoji: "👀", message_id: "m1" }), call("react_to_message", { emoji: "✅", message_id: "m1" }),
+      call("remove_reaction", { emoji: "🎉" }), call("reply_to_customer", { message: "處理好了" })]);
+    h.coordinator.customerMessage({ channelId: "c1", messageId: "m1", authorId: "cust", content: "伺服器開不起來" });
+    await h.coordinator.idle();
+    h.coordinator.customerMessage({ channelId: "c1", messageId: "m2", authorId: "cust", content: "好了嗎" });
+    await h.coordinator.idle();
+    expect(h.reacted).toEqual(["add:m1:👀", "remove:m1:👀", "add:m1:✅"]);
+    expect(promptOf(h.mock, 2)).toContain("message_id m1");
+    expect(JSON.stringify(h.mock.doGenerateCalls[5]?.prompt)).toContain("沒有在這則訊息加過");
   });
 });

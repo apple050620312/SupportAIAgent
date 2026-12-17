@@ -106,6 +106,12 @@ export interface AgentTurnInput {
   readonly accountUnavailableReason?: string;
   /** 額外的場合規則（例如公開頻道）。 */
   readonly channelGuidance?: string;
+  /** 加或移除表情回應（AI 呼叫工具時馬上執行）；沒有提供就不給 AI 表情工具。messageId 省略代表客戶最新的訊息。 */
+  readonly onReaction?: (reaction: { readonly op: "add" | "remove"; readonly emoji: string; readonly messageId?: string }) => Promise<void>;
+  /** AI 自己加過、還在的表情回應（給 AI 決定要不要移除）。 */
+  readonly myReactions?: string;
+  /** 這張客服單可以提及的人與身分組（含顯示名稱）；只有清單裡的對象會收到通知。 */
+  readonly mentionables?: string;
   /** 伺服器上客戶看得到的頻道（名稱與 ID），讓代理寫出可點的 <#頻道ID>。 */
   readonly serverChannels?: string;
   /** 同一位客戶最近的其他客服單摘要（客戶結單後又開新單問同一件事時參考）。 */
