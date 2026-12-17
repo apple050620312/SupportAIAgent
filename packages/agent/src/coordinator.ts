@@ -4,6 +4,7 @@ import type { SupportAgent } from "./agent.js";
 import type { CloseJudge } from "./closing.js";
 import type { ActionReviewer } from "./reviewer.js";
 import type { NoticeWriter } from "./notice.js";
+import { serviceHoursLine } from "./service-hours.js";
 import type { AgentDecision, AgentTurnInput, CustomerTools, KnowledgeRetriever, PendingActionView, ToolProgressEvent } from "./types.js";
 
 /** 把代理要說的話送到客戶面前（正式模式）或審閱討論串（測試模式）。 */
@@ -627,7 +628,7 @@ export class TicketCoordinator {
         await this.#enqueue(relay.channelId, async () => {
           const fresh = this.deps.store.getTicket(relay.channelId);
           if (fresh?.state === "WAITING_STAFF" && this.deps.store.getRelay(relay.id)?.status === "open") {
-            const text = await this.#writeNotice(fresh, `客戶的問題已經轉給同事確認一段時間（約 ${waited} 分鐘）還沒有結果。寫一則訊息讓客戶知道還在確認中、有結果會在這裡回覆，可以簡短帶到正在確認的事（不要說內部細節）。正在確認的事：${relay.question.replace(/\s+/gu, " ").slice(0, 300)}`, WAITING_NOTICE);
+            const text = await this.#writeNotice(fresh, `${serviceHoursLine(new Date())}。目前不是服務時間的話，要讓客戶知道同事會在服務時間內回覆。\n客戶的問題已經轉給同事確認一段時間（約 ${waited} 分鐘）還沒有結果。寫一則訊息讓客戶知道還在確認中、有結果會在這裡回覆，可以簡短帶到正在確認的事（不要說內部細節）。正在確認的事：${relay.question.replace(/\s+/gu, " ").slice(0, 300)}`, WAITING_NOTICE);
             await this.#deliver(fresh, "notice", text, "提問等待較久，自動告知客戶仍在確認");
           }
         });

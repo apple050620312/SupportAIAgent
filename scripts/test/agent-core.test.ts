@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { MockLanguageModelV4 } from "ai/test";
 import { AgentStore, type ActionRecord, type KnowledgeEntry, type PermissionMode, type TicketRecord, type TranscriptMessage } from "@support-ai-agent/store";
 import {
-  KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, ToolFailure, isSingleEmoji, scrubPersonalData,
+  KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, ToolFailure, isServiceHours, isSingleEmoji, scrubPersonalData, serviceHoursLine,
   type ActionReviewer, type CustomerTools, type KnowledgeRetriever, type Learner, type StaffChannel, type TicketDelivery
 } from "@support-ai-agent/agent";
 
@@ -790,5 +790,20 @@ describe("表情回應（2026-12-17）", () => {
     expect(h.reacted).toEqual(["add:m1:👀", "remove:m1:👀", "add:m1:✅"]);
     expect(promptOf(h.mock, 2)).toContain("message_id m1");
     expect(JSON.stringify(h.mock.doGenerateCalls[5]?.prompt)).toContain("沒有在這則訊息加過");
+  });
+});
+
+describe("真人客服服務時間（2026-12-17）", () => {
+  it("平日 07:00～22:00、假日 09:00～24:00（台灣時間）", () => {
+    const at = (iso: string) => new Date(`${iso}+08:00`);
+    expect(isServiceHours(at("2026-12-17T06:59:00"))).toBe(false); // 週四
+    expect(isServiceHours(at("2026-12-17T07:00:00"))).toBe(true);
+    expect(isServiceHours(at("2026-12-17T21:59:00"))).toBe(true);
+    expect(isServiceHours(at("2026-12-17T22:00:00"))).toBe(false);
+    expect(isServiceHours(at("2026-12-19T08:59:00"))).toBe(false); // 週六
+    expect(isServiceHours(at("2026-12-19T09:00:00"))).toBe(true);
+    expect(isServiceHours(at("2026-12-20T23:59:00"))).toBe(true); // 週日
+    expect(isServiceHours(at("2026-12-21T06:30:00"))).toBe(false); // 週一清晨
+    expect(serviceHoursLine(at("2026-12-17T23:00:00"))).toContain("目前不是真人客服服務時間");
   });
 });

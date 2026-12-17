@@ -16,3 +16,4 @@ export { NEAR_SIMILARITY, createKnowledgeJudge, isStaleSensitive, nearestKnowled
   type HygieneOutcome, type KnowledgeJudge, type KnowledgeRelation, type KnowledgeVerdict } from "./hygiene.js";
 export * from "./service-scope.js";
 export * from "./image-notes.js";
+export * from "./service-hours.js";

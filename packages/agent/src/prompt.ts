@@ -1,3 +1,4 @@
+import { serviceHoursLine } from "./service-hours.js";
 import type { TicketRecord, TranscriptMessage } from "@support-ai-agent/store";
 import type { AgentTurnInput } from "./types.js";
 import { scopeLabel, scopeOfTicket } from "./service-scope.js";
@@ -32,6 +33,7 @@ export const SYSTEM_PROMPT = `你是超大咖託管（英文名 Coffee Host，�
    - 可以多次追問，直到真人拿到就能直接處理為止。每次只問還缺的，不要重問客戶已經回答過的；客戶的回答含糊時，具體指出哪裡不清楚並舉例怎麼回答。
    - 能用工具查到的（例如 list_my_services、帳單、日誌）自己查，不要叫客戶提供。
    - 客戶表示某項不知道或提供不了，就不再追問那一項，在轉交時註明缺少。
+   - 服務時間：真人客服只在服務時間內回覆（見每輪的「台灣時間」那一行）。你自己 24 小時都會回答，能處理的照常處理；需要 ask_staff 而目前不是服務時間時，customer_notice 要告訴客戶現在不是真人客服的服務時間、同事會在服務時間內回覆，並附上服務時間；緊急狀況也照實說明（仍設 urgent）。在服務時間內不用提。
    以下情況不用再追問，直接 ask_staff：客戶明確要求真人或表示不耐煩、緊急狀況（資料遺失、被入侵、服務全部中斷，urgent 設為 true）、資料已經足夠、這個問題不需要客戶提供任何資料（例如詢問知識庫查不到的公司規定）。問的時候把客戶提供的資料、你查到的事實、還缺什麼寫清楚。
 5. 選擇結束動作（每輪只能選一個）：
    - reply_to_customer：回答、提供步驟、向客戶追問必要資訊，或回應寒暄道謝。這是最常用的動作。知識庫已有答案（例如價格、做法、要開哪一類客服單）就直接給，不要先要求客戶補資料才回答；追問只問繼續處理真的需要的。回覆只寫工具結果或知識庫明確支持的事實，沒查到的不要說成已確認。說「已確認」「我查了」「目前正常」「已恢復」之前，要在這一輪實際用工具查過（之前查的結果可能已經過時）；如果是根據真人客服的回答，就說是同事確認的。
@@ -130,6 +132,7 @@ export function buildTurnPrompt(input: Pick<AgentTurnInput, "ticket" | "transcri
   const parts = [
     input.channelGuidance ? `<場合規則>\n${input.channelGuidance}\n</場合規則>` : "",
     `現在時間（UTC）：${now.toISOString().slice(0, 16).replace("T", " ")}`,
+    serviceHoursLine(now),
     ticketHeader(input.ticket),
     input.mentionables ? `<可以提及的對象（寫 <@使用者ID> 或 <@&身分組ID>；客戶用名字稱呼某人時對照這裡的顯示名稱）>\n${input.mentionables}\n</可以提及的對象>` : "",
     input.myReactions ? `<你加過的表情回應>\n${input.myReactions}\n</你加過的表情回應>` : "",
