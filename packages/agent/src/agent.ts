@@ -48,8 +48,12 @@ const ACCOUNT_TOPICS = ["profile", "services", "invoices", "invoice", "orders", 
 /** 回覆中出現這些內容時，才需要檢查是否有知識庫依據。 */
 const POLICY_CLAIM = /退款|退費|補償|賠償|價格|費用|收費|折扣|優惠|方案|保證|承諾|期限|天內|小時內|工作天|NT\$|\$\s?\d|\d+\s?(?:元|塊|%|％)|政策|規定|條款|終止|刪除|停用|暫停|到期|續費|自動扣款|自動升級|自動開通|補繳|差額|升級|降級|轉移|轉讓|保留|refund|price|guarantee|policy/iu;
 const MAX_TOOL_TEXT = 6_000;
-/** 查到的資料算依據的工具：帳務與伺服器面板的即時資料（2026-12-17：開單問候列出服務與帳單時，因這些不算依據而被誤判、轉成問真人）。 */
-const SYSTEM_DATA_TOOLS = new Set(["account_info", "list_my_services", "select_service", "get_server_status", "get_server_resources", "get_startup_config", "server_info"]);
+/**
+ * 查到的資料算依據的工具（2026-12-17：開單問候列出服務與帳單時，因這些不算依據而被誤判、轉成問真人）。
+ * 只收帳務系統與面板狀態的結構化資料；server_info（活動紀錄、排程名稱、主控台）、啟動設定、檔案與日誌含客戶可以自己寫的文字，
+ * 不能拿來當依據，否則客戶可以把「全額退款」之類的字寫進伺服器名稱或變數來繞過檢查。
+ */
+const SYSTEM_DATA_TOOLS = new Set(["account_info", "list_my_services", "get_server_status", "get_server_resources"]);
 /** 依據檢查失敗、客戶又還沒說過話（例如開單問候）時改送的招呼：不含任何需要依據的說法，也不打擾真人。 */
 const SAFE_GREETING = "你好！我是超大咖託管的客服 AI 👋 有什麼問題直接在這裡打字告訴我，附上截圖或錯誤訊息會更快找到原因。";
 /** 每輪附給模型的原圖上限（文字說明不限）。 */
