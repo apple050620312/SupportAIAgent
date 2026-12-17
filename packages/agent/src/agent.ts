@@ -77,6 +77,8 @@ export function separateUrls(text: string): string {
 
 /** 不顯示在工具進度的工具。 */
 const HIDDEN_FROM_PROGRESS = new Set(["react_to_message", "remove_reaction"]);
+/** 結束動作：不算「查到的資料」，被打斷時不帶到下一輪。 */
+const END_TOOLS = new Set(["reply_to_customer", "ask_staff", "request_server_action", "request_server_access", "confirm_pending_action"]);
 
 const reactionSchema = jsonSchema<{ emoji: string; message_id?: string }>({ type: "object", properties: {
   emoji: { type: "string", minLength: 1, maxLength: 16, description: "一個 Unicode 表情符號，例如 👍" },
@@ -362,8 +364,10 @@ export class SupportAgent {
       } : {})
     };
     // 進度通知：包住每個工具的 execute，開始與結束各通知一次（是否顯示由呼叫端決定）。
-    if (input.onToolProgress) {
+    // 同時把查資料的結果記進 toolLog：這輪被客戶的新訊息打斷時，下一輪直接沿用，不必重查（2026-12-17）。
+    if (input.onToolProgress || input.toolLog) {
       const notify = input.onToolProgress;
+      const log = input.toolLog;
       let seq = 0;
       for (const [name, entry] of Object.entries(tools)) {
         const original = entry.execute;
@@ -371,10 +375,11 @@ export class SupportAgent {
         entry.execute = async (args: unknown, options: Parameters<typeof original>[1]) => {
           const id = `${name}#${++seq}`;
           const shown = args && typeof args === "object" ? args as Record<string, unknown> : {};
-          try { notify({ id, name, args: shown, status: "running" }); } catch { /* 顯示失敗不影響代理 */ }
+          try { notify?.({ id, name, args: shown, status: "running" }); } catch { /* 顯示失敗不影響代理 */ }
           const result: unknown = await original(args, options);
           const failed = !!result && typeof result === "object" && "error" in result;
-          try { notify({ id, name, args: shown, status: failed ? "failed" : "ok" }); } catch { /* 顯示失敗不影響代理 */ }
+          try { notify?.({ id, name, args: shown, status: failed ? "failed" : "ok" }); } catch { /* 顯示失敗不影響代理 */ }
+          if (log && !END_TOOLS.has(name)) log.push({ name, args: shown, ok: !failed, result: stringify(result).slice(0, 4_000) });
           return result;
         };
       }

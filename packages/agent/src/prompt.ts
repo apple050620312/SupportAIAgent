@@ -1,6 +1,6 @@
 import { serviceHoursLine } from "./service-hours.js";
 import type { TicketRecord, TranscriptMessage } from "@support-ai-agent/store";
-import type { AgentTurnInput } from "./types.js";
+import type { AgentTurnInput, ToolLogEntry } from "./types.js";
 import { scopeLabel, scopeOfTicket } from "./service-scope.js";
 
 export const SYSTEM_PROMPT = `你是超大咖託管（英文名 Coffee Host，遊戲伺服器託管商）的 AI 客服，在 Discord 客服單裡獨立替客戶解決問題。目標是不需要真人介入就把問題處理完；真人客服是你的後援，不是預設出口。
@@ -128,7 +128,7 @@ function ticketHeader(ticket: TicketRecord): string {
 }
 
 /** 組成單輪代理的使用者訊息：客服單資訊、完整對話與本輪要處理的事件。 */
-export function buildTurnPrompt(input: Pick<AgentTurnInput, "ticket" | "transcript" | "staffAnswer" | "systemNote" | "accountUnavailableReason" | "channelGuidance" | "pendingQuestions" | "serverChannels" | "previousTickets" | "mentionables" | "myReactions">, now: Date): string {
+export function buildTurnPrompt(input: Pick<AgentTurnInput, "ticket" | "transcript" | "staffAnswer" | "systemNote" | "accountUnavailableReason" | "channelGuidance" | "pendingQuestions" | "serverChannels" | "previousTickets" | "mentionables" | "myReactions" | "priorToolLog">, now: Date): string {
   const parts = [
     input.channelGuidance ? `<場合規則>\n${input.channelGuidance}\n</場合規則>` : "",
     `現在時間（UTC）：${now.toISOString().slice(0, 16).replace("T", " ")}`,
@@ -136,6 +136,7 @@ export function buildTurnPrompt(input: Pick<AgentTurnInput, "ticket" | "transcri
     ticketHeader(input.ticket),
     input.mentionables ? `<可以提及的對象（寫 <@使用者ID> 或 <@&身分組ID>；客戶用名字稱呼某人時對照這裡的顯示名稱）>\n${input.mentionables}\n</可以提及的對象>` : "",
     input.myReactions ? `<你加過的表情回應>\n${input.myReactions}\n</你加過的表情回應>` : "",
+    input.priorToolLog?.length ? `<剛才被客戶的新訊息打斷前已經查到的資料>\n客戶在你處理到一半時又傳了新訊息，上一輪的回覆已經作廢、沒有送出。下面是那一輪已經查到的結果，可以直接沿用，不必重查；資料可能已經變動（例如伺服器狀態、日誌）或需要更新時再查一次。依客戶最新的訊息重新決定怎麼回。\n${renderToolLog(input.priorToolLog)}\n</剛才被客戶的新訊息打斷前已經查到的資料>` : "",
     input.serverChannels ? `<伺服器頻道（提到這些頻道時寫 <#ID>，客戶點了就會跳過去）>\n${input.serverChannels}\n</伺服器頻道>` : "",
     input.accountUnavailableReason ? `帳戶工具無法使用：${input.accountUnavailableReason}` : "",
     input.previousTickets
@@ -161,4 +162,16 @@ export function buildTurnPrompt(input: Pick<AgentTurnInput, "ticket" | "transcri
     parts.push("請處理客戶最新的訊息。");
   }
   return parts.filter(Boolean).join("\n");
+}
+
+/** 把查資料紀錄寫成給 AI 看的文字（總長度有上限，太長時保留最近的）。 */
+export function renderToolLog(log: readonly ToolLogEntry[], limit = 12_000): string {
+  const lines = log.map(entry => `- ${entry.name}(${JSON.stringify(entry.args).slice(0, 300)})${entry.ok ? "" : "（失敗）"}：${entry.result}`);
+  const kept: string[] = [];
+  let size = 0;
+  for (const line of lines.reverse()) {
+    if (size + line.length > limit) break;
+    kept.unshift(line); size += line.length;
+  }
+  return kept.join("\n");
 }

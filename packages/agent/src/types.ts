@@ -74,6 +74,14 @@ export interface AgentToolCall {
   readonly ok: boolean;
 }
 
+/** 一次查資料的完整紀錄（名稱、參數、結果），用來把被打斷那輪查到的資料帶到下一輪。 */
+export interface ToolLogEntry {
+  readonly name: string;
+  readonly args: Record<string, unknown>;
+  readonly ok: boolean;
+  readonly result: string;
+}
+
 export interface AgentTurnResult {
   readonly decision: AgentDecision;
   readonly toolCalls: readonly AgentToolCall[];
@@ -125,4 +133,8 @@ export interface AgentTurnInput {
   /** 每次工具呼叫開始與結束時通知（顯示進度用；拋錯不影響代理）。 */
   readonly onToolProgress?: (event: ToolProgressEvent) => void;
   readonly signal?: AbortSignal;
+  /** 呼叫端提供的陣列：代理每完成一次查資料就把紀錄推進去（被打斷時呼叫端仍拿得到已完成的部分）。 */
+  readonly toolLog?: ToolLogEntry[];
+  /** 上一輪被客戶的新訊息打斷前已經查到的資料，這輪直接沿用。 */
+  readonly priorToolLog?: readonly ToolLogEntry[];
 }

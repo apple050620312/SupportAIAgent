@@ -5,7 +5,7 @@ import type { CloseJudge } from "./closing.js";
 import type { ActionReviewer } from "./reviewer.js";
 import type { NoticeWriter } from "./notice.js";
 import { serviceHoursLine } from "./service-hours.js";
-import type { AgentDecision, AgentTurnInput, CustomerTools, KnowledgeRetriever, PendingActionView, ToolProgressEvent } from "./types.js";
+import type { AgentDecision, AgentTurnInput, CustomerTools, KnowledgeRetriever, PendingActionView, ToolLogEntry, ToolProgressEvent } from "./types.js";
 
 /** 把代理要說的話送到客戶面前（正式模式）或審閱討論串（測試模式）。 */
 export interface TicketDelivery {
@@ -184,6 +184,17 @@ const CUSTOMER_TYPING_MAX_WAIT_MS = 2 * 60_000;
 const FIRST_REPLY_NOTE = "這張客服單交給你處理，但你還沒有實際回覆過客戶（之前可能是真人客服在處理）。讀完整段對話後接續目前的狀況回覆客戶：問題還沒解決就依真人客服說過的內容繼續協助或追問需要的資料，不要推翻真人的說法、也不要重複他們已經說過的話；看起來已經解決就簡短確認客戶是否還需要協助，確認已解決時 resolved 設為 true。需要真人確認的事用 ask_staff。";
 
 /** 客服單協調器：狀態機、合併訊息、執行代理並套用它的決定。與 Discord 無關，可離線測試。 */
+/** 客戶連續打斷 AI 的上限：超過後這輪做完才看新訊息，避免客戶一直補充時 AI 永遠回不了。 */
+const MAX_INTERRUPTS = 3;
+
+/** 「好」「謝謝」「收到」或只有表情這類短回應：不打斷 AI 正在寫的回覆。 */
+export function isAcknowledgement(text: string): boolean {
+  const value = text.trim().replace(/[\s!！。.~～,，]+$/gu, "");
+  if (!value) return true;
+  if (/^(?:\p{Extended_Pictographic}|\u200d|\ufe0f|\s)+$/u.test(value)) return true;
+  return value.length <= 6 && /^(好|好的|好喔|好哦|好唷|ok|okay|嗯|恩|喔|哦|謝謝|謝啦|感謝|感恩|了解|瞭解|收到|知道了|沒問題|thx|thanks?)$/iu.test(value);
+}
+
 export class TicketCoordinator {
   readonly #timers = new Map<string, NodeJS.Timeout>();
   readonly #queues = new Map<string, Promise<void>>();
@@ -274,9 +285,27 @@ export class TicketCoordinator {
     // 客戶有回應：取消等待中的關閉請求（客戶還有話說）。
     if (added && ticket.closeRequestedAt !== null) this.deps.store.clearCloseRequest(message.channelId);
     if (!added || !ACTIVE_STATES.has(ticket.state)) return added;
+    this.#interrupt(message.channelId, content);
     this.#schedule(message.channelId);
     return true;
   }
+
+  /**
+   * 客戶在 AI 處理到一半時又傳訊息（補充或改方向）：停掉這一輪、回覆作廢，等客戶說完再依最新的訊息重來一次。
+   * 已經查到的資料與工具進度訊息都保留，下一輪直接沿用（2026-12-17 擁有者要求）。
+   * 只回「好」「謝謝」這類短訊息不打斷；連續打斷 MAX_INTERRUPTS 次後這輪做完才看新訊息，避免一直不回。
+   */
+  #interrupt(channelId: string, content: string): void {
+    const running = this.#running.get(channelId);
+    if (!running || running.interrupted || running.restarts >= MAX_INTERRUPTS || isAcknowledgement(content)) return;
+    running.interrupted = true;
+    running.controller.abort(new Error("customer_interrupted"));
+  }
+
+  /** 正在處理客戶訊息的那一輪（可以被客戶的新訊息打斷）。 */
+  readonly #running = new Map<string, { controller: AbortController; interrupted: boolean; restarts: number }>();
+  /** 被打斷那輪留下來的東西：已查到的資料、工具進度訊息、已經打斷幾次。 */
+  readonly #carry = new Map<string, { log: ToolLogEntry[]; progress: ReturnType<NonNullable<TicketDelivery["toolProgress"]>> | undefined; restarts: number }>();
 
   /**
    * 訊息一進來就把圖片寫成文字說明並存下（Discord 圖片網址約一天後過期，之後就看不到了）。
@@ -1011,11 +1040,29 @@ export class TicketCoordinator {
     catch { account = { tools: null, unavailableReason: "帳戶系統暫時無法連線" }; }
     const mentionables = await this.deps.delivery.mentionables?.(ticket).catch(() => undefined);
     const startedAt = Date.now();
-    const progress = this.deps.delivery.toolProgress?.(ticket, replySources(transcript));
+    // 被客戶打斷的上一輪：沿用它的工具進度訊息（接著寫在同一則）與已經查到的資料。
+    const carry = this.#carry.get(channelId);
+    this.#carry.delete(channelId);
+    const progress = carry?.progress ?? this.deps.delivery.toolProgress?.(ticket, replySources(transcript));
+    const priorToolLog = carry?.log ?? [];
+    const toolLog: ToolLogEntry[] = [];
+    // 回覆客戶訊息的這一輪可以被客戶的新訊息打斷（真人回答、系統事件、請 AI 轉達不打斷）。
+    const interruptible = !extra.staffAnswer && !extra.systemNote && !extra.allowHuman;
+    const running = interruptible ? { controller: new AbortController(), interrupted: false, restarts: carry?.restarts ?? 0 } : undefined;
+    if (running) this.#running.set(channelId, running);
+    const interrupted = (): boolean => {
+      if (!running?.interrupted) return false;
+      this.#carry.set(channelId, { log: [...priorToolLog, ...toolLog], progress, restarts: running.restarts + 1 });
+      this.#log({ event: "turn_interrupted", channelId, restarts: running.restarts + 1, tools: toolLog.length });
+      return true;
+    };
     let result;
     try {
       result = await this.deps.agent.run({
         ...(progress ? { onToolProgress: (event: ToolProgressEvent) => progress.push(event) } : {}),
+        toolLog,
+        ...(priorToolLog.length ? { priorToolLog } : {}),
+        ...(running ? { signal: running.controller.signal } : {}),
         ticket, transcript, tools: account.tools, knowledge: this.deps.knowledge,
         ...(this.deps.serverChannels?.() ? { serverChannels: this.deps.serverChannels()! } : {}),
         ...(extra.staffAnswer ? { staffAnswer: extra.staffAnswer } : {}),
@@ -1029,6 +1076,8 @@ export class TicketCoordinator {
         ...(this.deps.validateAction ? { validateAction: this.deps.validateAction } : {})
       });
     } catch (error) {
+      if (this.#running.get(channelId) === running) this.#running.delete(channelId);
+      if (interrupted()) return null;
       await progress?.finish().catch(() => undefined);
       this.#log({ event: "agent_failed", channelId, error: error instanceof Error ? error.message : String(error) });
       const latest = transcript.filter(message => message.role === "customer").at(-1)?.content ?? "";
@@ -1036,6 +1085,9 @@ export class TicketCoordinator {
         question: `AI 處理這張客服單時發生錯誤，請回答客戶最新的訊息（你的回答會由 AI 轉達），或直接到客服單接手。${latest ? `\n客戶最新訊息：${latest.slice(0, 800)}` : ""}` }, depth);
       return null;
     }
+    if (this.#running.get(channelId) === running) this.#running.delete(channelId);
+    // 剛好在 AI 想完時客戶又傳了訊息：這次結果一樣作廢，下一輪依最新訊息重來。
+    if (interrupted()) return null;
     const current = this.deps.store.getTicket(channelId);
     const changed = !current || current.revision !== ticket.revision;
     // 這輪不會有訊息給客戶（結果作廢，或客戶只回「好的」而 AI 不回覆）：進度訊息也刪掉，避免留下沒有下文的進度。

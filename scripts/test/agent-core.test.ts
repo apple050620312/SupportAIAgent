@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { MockLanguageModelV4 } from "ai/test";
 import { AgentStore, type ActionRecord, type KnowledgeEntry, type PermissionMode, type TicketRecord, type TranscriptMessage } from "@support-ai-agent/store";
 import {
-  KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, ToolFailure, isServiceHours, isSingleEmoji, scrubPersonalData, serviceHoursLine,
+  KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, ToolFailure, isAcknowledgement, isServiceHours, isSingleEmoji, scrubPersonalData, serviceHoursLine,
   type ActionReviewer, type CustomerTools, type KnowledgeRetriever, type Learner, type StaffChannel, type TicketDelivery
 } from "@support-ai-agent/agent";
 
@@ -120,11 +120,11 @@ describe("SupportAgent", () => {
 });
 
 function harness(options: { mode?: "test" | "live"; permission?: PermissionMode | null; reviewer?: ActionReviewer;
-  steps: Step[] | ((index: number) => Step | Promise<Step>) }) {
+  steps: Step[] | ((index: number, signal?: AbortSignal) => Step | Promise<Step>) }) {
   const store = new AgentStore(":memory:");
   const steps = options.steps;
   let index = 0;
-  const mock = new MockLanguageModelV4({ doGenerate: Array.isArray(steps) ? steps : async () => steps(index++) });
+  const mock = new MockLanguageModelV4({ doGenerate: Array.isArray(steps) ? steps : async options => steps(index++, options.abortSignal) });
   const sent: string[] = [];
   const previews: { kind: string; text: string; note?: string }[] = [];
   const confirmations: ActionRecord[] = [];
@@ -244,6 +244,49 @@ describe("TicketCoordinator", () => {
     expect(h.sent).toEqual([]);
     expect(h.store.getTicket("c1")?.state).toBe("AI_ACTIVE");
     expect(h.store.eventsFor("c1").map(event => event.type)).toContain("staff_replied");
+  });
+
+  it("客戶在 AI 處理到一半時又傳訊息：停掉這輪、回覆作廢，下一輪沿用已查到的資料並依最新訊息回覆（2026-12-17）", async () => {
+    const waitAbort = (signal?: AbortSignal) => new Promise<never>((_resolve, reject) => {
+      signal?.addEventListener("abort", () => reject(signal.reason instanceof Error ? signal.reason : new Error("aborted")));
+    });
+    const h = harness({ mode: "live", steps: async (index, signal) => {
+      if (index === 0) return call("get_server_logs", {});
+      if (index === 1) return waitAbort(signal);
+      return call("reply_to_customer", { message: "了解，直接幫你看升級方案。" });
+    } });
+    h.say("伺服器開不起來");
+    const pending = h.coordinator.idle();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    h.say("啊不用了，我想直接升級方案");
+    await pending;
+    expect(h.sent).toEqual(["了解，直接幫你看升級方案。"]);
+    const prompt = promptOf(h.mock, 2);
+    expect(prompt).toContain("剛才被客戶的新訊息打斷前已經查到的資料");
+    expect(prompt).toContain("get_server_logs");
+    expect(prompt).toContain("Unsupported class file major version 65");
+    expect(prompt).toContain("我想直接升級方案");
+  });
+
+  it("客戶只回「好」「謝謝」不打斷 AI 正在寫的回覆", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const h = harness({ mode: "live", steps: async index => {
+      if (index === 0) { await gate; return call("reply_to_customer", { message: "請重新啟動伺服器。" }); }
+      return text("NO_REPLY");
+    } });
+    h.say("伺服器開不起來");
+    const pending = h.coordinator.idle();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    h.say("好");
+    release();
+    await pending;
+    expect(h.sent[0]).toBe("請重新啟動伺服器。");
+  });
+
+  it("isAcknowledgement 只把簡短的應答當成不打斷", () => {
+    for (const value of ["好", "好的！", "謝謝", "OK", "收到~", "👍", "🙏🙏"]) expect(isAcknowledgement(value)).toBe(true);
+    for (const value of ["好，那改成 Java 21", "不用了", "等等我要改問別的", "還是開不起來"]) expect(isAcknowledgement(value)).toBe(false);
   });
 
   it("真人客服發言或打字後 5 分鐘內 AI 不回；之後客戶的訊息還沒人回才接續", async () => {
