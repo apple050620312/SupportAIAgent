@@ -149,7 +149,9 @@ export class PterodactylGameServerProvider {
       return { trust: "untrusted_data", lines: recentRedactedLogLines(content) };
     } catch (error) {
       // 不是每種遊戲都有 /logs/latest.log（例如基岩版、Discord 機器人）：檔案不存在時改讀主控台最近的輸出（同樣遮蔽個資）。
-      if (!(error instanceof ProviderReadError) || error.reason !== "http" || error.httpStatus !== 404) throw error;
+      // 這個面板的 Wings 讀不存在的檔案會回 500（DaemonConnectionException）而不是 404（2026-12-17 實測），兩者都改讀主控台；
+      // 節點真的連不上時，主控台也會讀取失敗並照常回報錯誤。
+      if (!(error instanceof ProviderReadError) || error.reason !== "http" || (error.httpStatus !== 404 && error.httpStatus !== 500)) throw error;
       return { trust: "untrusted_data", lines: (await consoleSession(this.#http(), this.uuid(server), {})).lines };
     }
   }

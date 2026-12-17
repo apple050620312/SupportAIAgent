@@ -202,7 +202,7 @@ describe("Pterodactyl 面板操作", () => {
 });
 
 describe("讀取伺服器日誌", () => {
-  it("沒有 /logs/latest.log（例如基岩版）時改讀主控台最近的輸出", async () => {
+  it.each([404, 500])("沒有 /logs/latest.log（例如基岩版，面板回 %i）時改讀主控台最近的輸出", async status => {
     class FakeSocket {
       onopen?: () => void; onmessage?: (message: { data: string }) => void; onerror?: () => void; onclose?: () => void;
       constructor() { setTimeout(() => this.onopen?.(), 0); }
@@ -216,7 +216,7 @@ describe("讀取伺服器日誌", () => {
     vi.stubGlobal("WebSocket", FakeSocket);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
-      const { provider } = panel(new Response("not found", { status: 404 }),
+      const { provider } = panel(new Response("not found", { status }),
         Response.json({ data: { socket: "wss://node.example.invalid/api/servers/x/ws", token: "t" } }));
       const pending = provider.read(server, actor);
       await vi.advanceTimersByTimeAsync(10_000);
