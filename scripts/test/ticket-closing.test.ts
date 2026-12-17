@@ -391,6 +391,9 @@ describe("請 AI 轉達（2026-12-17）", () => {
     const outcome = await h.coordinator.adminRelay("c1", "staff1", "退款好了 3-5天");
     expect(outcome).toContain("已發給客戶");
     expect(h.sent.at(-1)).toBe("你好，退款已經處理好了，約 3～5 個工作天入帳。");
+    // 最後一則是 AI 自己的回覆，轉達的訊息仍要回覆客戶最近的訊息並通知他（客服單 8266）。
+    const asked = h.store.transcript("c1").findLast(message => message.role === "customer")!;
+    expect(h.replies.at(-1)).toEqual({ replyTo: asked.id, ping: true });
     expect(h.store.getTicket("c1")?.state).toBe("HUMAN");
     expect(h.store.eventsFor("c1").some(event => event.type === "staff_relayed")).toBe(true);
     h.store.updateTicket("c1", { state: "CLOSED" });

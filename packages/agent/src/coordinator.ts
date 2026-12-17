@@ -167,6 +167,11 @@ const CLOSE_JUDGE_VERSION = 4;
  * 客戶實際看得到的最後一則訊息。正式模式下，測試模式時只貼在預覽討論串的 AI 回覆（delivered=false）客戶沒看到，不算已回覆；
  * 測試模式維持原樣（預覽就是那一輪的回覆）。
  */
+/** 客戶最近的一則訊息（被刪掉的不在逐字稿裡）。 */
+function lastCustomerMessage(transcript: readonly TranscriptMessage[]): TranscriptMessage | undefined {
+  return transcript.findLast(message => message.role === "customer");
+}
+
 function lastVisible(ticket: TicketRecord, transcript: readonly TranscriptMessage[]): TranscriptMessage | undefined {
   if (ticket.mode !== "live") return transcript.at(-1);
   for (let index = transcript.length - 1; index >= 0; index--) {
@@ -1115,9 +1120,10 @@ export class TicketCoordinator {
   async #deliver(ticket: TicketRecord, kind: "reply" | "notice" | "action", text: string, note?: string, createdAt?: number,
     replyTarget?: { readonly replyTo: string; readonly ping: boolean } | "latest", suggestions?: readonly string[]): Promise<{ messageId: string; text: string; delivered: boolean }> {
     const at = createdAt === undefined ? {} : { createdAt };
-    // 這輪結束時給客戶的訊息（查完工具之後的那一則）：以回覆客戶最新訊息的方式送出並 @ 他；最新一則不是客戶的就照常送出。
-    const latest = replyTarget === "latest" ? lastVisible(ticket, this.deps.store.transcript(ticket.channelId, 20)) : undefined;
-    const reply = replyTarget === "latest" ? (latest?.role === "customer" ? { replyTo: latest.id, ping: true } : undefined) : replyTarget;
+    // 這輪結束時給客戶的訊息（查完工具之後的那一則）：一律回覆客戶最近的一則訊息並 @ 他。
+    // 最後一則不是客戶說的也一樣（例如 AI 執行完操作後接著說明、客服用「請ai轉達」），客戶都會收到通知。
+    const latest = replyTarget === "latest" ? lastCustomerMessage(this.deps.store.transcript(ticket.channelId, 200)) : undefined;
+    const reply = replyTarget === "latest" ? (latest ? { replyTo: latest.id, ping: true } : undefined) : replyTarget;
     const delivered = ticket.mode === "live";
     const offered = suggestions?.length ? suggestions : undefined;
     // 測試模式把建議追問寫在預覽的備註裡，給客服看 AI 會附哪些按鈕。
@@ -1141,11 +1147,11 @@ export class TicketCoordinator {
           store.logEvent("reply_skipped", ticket.channelId, skipped?.role === "customer" ? { messageId: skipped.id } : undefined);
           return null;
         }
-        // 2026-12-17 擁有者要求：結束這輪的回覆一律以回覆客戶最新訊息的方式送出並 @ 他（工具進度不提及）。
-        const latest = lastVisible(ticket, store.transcript(ticket.channelId, 20));
-        const ping = latest?.role === "customer";
+        // 2026-12-17 擁有者要求：結束這輪的回覆一律以回覆客戶最近訊息的方式送出並 @ 他（工具進度不提及）。
+        const ping = !!lastCustomerMessage(store.transcript(ticket.channelId, 200));
+        const mentions = new Set(decision.text.match(/<@[!&]?\d+>/gu) ?? []).size;
         const sent = await this.#deliver(ticket, "reply", decision.text, undefined, undefined, "latest", decision.suggestions);
-        store.logEvent("reply", ticket.channelId, { resolved: decision.resolved, ...(ping ? { ping: true } : {}),
+        store.logEvent("reply", ticket.channelId, { resolved: decision.resolved, ...(ping ? { ping: true } : {}), ...(mentions ? { mentions } : {}),
           ...(decision.suggestions?.length ? { suggestions: decision.suggestions.length } : {}) });
         if (decision.resolved) await this.#requestClose(ticket, "問題已解決");
         return sent;
