@@ -126,6 +126,10 @@ export interface AgentTurnInput {
   readonly serverChannels?: string;
   /** 同一位客戶最近的其他客服單摘要（客戶結單後又開新單問同一件事時參考）。 */
   readonly previousTickets?: string;
+  /** 目前進行中的維護與異常（公告與即時狀態整理好的文字），每輪自動放進提示詞。 */
+  readonly activeStatus?: string;
+  /** 讀取公告與即時狀態（service_announcements 工具），keyword 可篩選節點或服務名稱。 */
+  readonly readStatus?: (keyword?: string) => Promise<string>;
   /** 讀取同一位客戶的某張舊客服單完整對話（呼叫端負責核對是同一位客戶）。 */
   readonly readPreviousTicket?: (channelId: string) => Promise<string>;
   /** 等待客戶用文字或按鈕同意的操作。 */

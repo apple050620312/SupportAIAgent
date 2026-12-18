@@ -5,6 +5,7 @@ import type { CloseJudge } from "./closing.js";
 import type { ActionReviewer } from "./reviewer.js";
 import type { NoticeWriter } from "./notice.js";
 import { isServiceHours, serviceHoursLine, STAFF_ACTIVE_MS } from "./service-hours.js";
+import type { StatusBoard } from "./service-status.js";
 import type { AgentDecision, AgentTurnInput, CustomerTools, KnowledgeRetriever, PendingActionView, ToolLogEntry, ToolProgressEvent } from "./types.js";
 
 /** 把代理要說的話送到客戶面前（正式模式）或審閱討論串（測試模式）。 */
@@ -118,6 +119,8 @@ export interface CoordinatorDependencies {
   readonly quietMs?: number;
   /** 伺服器上客戶看得到的頻道清單（名稱與 ID），給代理寫 <#頻道ID>。 */
   readonly serverChannels?: () => string | undefined;
+  /** 公告與即時狀態（客服單包含只有客戶看得到的客戶公告）。 */
+  readonly statusBoard?: StatusBoard;
   /** 閒置客服單能不能請求關閉；未提供時只在代理判斷客戶已解決時請求關閉。 */
   readonly closeJudge?: CloseJudge;
   /** 真人接手後，客戶最新的訊息超過這麼久（毫秒）沒有客服回覆，AI 自動接回；0 表示不自動接回。預設 30 分鐘。 */
@@ -1133,6 +1136,8 @@ export class TicketCoordinator {
       return true;
     };
     const staffActiveAt = this.#staffRepliedAt(channelId, transcript, extra.staffAnswer ? Date.now() : undefined);
+    const statusBoard = this.deps.statusBoard;
+    const activeStatus = statusBoard ? await statusBoard.active(true).catch(() => undefined) : undefined;
     let result;
     try {
       result = await this.deps.agent.run({
@@ -1141,6 +1146,8 @@ export class TicketCoordinator {
         ...(priorToolLog.length ? { priorToolLog } : {}),
         ...(running ? { signal: running.controller.signal } : {}),
         ...(staffActiveAt !== undefined ? { staffActiveAt } : {}),
+        ...(activeStatus ? { activeStatus } : {}),
+        ...(statusBoard ? { readStatus: (keyword?: string) => statusBoard.report(true, keyword) } : {}),
         ticket, transcript, tools: account.tools, knowledge: this.deps.knowledge,
         ...(this.deps.serverChannels?.() ? { serverChannels: this.deps.serverChannels()! } : {}),
         ...(extra.staffAnswer ? { staffAnswer: extra.staffAnswer } : {}),

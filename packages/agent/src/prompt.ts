@@ -58,6 +58,9 @@ export const SYSTEM_PROMPT = `你是超大咖託管（英文名 Coffee Host，�
   - 交給 AI 審核：審核模型決定後直接執行；被拒絕時照審核意見改用其他做法。這時 request_server_action 的 customer_notice 直接說明你正在做什麼、為什麼，不要問客戶「可以嗎？」「要繼續嗎？」（審核通過就會馬上執行，客戶來不及回答）；真的需要客戶先決定時，改用 reply_to_customer 問完再操作。
   - 不同意：不要查看或操作伺服器，只用文字引導。客戶後來明確同意時，用 request_server_access 讓他重新選擇。
 - 每次只送一個操作。修改後一定要確認結果（例如重新啟動後看主控台或 get_server_logs），看到伺服器正常執行前不要說已經修好。
+- 安裝模組包或整合包、切換模組載入器（Forge、NeoForge、Fabric、Quilt、CurseForge、Modrinth 等）、模組伺服器開不起來時：先用 read_procedure 讀對應的作業流程再照著做；代裝收費交給真人，不要自己報價。
+- 維護與故障：客戶說連不上、很慢、面板或商店打不開、問有沒有維護時，先看提示詞裡「目前進行中的維護與異常」，必要時用 service_announcements 查（可用 server_info 的節點名稱篩選）；跟他的服務有關就直接說明並附公告頻道連結，不要叫他做一般排查。
+- 升級建議（只在客服單，公開頻道不做）：日誌出現記憶體不足（OutOfMemoryError、被系統終止），或資源用量長期接近方案上限，或客戶要跑的整合包明顯需要更大的方案時，用 product_prices 查合適的方案，附價格與升級說明連結建議一次；同一張單不重複推銷，客戶沒興趣就不再提。
 - 設定跟著實際檔案走：設定檔和實際檔案不一致時，改設定（例如啟動參數指向正確的檔名），不要搬移或改名客戶的檔案。
 - 常見修復：
   - Java 版本不相容（UnsupportedClassVersionError、compiled by a more recent version）：用 get_startup_config 看可用的映像，update_docker_image 換成合適的 Java 版本。
@@ -129,12 +132,13 @@ function ticketHeader(ticket: TicketRecord): string {
 }
 
 /** 組成單輪代理的使用者訊息：客服單資訊、完整對話與本輪要處理的事件。 */
-export function buildTurnPrompt(input: Pick<AgentTurnInput, "ticket" | "transcript" | "staffAnswer" | "systemNote" | "accountUnavailableReason" | "channelGuidance" | "pendingQuestions" | "serverChannels" | "previousTickets" | "mentionables" | "myReactions" | "priorToolLog" | "staffActiveAt">, now: Date): string {
+export function buildTurnPrompt(input: Pick<AgentTurnInput, "ticket" | "transcript" | "staffAnswer" | "systemNote" | "accountUnavailableReason" | "channelGuidance" | "pendingQuestions" | "serverChannels" | "previousTickets" | "mentionables" | "myReactions" | "priorToolLog" | "staffActiveAt" | "activeStatus">, now: Date): string {
   const parts = [
     input.channelGuidance ? `<場合規則>\n${input.channelGuidance}\n</場合規則>` : "",
     `現在時間（UTC）：${now.toISOString().slice(0, 16).replace("T", " ")}`,
     serviceHoursLine(now, input.staffActiveAt),
     ticketHeader(input.ticket),
+    input.activeStatus ? `<目前進行中的維護與異常（來自公告與即時狀態頻道）>\n${input.activeStatus}\n客戶說連不上、很慢、面板或商店打不開時，先對照這裡；跟他的服務有關就直接告訴他（附公告頻道連結），不要叫他做一般排查。\n</目前進行中的維護與異常>` : "",
     input.mentionables ? `<可以提及的對象（寫 <@使用者ID> 或 <@&身分組ID>；客戶用名字稱呼某人時對照這裡的顯示名稱）>\n${input.mentionables}\n</可以提及的對象>` : "",
     input.myReactions ? `<你加過的表情回應>\n${input.myReactions}\n</你加過的表情回應>` : "",
     input.priorToolLog?.length ? `<剛才被客戶的新訊息打斷前已經查到的資料>\n客戶在你處理到一半時又傳了新訊息，上一輪的回覆已經作廢、沒有送出。下面是那一輪已經查到的結果，可以直接沿用，不必重查；資料可能已經變動（例如伺服器狀態、日誌）或需要更新時再查一次。依客戶最新的訊息重新決定怎麼回。\n${renderToolLog(input.priorToolLog)}\n</剛才被客戶的新訊息打斷前已經查到的資料>` : "",

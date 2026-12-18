@@ -58,6 +58,8 @@ export function toolProgressLabel(name: string, args: Readonly<Record<string, un
     case "list_my_services": return "🗂️ 查看你的服務";
     case "read_previous_ticket": return "🗃️ 查看你之前的客服單";
     case "product_prices": return withArg("🏷️", "查詢方案價格", args.keyword);
+    case "service_announcements": return withArg("📢", "查看公告與即時狀態", args.keyword);
+    case "read_procedure": return "📘 查看作業流程";
     case "select_service": return "👉 切換到指定的服務";
     case "get_server_status": return "🟢 查看伺服器狀態";
     case "get_server_resources": return "📊 查看資源用量";

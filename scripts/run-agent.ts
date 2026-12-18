@@ -3,13 +3,14 @@ import { resolve } from "node:path";
 import { Client, Events, GatewayIntentBits, Partials } from "discord.js";
 import {
   CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createActionReviewer, createAgentModel, createCloseJudge, createNoticeWriter, createOrderJudge, createKnowledgeJudge, createGroundingChecker, discordImageLoader,
-  type Embedder, type KnowledgeRetriever, createImageDescriber, describeImages } from "@support-ai-agent/agent";
+  type Embedder, type KnowledgeRetriever, createImageDescriber, describeImages, loadProcedures } from "@support-ai-agent/agent";
 import { AgentStore, type TicketRecord, type TicketState } from "@support-ai-agent/store";
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
 import { AgentSetupError, agentPaths, demoServiceConfig, loadAgentDiscordConfig, orderReviewMode, prepareAgentProviders } from "./lib/agent-setup.js";
 import { coreActionExecutor, validateActionParams, customerToolsFor, docsRetriever, loadDocPages, publicFailure, setFailureLogger } from "./lib/agent-services.js";
 import { DiscordAgentAdapter } from "./lib/discord-agent.js";
 import { attachPublicAgent } from "./lib/public-agent.js";
+import { createStatusBoard, statusChannels } from "./lib/service-status.js";
 import { DEFAULT_REPLY_TRACK_DAYS, ReplyCleanup } from "./lib/reply-cleanup.js";
 import { loadTicketKnowledge } from "./lib/ticket-support-setup.js";
 import { attachConsole } from "./lib/console-commands.js";
@@ -51,6 +52,8 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   // 公開的方案價格：經 Support Core，不需客戶身分（客服單與公開頻道共用）。
   const productCatalog = (keyword: string | undefined) => support.listProducts(keyword);
   const docPages = docs ? await loadDocPages(resolve(env.KB_INDEX_PATH || ".kb-index/passages.json")).catch(() => []) : [];
+  // 內部作業流程（例如模組包安裝），給 read_procedure 工具。
+  const procedures = await loadProcedures().catch(() => []);
 
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessageTyping],
@@ -61,6 +64,8 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
 
   const learner: KnowledgeLearner = new KnowledgeLearner({ store, model: learningModel, ...(embedder ? { embedder } : {}), judge: createKnowledgeJudge(learningModel),
     notify: (entry): Promise<string | undefined> => adapter.notifyLearned(entry) });
+  // 公告與即時狀態頻道（2026-12-18）：客服單看得到客戶公告，公開頻道看不到。
+  const statusBoard = createStatusBoard(client, statusChannels(env), log);
   const adapter: DiscordAgentAdapter = new DiscordAgentAdapter(client, config, store, log, async (text, userId) => {
     const extraction = await learner.extract(text, "客服人員直接教 AI 的規定或做法。整理成一筆知識（通常是 fact）。");
     if (!extraction) return null;
@@ -73,7 +78,8 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   const staffChannel = adapter.staffChannel();
   const coordinator = new TicketCoordinator({
     store, knowledge, learner, log,
-    agent: new SupportAgent({ model, grounding: createGroundingChecker(groundingModel), images: imageLoader, describer, docPages, productCatalog }),
+    agent: new SupportAgent({ model, grounding: createGroundingChecker(groundingModel), images: imageLoader, describer, docPages, productCatalog, procedures }),
+    statusBoard,
     describeImages: (urls, context, signal) => describeImages(urls, context, imageLoader, describer, signal),
     delivery: adapter.delivery(),
     staff: staffChannel,
@@ -160,7 +166,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   sweep(true);
   const closer = setInterval(() => sweep(), 10 * 60_000);
   closer.unref();
-  const publicAgent = await attachPublicAgent(client, env, { store, model, groundingModel, knowledge, support, adapter, log, learner, describer, docPages, productCatalog })
+  const publicAgent = await attachPublicAgent(client, env, { store, model, groundingModel, knowledge, support, adapter, log, learner, describer, docPages, productCatalog, procedures, statusBoard })
     .catch(error => { log({ event: "public_agent_failed", error: error instanceof Error ? error.message : String(error) }); return undefined; });
 
   // /ai 調試指令（2026-12-16 擁有者要求）：結果只有下指令的客服看得到。

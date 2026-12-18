@@ -36,7 +36,12 @@ export interface AgentOptions {
   readonly docPages?: readonly { readonly title: string; readonly url: string }[];
   /** 公開的方案與價格（經 Support Core 讀 WHMCS），提供 product_prices 工具；不需客戶身分。 */
   readonly productCatalog?: (keyword: string | undefined) => Promise<unknown>;
+  /** 內部作業流程（例如模組包安裝），提供 read_procedure 工具。 */
+  readonly procedures?: readonly Procedure[];
 }
+
+/** 內部作業流程：給 AI 照著做的步驟說明，不是給客戶看的文件。 */
+export interface Procedure { readonly name: string; readonly title: string; readonly summary: string; readonly text: string }
 
 /** 補上圖片說明的逐字稿，以及要附給模型的原圖。 */
 interface TurnImages { readonly transcript: AgentTurnInput["transcript"]; readonly parts: readonly (TextPart | FilePart)[] }
@@ -245,6 +250,24 @@ export class SupportAgent {
             const word = keyword?.trim().toLowerCase();
             const pages = this.options.docPages!.filter(page => !word || page.title.toLowerCase().includes(word) || page.url.toLowerCase().includes(word));
             return Promise.resolve(pages.length ? pages.map(page => `${page.title}：${page.url}`).join("\n") : "沒有符合的頁面。");
+          })()
+        })
+      } : {}),
+      ...(input.readStatus ? {
+        service_announcements: tool({
+          description: "查看超大咖託管的公告與即時狀態：即時狀態（各節點、商店、面板的監控，誰離線、何時恢復）、維護公告、服務公告（客服單另含只有客戶看得到的客戶公告）。客戶說連不上、很慢、面板或商店打不開、問有沒有維護時先查；keyword 可填節點名稱（server_info 的節點，例如 TW-Extreme-B）或服務名稱縮小範圍。",
+          inputSchema: jsonSchema<{ keyword?: string }>({ type: "object", properties: { keyword: { type: "string", maxLength: 50 } }, additionalProperties: false }),
+          execute: ({ keyword }) => record("service_announcements", () => input.readStatus!(keyword))()
+        })
+      } : {}),
+      ...(this.options.procedures?.length ? {
+        read_procedure: tool({
+          description: `讀取內部作業流程（照著做的步驟、常見錯誤與注意事項）。開始做這些事之前先讀：\n${this.options.procedures.map(procedure => `- ${procedure.name}：${procedure.title}——${procedure.summary}`).join("\n")}`,
+          inputSchema: jsonSchema<{ name: string }>({ type: "object", properties: { name: { type: "string", enum: this.options.procedures.map(procedure => procedure.name) } },
+            required: ["name"], additionalProperties: false }),
+          execute: ({ name }) => record("read_procedure", () => {
+            const procedure = this.options.procedures!.find(item => item.name === name);
+            return Promise.resolve(procedure ? procedure.text : "沒有這份流程。");
           })()
         })
       } : {}),

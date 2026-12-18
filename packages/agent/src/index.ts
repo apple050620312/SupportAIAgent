@@ -1,5 +1,7 @@
 export * from "./types.js";
-export { SupportAgent, ToolFailure, isSingleEmoji, separateUrls, type AgentOptions, type GroundingChecker } from "./agent.js";
+export { SupportAgent, ToolFailure, isSingleEmoji, separateUrls, type AgentOptions, type GroundingChecker, type Procedure } from "./agent.js";
+export { PROCEDURES_DIR, loadProcedures } from "./procedures.js";
+export * from "./service-status.js";
 export { SYSTEM_PROMPT, buildTurnPrompt, renderTranscript } from "./prompt.js";
 export { CombinedRetriever, LearnedKnowledgeRetriever, cosine, knowledgeText, lexicalScore, scopeOf, tokenize, type Embedder } from "./retrieval.js";
 export { TicketCoordinator, isAcknowledgement, withRequestedMention, permissionLabel, reminderDueMinutes, replySources, type ActionActor, type ActionExecutor, type CoordinatorDependencies, type Learner, type StaffChannel, type TicketDelivery } from "./coordinator.js";

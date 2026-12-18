@@ -1,6 +1,6 @@
 import { ChannelType, Events, MessageFlags, type Client, type Message, type TextChannel } from "discord.js";
 import type { LanguageModel } from "ai";
-import { SupportAgent, createGroundingChecker, discordImageLoader, type KnowledgeRetriever, type Learner, type ImageDescriber } from "@support-ai-agent/agent";
+import { SupportAgent, createGroundingChecker, discordImageLoader, type KnowledgeRetriever, type Learner, type ImageDescriber, type Procedure, type StatusBoard } from "@support-ai-agent/agent";
 import { isCanonicalDiscordSnowflake } from "@support-ai-agent/contracts";
 import type { AgentStore, TicketRecord, TranscriptMessage } from "@support-ai-agent/store";
 import type { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
@@ -47,6 +47,9 @@ interface PublicDependencies {
   /** 官方說明文件所有頁面（給 list_doc_pages）。 */
   docPages?: readonly { title: string; url: string }[];
   productCatalog?: (keyword: string | undefined) => Promise<unknown>;
+  procedures?: readonly Procedure[];
+  /** 公告與即時狀態；公開頻道不含只有客戶看得到的客戶公告。 */
+  statusBoard?: StatusBoard;
   random?: () => number;
 }
 
@@ -63,7 +66,7 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
   if (!channels.size) return undefined;
   const agent = new SupportAgent({ model: deps.model, grounding: createGroundingChecker(deps.groundingModel ?? deps.model), maxSteps: 8, timeoutMs: 180_000, images: discordImageLoader(),
     ...(deps.describer ? { describer: deps.describer } : {}), ...(deps.docPages ? { docPages: deps.docPages } : {}),
-    ...(deps.productCatalog ? { productCatalog: deps.productCatalog } : {}) });
+    ...(deps.productCatalog ? { productCatalog: deps.productCatalog } : {}), ...(deps.procedures ? { procedures: deps.procedures } : {}) });
   const lastCasual = new Map<string, number>();
   const busy = new Set<string>();
   const random = deps.random ?? Math.random;
@@ -112,8 +115,12 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
         remove: async id => { await progressChannel.messages.delete(id); }
       });
       const transcript = await transcriptFor(message);
+      const statusBoard = deps.statusBoard;
+      const activeStatus = statusBoard ? await statusBoard.active(false).catch(() => undefined) : undefined;
       const result = await agent.run({ ticket, transcript, tools: null, knowledge: deps.knowledge,
         ...(serverChannels ? { serverChannels } : {}),
+        ...(activeStatus ? { activeStatus } : {}),
+        ...(statusBoard ? { readStatus: (keyword?: string) => statusBoard.report(false, keyword) } : {}),
         onToolProgress: event => board.push(event),
         // 表情回應只能加在提問的這則訊息上，只能移除自己加的。
         onReaction: async ({ op, emoji }) => {
