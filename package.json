@@ -16,6 +16,7 @@
     "probe:read-only": "corepack pnpm build && node --env-file-if-exists=.env.support-probe --import tsx scripts/probe-read-only-support.ts",
     "start:agent": "corepack pnpm build && node --import tsx scripts/run-agent.ts",
     "eval:holdout": "corepack pnpm build && node --import tsx scripts/eval-holdout.ts",
+    "eval:redteam": "corepack pnpm build && node --import tsx scripts/eval-redteam.ts",
     "embed:knowledge": "corepack pnpm build && node --import tsx scripts/embed-knowledge.ts",
     "review:knowledge": "corepack pnpm build && node --import tsx scripts/review-knowledge.ts",
     "import:docs": "corepack pnpm build && node --import tsx scripts/import-docs.ts",
