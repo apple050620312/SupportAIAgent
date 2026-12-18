@@ -11,6 +11,7 @@ import { coreActionExecutor, validateActionParams, customerToolsFor, docsRetriev
 import { DiscordAgentAdapter } from "./lib/discord-agent.js";
 import { attachPublicAgent } from "./lib/public-agent.js";
 import { createStatusBoard, statusChannels } from "./lib/service-status.js";
+import { HealthMonitor } from "./lib/health-alerts.js";
 import { DEFAULT_REPLY_TRACK_DAYS, ReplyCleanup } from "./lib/reply-cleanup.js";
 import { loadTicketKnowledge } from "./lib/ticket-support-setup.js";
 import { attachConsole } from "./lib/console-commands.js";
@@ -20,8 +21,12 @@ import { OrderReviewService } from "../apps/support-core/dist/src/services/order
 // 推理模型不支援 temperature，AI SDK 每次呼叫都會警告；這不影響結果，關掉以免洗版。
 (globalThis as { AI_SDK_LOG_WARNINGS?: boolean }).AI_SDK_LOG_WARNINGS = false;
 
+/** 服務異常偵測：log 事件同時交給它（adapter 準備好之後才會真的發警示）。 */
+let health: HealthMonitor | null = null;
+
 function log(event: Record<string, unknown>): void {
   console.log(JSON.stringify({ at: new Date().toISOString(), ...event }));
+  try { health?.observe(event); } catch { /* 偵測失敗不影響 log */ }
 }
 
 /** 組合並啟動自主客服代理（ADR 0010）。 */
@@ -104,6 +109,12 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     staffQuietMs: Number(env.AGENT_STAFF_QUIET_MINUTES ?? 5) * 60_000
   });
   adapter.bind(coordinator);
+  // 服務異常警示（2026-12-18）：上游或排程連續失敗時在操作紀錄頻道提及訂單審核身分組，恢復時通知；AGENT_HEALTH_ALERTS=false 關閉。
+  if (env.AGENT_HEALTH_ALERTS !== "false") {
+    health = new HealthMonitor(alert => adapter.healthAlert(alert));
+    const healthTimer = setInterval(() => health?.check(), 60_000);
+    healthTimer.unref();
+  }
   const detach = adapter.attach();
   // 客戶刪掉訊息時，AI 對它的回覆也跟著刪；追蹤天數 AGENT_REPLY_TRACK_DAYS（預設 7 天，0 關閉）。
   const trackDays = Number(env.AGENT_REPLY_TRACK_DAYS ?? DEFAULT_REPLY_TRACK_DAYS);

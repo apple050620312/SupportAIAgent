@@ -3,6 +3,7 @@ import {
   type ButtonInteraction, type ChatInputCommandInteraction, type Client, type Guild, type GuildMember, type Interaction, type Message, type ModalSubmitInteraction,
   type PartialMessage, type TextChannel, type ThreadChannel, type Typing
 } from "discord.js";
+import type { HealthAlert } from "./health-alerts.js";
 import { actionLabel, isAllowedImageUrl, modelPrices, permissionLabel, usageCost, type StaffChannel, type TicketCoordinator, type TicketDelivery } from "@support-ai-agent/agent";
 import { PERMISSION_MODES, type ActionRecord, type AgentStore, type DeliveryMode, type KnowledgeEntry, type OrderReviewRecord, type PermissionMode, type RelayRecord, type StaffNoticeKind, type TicketRecord } from "@support-ai-agent/store";
 import type { OrderButtonActions, OrderNotifier } from "./order-review.js";
@@ -570,6 +571,19 @@ export class DiscordAgentAdapter {
    * 發到管理群的某一類頻道；notice 表示這是有時效的訊息，處理完或過期後由 #sweepNotices 刪除。回傳最後一則訊息 ID。
    * 管理群一律不提及任何人或身分組（擁有者 2026-12-10 指示）。
    */
+  /** 服務異常警示與恢復通知（操作紀錄頻道）：異常時提及訂單審核用的身分組，恢復時不提及。 */
+  async healthAlert(alert: HealthAlert): Promise<void> {
+    const at = (ms: number) => `<t:${Math.floor(ms / 1000)}:f>`;
+    if (alert.kind === "down") {
+      await this.#post("actionLog", { accent: ACCENT.handoff, header: `⚠️ **服務異常：${alert.label}**`,
+        body: [`從 ${at(alert.since)} 起失敗 ${alert.failures} 次${alert.detail ? `（${alert.detail}）` : ""}。`,
+          "AI 碰到這個服務時會改請客戶稍候或問真人；恢復後會在這裡通知。"].join("\n") }, undefined, this.config.orderMentionRoleId);
+    } else {
+      await this.#post("actionLog", { accent: ACCENT.info, header: `✅ **已恢復：${alert.label}**`,
+        body: `${at(alert.since)} 起的異常已經 10 分鐘沒有再發生（期間共失敗 ${alert.failures} 次）。` });
+    }
+  }
+
   async #post(kind: StaffChannelKind, spec: Parameters<typeof cards>[0], notice?: { kind: StaffNoticeKind; refId: string }, mentionRole?: string): Promise<string> {
     const channel = await this.#staffChannel(kind);
     // 要提及身分組時放在第一張卡的開頭，只通知這個身分組。
