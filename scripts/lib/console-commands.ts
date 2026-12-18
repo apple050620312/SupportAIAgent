@@ -1,5 +1,5 @@
 import { createInterface } from "node:readline";
-import { scopeFromProduct } from "@support-ai-agent/agent";
+import { scopeFromProduct, type StatusBoard } from "@support-ai-agent/agent";
 import type { OrderReviewService } from "../../apps/support-core/dist/src/services/order-review-service.js";
 
 /**
@@ -19,7 +19,8 @@ const HELP = [
   "order products：列出 WHMCS 全部產品（ID、群組、類型、開通模組、隱藏／停售）與對應的服務種類",
   "order templates [type]：列出信件範本名稱（預設 general）",
   "order pending：列出待審訂單（編號、金額、付款狀態、產品與開通模組；不含姓名、地址）",
-  "order review <訂單ID>：跑一次完整審核並印出結論與理由（唯讀：不接受、不寄信、不貼卡、不記錄）"
+  "order review <訂單ID>：跑一次完整審核並印出結論與理由（唯讀：不接受、不寄信、不貼卡、不記錄）",
+  "status board [關鍵字]：印出 AI 看到的公告與即時狀態（含進行中的維護與離線目標）"
 ];
 
 export async function runConsoleCommand(line: string, catalog: ConsoleCatalog, log: Log, orders?: OrderReviewService): Promise<boolean> {
@@ -70,9 +71,18 @@ export async function runConsoleCommand(line: string, catalog: ConsoleCatalog, l
 }
 
 /** 讀主控台輸入（stdin）；不是除錯指令的輸入（例如面板的停止指令）一律忽略。 */
-export function attachConsole(catalog: ConsoleCatalog, log: Log, input: NodeJS.ReadableStream = process.stdin, orders?: OrderReviewService): () => void {
+export function attachConsole(catalog: ConsoleCatalog, log: Log, input: NodeJS.ReadableStream = process.stdin, orders?: OrderReviewService,
+  statusBoard?: StatusBoard): () => void {
   const reader = createInterface({ input, terminal: false });
   reader.on("line", line => {
+    // status board [關鍵字]：印出 AI 看到的公告與即時狀態（客服單的範圍），確認頻道讀得到。
+    const [scope, command, keyword] = line.trim().split(/\s+/u);
+    if (scope === "status" && command === "board" && statusBoard) {
+      void Promise.all([statusBoard.active(true), statusBoard.report(true, keyword)])
+        .then(([active, report]) => log({ event: "console", command: "status board", active: active ?? "（目前沒有進行中的維護或異常）", lines: report.split("\n").slice(0, 60) }))
+        .catch((error: unknown) => log({ event: "console", command: "status board", error: error instanceof Error ? error.message : String(error) }));
+      return;
+    }
     void runConsoleCommand(line, catalog, log, orders).catch((error: unknown) =>
       log({ event: "console", command: line.trim().slice(0, 80), error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) }));
   });

@@ -1137,7 +1137,9 @@ export class TicketCoordinator {
     };
     const staffActiveAt = this.#staffRepliedAt(channelId, transcript, extra.staffAnswer ? Date.now() : undefined);
     const statusBoard = this.deps.statusBoard;
-    const activeStatus = statusBoard ? await statusBoard.active(true).catch(() => undefined) : undefined;
+    // 客戶公告只有客戶看得到：開單的人綁定了商店帳號（帳戶工具可用）才包含。
+    const isCustomer = account.tools !== null;
+    const activeStatus = statusBoard ? await statusBoard.active(isCustomer).catch(() => undefined) : undefined;
     let result;
     try {
       result = await this.deps.agent.run({
@@ -1147,7 +1149,7 @@ export class TicketCoordinator {
         ...(running ? { signal: running.controller.signal } : {}),
         ...(staffActiveAt !== undefined ? { staffActiveAt } : {}),
         ...(activeStatus ? { activeStatus } : {}),
-        ...(statusBoard ? { readStatus: (keyword?: string) => statusBoard.report(true, keyword) } : {}),
+        ...(statusBoard ? { readStatus: (keyword?: string) => statusBoard.report(isCustomer, keyword) } : {}),
         ticket, transcript, tools: account.tools, knowledge: this.deps.knowledge,
         ...(this.deps.serverChannels?.() ? { serverChannels: this.deps.serverChannels()! } : {}),
         ...(extra.staffAnswer ? { staffAnswer: extra.staffAnswer } : {}),
