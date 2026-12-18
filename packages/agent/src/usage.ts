@@ -79,7 +79,8 @@ export interface ModelPrice { readonly input: number; readonly cached?: number; 
 /**
  * 預設單價：OpenAI 官方定價（2026-12-18 查自 https://developers.openai.com/api/docs/models/gpt-6-luna 與
  * https://developers.openai.com/api/docs/models/text-embedding-3-small，標準層、短上下文）。
- * 正式環境的模型經 sub2api 轉接時，實際花費以轉接服務的帳單為準；設定 MODEL_PRICES（JSON）可覆蓋或補上其他模型。
+ * 正式環境用 OpenAI 官方端點（panel-index.js 會把 MODEL_PROVIDER 覆寫成 openai）；改用 sub2api 等轉接服務時實際花費以該服務帳單為準。
+ * 設定 MODEL_PRICES（JSON）可覆蓋或補上其他模型。
  */
 export const DEFAULT_MODEL_PRICES: Readonly<Record<string, ModelPrice>> = {
   "gpt-6-luna": { input: 0.10, cached: 0.01, output: 0.50 },
