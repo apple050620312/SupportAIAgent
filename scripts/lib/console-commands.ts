@@ -20,7 +20,8 @@ const HELP = [
   "order templates [type]：列出信件範本名稱（預設 general）",
   "order pending：列出待審訂單（編號、金額、付款狀態、產品與開通模組；不含姓名、地址）",
   "order review <訂單ID>：跑一次完整審核並印出結論與理由（唯讀：不接受、不寄信、不貼卡、不記錄）",
-  "status board [關鍵字]：印出 AI 看到的公告與即時狀態（含進行中的維護與離線目標）"
+  "status board [關鍵字]：印出 AI 看到的公告與即時狀態（含進行中的維護與離線目標）",
+  "knowledge revoke <ID,ID,...>：撤銷生效中的知識（只接受完整 ID，用逗號分隔，不要有空白；擁有者確認清單後才用）"
 ];
 
 export async function runConsoleCommand(line: string, catalog: ConsoleCatalog, log: Log, orders?: OrderReviewService): Promise<boolean> {
@@ -71,12 +72,28 @@ export async function runConsoleCommand(line: string, catalog: ConsoleCatalog, l
 }
 
 /** 讀主控台輸入（stdin）；不是除錯指令的輸入（例如面板的停止指令）一律忽略。 */
+/** 主控台撤銷知識用的資料庫操作（只開放撤銷生效中的知識）。 */
+export interface KnowledgeRevoker {
+  revoke(id: string): { title: string } | null;
+}
+
 export function attachConsole(catalog: ConsoleCatalog, log: Log, input: NodeJS.ReadableStream = process.stdin, orders?: OrderReviewService,
-  statusBoard?: StatusBoard): () => void {
+  statusBoard?: StatusBoard, knowledge?: KnowledgeRevoker): () => void {
   const reader = createInterface({ input, terminal: false });
   reader.on("line", line => {
     // status board [關鍵字]：印出 AI 看到的公告與即時狀態（客服單的範圍），確認頻道讀得到。
     const [scope, command, keyword] = line.trim().split(/\s+/u);
+    // knowledge revoke <完整ID,完整ID,...>：擁有者確認清單後批次撤銷過時的知識（2026-12-18，例如已停售的服務）。只接受完整 ID，不做模糊比對。
+    if (scope === "knowledge" && command === "revoke" && knowledge) {
+      const ids = (keyword ?? "").split(",").map(id => id.trim()).filter(id => /^[0-9a-f-]{36}$/u.test(id));
+      const revoked: string[] = [], skipped: string[] = [];
+      for (const id of ids) {
+        const entry = knowledge.revoke(id);
+        if (entry) revoked.push(`${id.slice(0, 8)} ${entry.title.slice(0, 40)}`); else skipped.push(id.slice(0, 8));
+      }
+      log({ event: "console", command: "knowledge revoke", requested: ids.length, revoked: revoked.length, skipped, lines: revoked });
+      return;
+    }
     if (scope === "status" && command === "board" && statusBoard) {
       void Promise.all([statusBoard.active(true), statusBoard.report(true, keyword)])
         .then(([active, report]) => log({ event: "console", command: "status board", active: active ?? "（目前沒有進行中的維護或異常）", lines: report.split("\n").slice(0, 60) }))

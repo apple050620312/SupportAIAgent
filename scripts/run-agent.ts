@@ -139,7 +139,13 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   const reviewModel = env.REVIEW_MODEL_ID || env.JUDGE_MODEL_ID ? createAgentModel(env, { modelId: (env.REVIEW_MODEL_ID || env.JUDGE_MODEL_ID)! }) : learningModel;
   const orderService = new OrderReviewService(orderDesk, ((judge) => (input: Parameters<typeof judge>[0], signal?: AbortSignal) => withUsageScope({ purpose: "order_review" }, () => judge(input, signal)))(createOrderJudge(reviewModel)), { moduleOf: name => orderDesk.moduleOf(name),
     manualProductIds: new Set((env.ORDER_MANUAL_PRODUCT_IDS ?? "").split(",").map(id => id.trim()).filter(Boolean)) });
-  const detachConsole = attachConsole(accounts, log, process.stdin, orderService, statusBoard);
+  const detachConsole = attachConsole(accounts, log, process.stdin, orderService, statusBoard, {
+    revoke: id => {
+      const entry = store.decideKnowledge(id, ["active"], "revoked", "owner-console");
+      if (entry) store.logEvent("knowledge_revoked", null, { knowledgeId: id, via: "console" });
+      return entry ? { title: entry.title } : null;
+    }
+  });
   let orderTimer: NodeJS.Timeout | undefined;
   let runner: OrderReviewRunner | undefined;
   if (orderMode !== "off") {

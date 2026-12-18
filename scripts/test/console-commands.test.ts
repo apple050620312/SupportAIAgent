@@ -39,4 +39,15 @@ describe("主控台除錯指令", () => {
     await vi.waitFor(() => expect(entries.at(-1)).toMatchObject({ error: "Error: 連不上" }));
     detach();
   });
+
+  it("knowledge revoke 只接受完整 ID，撤銷生效中的知識並回報略過的", async () => {
+    const input = new PassThrough();
+    const entries: Record<string, unknown>[] = [];
+    const active = new Set(["11111111-1111-4111-8111-111111111111"]);
+    const detach = attachConsole(catalog, entry => entries.push(entry), input, undefined, undefined,
+      { revoke: id => active.delete(id) ? { title: "舊的 DirectAdmin 說明" } : null });
+    input.write("knowledge revoke 11111111-1111-4111-8111-111111111111,22222222-2222-4222-8222-222222222222,1111\n");
+    await vi.waitFor(() => expect(entries.at(-1)).toMatchObject({ command: "knowledge revoke", requested: 2, revoked: 1, skipped: ["22222222"] }));
+    detach();
+  });
 });
