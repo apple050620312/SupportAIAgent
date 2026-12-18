@@ -607,6 +607,20 @@ describe("TicketCoordinator", () => {
     expect(h.sent.at(-1)).toBe("我建議先備份再重新安裝。");
   });
 
+  it("審核模型看得到真人客服請 AI 轉達的原文（客服單 8266，2026-12-18）", async () => {
+    const seen: unknown[] = [];
+    const reviewer: ActionReviewer = { review: input => { seen.push(input.staffInstructions); return Promise.resolve({ approve: true, reason: "真人指示" }); } };
+    const h = harness({ mode: "live", permission: "auto", reviewer, steps: index => index === 0
+      ? call("reply_to_customer", { message: "同事已確認可以重新安裝，我接著處理。" })
+      : index === 1 ? call("request_server_action", { action: "reinstall", reason: "真人指示重新安裝", customer_notice: "我現在重新安裝。" })
+      : call("reply_to_customer", { message: "安裝中。" }) });
+    await h.coordinator.adminRelay("c1", "staff1", "幫他重新安裝，不用再問客戶");
+    h.say("那就麻煩了");
+    await h.coordinator.idle();
+    expect(JSON.stringify(seen[0])).toContain("幫他重新安裝，不用再問客戶");
+    h.coordinator.dispose();
+  });
+
   it("客戶用文字同意：引用要出自客戶原話才算", async () => {
     const h = harness({ mode: "live", steps: (index) => {
       if (index === 0) return call("request_server_action", { action: "stop", reason: "x", customer_notice: "要幫你關機嗎？" });
@@ -873,5 +887,8 @@ describe("真人客服服務時間（2026-12-17）", () => {
     expect(isServiceHours(at("2026-12-20T23:59:00"))).toBe(true); // 週日
     expect(isServiceHours(at("2026-12-21T06:30:00"))).toBe(false); // 週一清晨
     expect(serviceHoursLine(at("2026-12-17T23:00:00"))).toContain("目前不是真人客服服務時間");
+    // 不在服務時間但同事剛回覆過（客服單 8266）：提醒 AI 同事在線上。
+    expect(serviceHoursLine(at("2026-12-17T23:00:00"), at("2026-12-17T22:50:00").getTime())).toContain("同事目前在線上");
+    expect(serviceHoursLine(at("2026-12-17T23:00:00"), at("2026-12-17T22:00:00").getTime())).not.toContain("同事目前在線上");
   });
 });

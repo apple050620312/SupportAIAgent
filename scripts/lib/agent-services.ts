@@ -45,12 +45,24 @@ export function publicFailure(error: unknown): ToolFailure {
         return new ToolFailure("帳單系統目前沒有開放查詢權限，請改問真人客服。");
       case "MUTATION_RATE_LIMITED":
         return new ToolFailure("這台伺服器剛操作過，請等兩分鐘後再試。");
-      case "MUTATION_NOT_ALLOWED":
+      case "MUTATION_NOT_ALLOWED": {
+        const status = (error as SupportDomainError & { serverStatus?: string }).serverStatus;
+        if (status) return new ToolFailure(status === "offline"
+          ? "伺服器目前是關閉（offline）狀態，沒有在運行，不能重啟；要開機請用開機操作。"
+          : `伺服器目前狀態是 ${status}（running 是運行中、starting 是正在啟動、stopping 是正在關閉），已經在運作或正在切換，不需要再開機；等一下再查狀態與日誌，不要當成系統故障。`);
         return new ToolFailure("目前的狀態不允許這個操作（例如伺服器沒有在運行就無法重啟）。");
+      }
       case "KNOWLEDGE_NOT_FOUND":
         return new ToolFailure("找不到這份文件。");
-      case "UPSTREAM_UNAVAILABLE":
+      case "UPSTREAM_UNAVAILABLE": {
+        // 依失敗原因給具體說明，避免代理把「路徑打錯」「檔案太大」當成系統故障去問真人（客服單 8266）。
+        const cause = failureCause(error);
+        const provider = (error as SupportDomainError & { provider?: string }).provider ?? "";
+        const files = /檔案|日誌/u.test(provider);
+        if (files && cause?.reason === "response") return new ToolFailure("回應太大或格式不對（例如檔案超過 256 KB、資料夾裡超過 1000 個項目，或不是文字檔），不是系統故障。日誌請用 get_server_logs；大檔案請改讀其他較小的檔案，或請客戶自己下載查看。");
+        if (files && cause?.reason === "http" && (cause.httpStatus === 404 || cause.httpStatus === 500)) return new ToolFailure("面板找不到或無法讀取這個路徑：這個面板對不存在的檔案或資料夾會回錯誤，多半是路徑或名稱打錯（注意簡繁體、全形符號、大小寫）。先用 list_files 列出上一層確認實際名稱再試；上一層也列不出來，才是面板或節點有問題。");
         return new ToolFailure("相關系統暫時無法連線，請稍後再試或請真人協助。");
+      }
       case "UPSTREAM_REJECTED":
         return new ToolFailure(`系統拒絕了這個請求：${(error as SupportDomainError & { detail?: string }).detail ?? "沒有說明"}`);
       case "PROVIDER_PERMISSION_DENIED":

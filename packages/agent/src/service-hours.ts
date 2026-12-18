@@ -21,7 +21,17 @@ export function isServiceHours(now: Date): boolean {
   return weekend ? minutes >= 9 * 60 : minutes >= 7 * 60 && minutes < 22 * 60;
 }
 
-/** 給 AI 看的一行：台灣現在幾點、是不是真人客服服務時間。 */
-export function serviceHoursLine(now: Date): string {
-  return `台灣時間：${taipei(now).text}，目前${isServiceHours(now) ? "是" : "不是"}真人客服服務時間（${SERVICE_HOURS_TEXT}）`;
+/**
+ * 給 AI 看的一行：台灣現在幾點、是不是真人客服服務時間。
+ * staffActiveAt：這張單最近一次有真人客服回覆或指示的時間。不在服務時間但 30 分鐘內有真人回覆過，
+ * 代表同事還在線上，不要跟客戶說「同事會在服務時間內回覆」（客服單 8266：深夜同事一分鐘內就回答，AI 還一直這樣說）。
+ */
+export function serviceHoursLine(now: Date, staffActiveAt?: number): string {
+  const inHours = isServiceHours(now);
+  const base = `台灣時間：${taipei(now).text}，目前${inHours ? "是" : "不是"}真人客服服務時間（${SERVICE_HOURS_TEXT}）`;
+  if (inHours || staffActiveAt === undefined || now.getTime() - staffActiveAt > STAFF_ACTIVE_MS) return base;
+  return `${base}；不過 ${Math.max(1, Math.round((now.getTime() - staffActiveAt) / 60_000))} 分鐘前還有同事回覆這張單，同事目前在線上，不要說同事要等到服務時間才回覆`;
 }
+
+/** 多久內有真人回覆過算「同事在線上」。 */
+export const STAFF_ACTIVE_MS = 30 * 60_000;

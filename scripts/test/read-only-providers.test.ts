@@ -259,6 +259,15 @@ describe("Pterodactyl 伺服器日誌", () => {
     });
   });
 
+  it("日誌超過一般讀檔上限（模組伺服器，客服單 8266）時只讀結尾，仍回傳最新的行", async () => {
+    const lines = Array.from({ length: 20_000 }, (_, index) => "[12:00:00] [main/INFO]: 載入模組 " + index + " " + "x".repeat(20));
+    const { provider } = logProvider(lines.join("\n") + "\n");
+    const result = await provider.read(server, actor);
+    expect(Buffer.byteLength(lines.join("\n"))).toBeGreaterThan(262_144);
+    expect(result.lines.at(-1)).toBe(lines.at(-1));
+    expect(result.lines.length).toBeGreaterThan(50);
+  });
+
   it("限制每行長度及 UTF-8 總位元組數，保留最新一行", async () => {
     const lines = Array.from({ length: 25 }, (_, index) => index + " " + "測".repeat(600));
     const { provider } = logProvider(lines.join("\n"));

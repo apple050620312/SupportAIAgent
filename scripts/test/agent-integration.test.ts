@@ -3,7 +3,7 @@ import { ToolFailure } from "@support-ai-agent/agent";
 import type { GameServer, HostingService, MutationOperation } from "@support-ai-agent/contracts";
 import { AgentStore } from "@support-ai-agent/store";
 import { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
-import { UpstreamUnavailableError, upstreamDiagnostic } from "../../apps/support-core/dist/src/domain/errors.js";
+import { MutationNotAllowedError, UpstreamUnavailableError, upstreamDiagnostic } from "../../apps/support-core/dist/src/domain/errors.js";
 import { coreActionExecutor, validateActionParams, customerToolsFor, failureCause, mutationFor, publicFailure, stripDocImages } from "../lib/agent-services.js";
 import { chunkText, isClosedNotice, parseOpening } from "../lib/discord-agent.js";
 import { PUBLIC_CASUAL_PROBABILITY, isHostingQuestion, publicMention } from "../lib/public-agent.js";
@@ -86,6 +86,19 @@ describe("客戶帳戶工具", () => {
     expect(failure).not.toHaveProperty("cause");
     expect(failureCause(failure)).toEqual({ name: "WhmcsIdentityResolutionError", reason: "response", result: "error" });
     expect(failureCause(new Error("x"))).toBeUndefined();
+  });
+
+  it("檔案路徑不存在、檔案太大、伺服器已在啟動中都給具體說明，不說成系統故障（客服單 8266）", () => {
+    const missing = new UpstreamUnavailableError("遊戲伺服器檔案介接器", { name: "ProviderReadError", reason: "http", httpStatus: 500 });
+    expect(publicFailure(missing).publicMessage).toContain("路徑或名稱打錯");
+    const big = new UpstreamUnavailableError("遊戲伺服器檔案介接器", { name: "ProviderReadError", reason: "response" });
+    expect(publicFailure(big).publicMessage).toContain("檔案超過 256 KB");
+    // 其他介接器的 500 仍是系統故障。
+    const whmcs = new UpstreamUnavailableError("客戶身分介接器", { name: "ProviderReadError", reason: "http", httpStatus: 500 });
+    expect(publicFailure(whmcs).publicMessage).toContain("暫時無法連線");
+    expect(publicFailure(new MutationNotAllowedError("starting")).publicMessage).toContain("不需要再開機");
+    expect(publicFailure(new MutationNotAllowedError("offline")).publicMessage).toContain("不能重啟");
+    expect(publicFailure(new MutationNotAllowedError()).publicMessage).toContain("目前的狀態不允許");
   });
 });
 

@@ -137,6 +137,7 @@ export type ActionActor = { readonly kind: "customer" | "staff" | "reviewer"; re
 
 /** 連續自動處理（操作→結果→下一個操作）的上限，避免代理無限循環。 */
 const MAX_CHAIN = 8;
+const MAX_CHAIN_AUTO = 12;
 const PERMISSION_LABELS: Readonly<Record<PermissionMode, string>> = {
   read_only: "唯讀（只能查看，不能修改）", ask: "每次詢問（每個修改前先徵求客戶同意）",
   auto: "交給 AI 審核（由審核模型判斷後直接執行）", declined: "不同意 AI 操作伺服器"
@@ -723,7 +724,7 @@ export class TicketCoordinator {
         await this.#enqueue(relay.channelId, async () => {
           const fresh = this.deps.store.getTicket(relay.channelId);
           if (fresh?.state === "WAITING_STAFF" && this.deps.store.getRelay(relay.id)?.status === "open") {
-            const text = await this.#writeNotice(fresh, `${serviceHoursLine(new Date())}。目前不是服務時間的話，要讓客戶知道同事會在服務時間內回覆。\n客戶的問題已經轉給同事確認一段時間（約 ${waited} 分鐘）還沒有結果。寫一則訊息讓客戶知道還在確認中、有結果會在這裡回覆，可以簡短帶到正在確認的事（不要說內部細節）。正在確認的事：${relay.question.replace(/\s+/gu, " ").slice(0, 300)}`, WAITING_NOTICE);
+            const text = await this.#writeNotice(fresh, `${serviceHoursLine(new Date(), this.#staffRepliedAt(fresh.channelId, this.deps.store.transcript(fresh.channelId, 60)))}。目前不是服務時間的話，要讓客戶知道同事會在服務時間內回覆。\n客戶的問題已經轉給同事確認一段時間（約 ${waited} 分鐘）還沒有結果。寫一則訊息讓客戶知道還在確認中、有結果會在這裡回覆，可以簡短帶到正在確認的事（不要說內部細節）。正在確認的事：${relay.question.replace(/\s+/gu, " ").slice(0, 300)}`, WAITING_NOTICE);
             await this.#deliver(fresh, "notice", text, "提問等待較久，自動告知客戶仍在確認", undefined, "latest");
           }
         });
@@ -971,7 +972,8 @@ export class TicketCoordinator {
       if (!ticket) return;
       if (ticket.state === "CLOSED") { outcome = "這張客服單已經關閉。"; return; }
       if (!text) { outcome = "請輸入要轉達的內容。"; return; }
-      this.deps.store.logEvent("staff_relayed", channelId, { staffId });
+      // 原文留在事件裡：審核模型要看得到真人客服的指示（AI 自己的轉述不算）。
+      this.deps.store.logEvent("staff_relayed", channelId, { staffId, text: text.slice(0, 1_000) });
       const reply = await this.#runTurn(channelId, { allowHuman: true, staffAnswer: { scope: "once", answer: text,
         question: "（不是回答你的提問）客服在客服單裡請你把下面這段話轉達給客戶。依對話上下文整理成通順、完整的回覆，直接用 reply_to_customer 回覆客戶，不要再問真人或請求操作。" } });
       outcome = !reply ? "AI 這次沒有發出訊息（可能判斷不適合直接轉達），請改用一般方式回覆。"
@@ -1092,7 +1094,8 @@ export class TicketCoordinator {
     const ticket = this.deps.store.getTicket(channelId);
     if (!ticket || !(ACTIVE_STATES.has(ticket.state) || (extra.allowHuman && ticket.state === "HUMAN"))) return null;
     const depth = extra.depth ?? 0;
-    if (depth >= MAX_CHAIN) {
+    // 交給 AI 審核時，安裝整合包之類的長流程很容易超過 8 步（客服單 8266），放寬到 12 步；仍保留上限避免無限循環。
+    if (depth >= (ticket.permissionMode === "auto" ? MAX_CHAIN_AUTO : MAX_CHAIN)) {
       // 連續自動處理太多輪：停下來請真人看。
       this.#log({ event: "chain_limit", channelId, depth });
       await this.#apply(ticket, { type: "ask_staff", customerNotice: "我已經嘗試處理了幾個步驟，接下來請同事一起確認，請稍等。",
@@ -1102,7 +1105,9 @@ export class TicketCoordinator {
     const transcript = this.deps.store.transcript(channelId);
     if (!extra.staffAnswer && !extra.systemNote && lastVisible(ticket, transcript)?.role !== "customer") return null;
     const turnStartedAt = Date.now();
-    const pendingQuestions = this.deps.store.openRelays(channelId).map(withSupplements);
+    // 附上已經等了多久：客戶一直來催時，AI 要先給一般性的答案，不要只重複「已請同事優先確認」。
+    const pendingQuestions = this.deps.store.openRelays(channelId).map(relay =>
+      `${withSupplements(relay)}（已等約 ${Math.max(1, Math.round((Date.now() - relay.createdAt) / 60_000))} 分鐘）`);
     const pendingActions: PendingActionView[] = this.deps.store.pendingActions(channelId).filter(action => action.status === "pending_customer")
       .map(action => ({ id: action.id, kind: action.kind, summary: `${actionLabel(action.kind)} ${JSON.stringify(action.params).slice(0, 300)}` }));
     if (ticket.mode === "live") void this.deps.delivery.showTyping?.(ticket).catch(() => undefined);
@@ -1127,6 +1132,7 @@ export class TicketCoordinator {
       this.#log({ event: "turn_interrupted", channelId, restarts: running.restarts + 1, tools: toolLog.length });
       return true;
     };
+    const staffActiveAt = this.#staffRepliedAt(channelId, transcript, extra.staffAnswer ? Date.now() : undefined);
     let result;
     try {
       result = await this.deps.agent.run({
@@ -1134,6 +1140,7 @@ export class TicketCoordinator {
         toolLog,
         ...(priorToolLog.length ? { priorToolLog } : {}),
         ...(running ? { signal: running.controller.signal } : {}),
+        ...(staffActiveAt !== undefined ? { staffActiveAt } : {}),
         ticket, transcript, tools: account.tools, knowledge: this.deps.knowledge,
         ...(this.deps.serverChannels?.() ? { serverChannels: this.deps.serverChannels()! } : {}),
         ...(extra.staffAnswer ? { staffAnswer: extra.staffAnswer } : {}),
@@ -1329,12 +1336,34 @@ export class TicketCoordinator {
     let verdict: { approve: boolean; reason: string };
     try {
       verdict = await this.deps.reviewer.review({ ticket: fresh, action: { kind, params, reason: decision.reason, serviceRef },
-        transcript: store.transcript(ticket.channelId, 40) });
+        transcript: store.transcript(ticket.channelId, 40), staffInstructions: this.#staffInstructions(ticket.channelId) });
     } catch {
       verdict = { approve: false, reason: "審核暫時無法完成，請改問客戶是否同意" };
     }
     store.logEvent("action_reviewed", ticket.channelId, { actionId: action.id, kind, approve: verdict.approve });
     await this.#decide(action.id, verdict.approve, { kind: "reviewer", id: "ai-reviewer" }, depth, verdict.reason);
+  }
+
+  /** 這張單最近一次有真人客服回覆或指示的時間：客服單裡的發言、回答 AI 的提問、請 AI 轉達。 */
+  #staffRepliedAt(channelId: string, transcript: readonly TranscriptMessage[], now?: number): number | undefined {
+    const times = [now ?? 0,
+      ...transcript.filter(message => message.role === "staff").map(message => message.createdAt),
+      ...this.deps.store.answeredRelays(channelId, 5).map(relay => relay.answeredAt ?? 0),
+      ...this.deps.store.eventsFor(channelId).filter(event => event.type === "staff_relayed").map(event => event.at)];
+    const latest = Math.max(...times);
+    return latest > 0 ? latest : undefined;
+  }
+
+  /** 系統紀錄的真人客服指示（回答 AI 的提問、/ai 請ai轉達 的原文），最近 24 小時、依時間排序，給審核模型參考。 */
+  #staffInstructions(channelId: string): { at: number; text: string }[] {
+    const since = Date.now() - 24 * 60 * 60_000;
+    const answers = this.deps.store.answeredRelays(channelId, 20)
+      .filter(relay => relay.answer && (relay.answeredAt ?? 0) >= since)
+      .map(relay => ({ at: relay.answeredAt ?? relay.createdAt, text: `（回答 AI 的提問「${relay.question.slice(0, 200)}」）${relay.answer!.slice(0, 800)}` }));
+    const relays = this.deps.store.eventsFor(channelId)
+      .filter(event => event.type === "staff_relayed" && event.at >= since && typeof event.data?.text === "string")
+      .map(event => ({ at: event.at, text: `（請 AI 轉達給客戶）${String(event.data!.text).slice(0, 800)}` }));
+    return [...answers, ...relays].sort((a, b) => a.at - b.at).slice(-12);
   }
 
   /** 給真人客服看的客服單脈絡（最近對話摘錄）。 */

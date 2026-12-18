@@ -106,7 +106,9 @@ export class UpstreamUnavailableError extends SupportDomainError {
 
 export class MutationNotAllowedError extends SupportDomainError {
   readonly code = "MUTATION_NOT_ALLOWED" as const;
-  constructor() { super("此客服操作需要符合該操作的核准"); }
+  /** 因伺服器目前狀態不允許時附上狀態（例如已經在啟動中還要開機），讓代理知道不用重試。 */
+  readonly serverStatus: string | undefined;
+  constructor(serverStatus?: string) { super("此客服操作需要符合該操作的核准"); this.serverStatus = serverStatus; }
 }
 
 export class MutationRateLimitedError extends SupportDomainError {

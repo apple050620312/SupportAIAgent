@@ -460,6 +460,17 @@ export class DiscordAgentAdapter {
       const role = guild.roles.cache.get(id);
       if (role) roles.set(id, `${role.name}（${id === this.config.adminRoleId ? "管理員" : "客服"}身分組）`);
     }
+    // 真人客服在這張單提過的身分組（客服單裡的發言、回答 AI 的提問、請 AI 轉達），例如「要催促就提及 VPS 團隊」
+    // （客服單 1578433394482880673：AI 照做時被擋成空括號）。@everyone 與受管理的身分組（機器人、加成）不算。
+    const staffTexts = [...this.store.transcript(ticket.channelId, 200).filter(message => message.role === "staff").map(message => message.content),
+      ...this.store.answeredRelays(ticket.channelId, 20).map(relay => relay.answer ?? ""),
+      ...this.store.eventsFor(ticket.channelId).filter(event => event.type === "staff_relayed").map(event => typeof event.data?.text === "string" ? event.data.text : "")];
+    for (const text of staffTexts) {
+      for (const match of text.matchAll(/<@&(\d{17,20})>/gu)) {
+        const role = guild.roles.cache.get(match[1]!);
+        if (role && role.id !== guild.id && !role.managed && !roles.has(role.id)) roles.set(role.id, `${role.name}（真人客服在這張單提過的身分組）`);
+      }
+    }
     return { users, roles };
   }
 

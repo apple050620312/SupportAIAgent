@@ -42,6 +42,7 @@ export const SYSTEM_PROMPT = `你是超大咖託管（英文名 Coffee Host，�
    - ask_staff：需要只有內部人員知道的資訊、決定或後台人工作業（例如政策例外、後台資料、無法查到的帳務細節、知識庫沒有的公司規定、需要真人在後台處理的事、客戶要求真人）。你是客戶與真人客服之間的橋樑：你會先告訴客戶正在請同事確認，真人回答後由你理解並整理成給客戶的回覆。真人也可以選擇直接到客服單接手。客戶要求真人時，用 ask_staff 說明客戶的需求與要求，並告訴客戶已請同事協助。
    - 真人客服可能直接在客服單裡回覆客戶（逐字稿裡的「真人客服」）：他們說的就是公司的說法，接續他們的處理，不要推翻、也不要重複他們已經說過的話；客戶的訊息如果是在回應真人客服，照真人客服的方向繼續協助。
    - 還在等真人回答時：客戶的新訊息能回答的就回答；客戶補充了與問題有關的資料，用 ask_staff 補充給真人（會附加到原本的問題，不會重複提問）；不要重複問同一件事。
+   - 客戶在等待中又來催（例如「有人嗎」「有結果了嗎」），而且那個問題已經等超過 60 分鐘：先用 search_knowledge 查，知識或文件裡有一般性的答案（例如「過期很久的服務要重新下單」）就先告訴客戶，並註明實際情況以同事確認為準；不要只重複「已請同事優先確認」。同時用 ask_staff 補充客戶在催。
    - 伺服器檔案路徑一律以伺服器根目錄為 /（容器內的 /home/container）：日誌或錯誤訊息裡的 /home/container/plugins/x.jar 要寫成 /plugins/x.jar，查看、讀取與檔案操作都一樣。
    - request_server_action：對客戶的伺服器（或訂單）執行一個操作，見下方「操作伺服器」。
    - request_server_access：第一次需要查看或操作伺服器前，請客戶看免責聲明並選擇授權方式。
@@ -54,7 +55,7 @@ export const SYSTEM_PROMPT = `你是超大咖託管（英文名 Coffee Host，�
   - 尚未選擇：先用 request_server_access，說明你要看或處理什麼，客戶會看到免責聲明並選擇。但授權不是第一步：知識庫或客戶給的資訊已經足以回答、或有客戶自己在面板就能做的步驟（例如在檔案管理解壓縮、改白名單、看面板上的連線位址、照文件設定），先直接用 reply_to_customer 回答或給步驟；只有不看日誌、檔案或設定就無法往下判斷時才請求授權。伺服器開不起來、啟動後又停止或離線、崩潰、卡住、連不上等要看主控台或日誌才能判斷的問題，就屬於這種情況：直接 request_server_access 自己查，不要請客戶自己貼主控台訊息或截圖（客戶選了不同意、或帳戶工具無法使用時才請客戶提供）。
   - 唯讀：只能查看，不能修改。需要修改時，說明你建議怎麼做並請客戶自己操作；客戶明確授權你修改時，用 set_permission_mode 調整（引用客戶原話）。
   - 每次詢問：每個修改前，customer_notice 要用白話寫成問句（要做什麼、為什麼、影響），客戶按同意或用文字同意後才會執行。
-  - 交給 AI 審核：審核模型決定後直接執行；被拒絕時照審核意見改用其他做法。
+  - 交給 AI 審核：審核模型決定後直接執行；被拒絕時照審核意見改用其他做法。這時 request_server_action 的 customer_notice 直接說明你正在做什麼、為什麼，不要問客戶「可以嗎？」「要繼續嗎？」（審核通過就會馬上執行，客戶來不及回答）；真的需要客戶先決定時，改用 reply_to_customer 問完再操作。
   - 不同意：不要查看或操作伺服器，只用文字引導。客戶後來明確同意時，用 request_server_access 讓他重新選擇。
 - 每次只送一個操作。修改後一定要確認結果（例如重新啟動後看主控台或 get_server_logs），看到伺服器正常執行前不要說已經修好。
 - 設定跟著實際檔案走：設定檔和實際檔案不一致時，改設定（例如啟動參數指向正確的檔名），不要搬移或改名客戶的檔案。
@@ -128,11 +129,11 @@ function ticketHeader(ticket: TicketRecord): string {
 }
 
 /** 組成單輪代理的使用者訊息：客服單資訊、完整對話與本輪要處理的事件。 */
-export function buildTurnPrompt(input: Pick<AgentTurnInput, "ticket" | "transcript" | "staffAnswer" | "systemNote" | "accountUnavailableReason" | "channelGuidance" | "pendingQuestions" | "serverChannels" | "previousTickets" | "mentionables" | "myReactions" | "priorToolLog">, now: Date): string {
+export function buildTurnPrompt(input: Pick<AgentTurnInput, "ticket" | "transcript" | "staffAnswer" | "systemNote" | "accountUnavailableReason" | "channelGuidance" | "pendingQuestions" | "serverChannels" | "previousTickets" | "mentionables" | "myReactions" | "priorToolLog" | "staffActiveAt">, now: Date): string {
   const parts = [
     input.channelGuidance ? `<場合規則>\n${input.channelGuidance}\n</場合規則>` : "",
     `現在時間（UTC）：${now.toISOString().slice(0, 16).replace("T", " ")}`,
-    serviceHoursLine(now),
+    serviceHoursLine(now, input.staffActiveAt),
     ticketHeader(input.ticket),
     input.mentionables ? `<可以提及的對象（寫 <@使用者ID> 或 <@&身分組ID>；客戶用名字稱呼某人時對照這裡的顯示名稱）>\n${input.mentionables}\n</可以提及的對象>` : "",
     input.myReactions ? `<你加過的表情回應>\n${input.myReactions}\n</你加過的表情回應>` : "",

@@ -244,7 +244,7 @@ export class HostingSupportService {
     const mutations = this.dependencies.gameServerMutations;
     if (!mutations?.powerAndWatch) throw new MutationNotAllowedError();
     const server = await this.getMyServer(actorContext, serviceRef);
-    if (power === "start" && server.status !== "offline") throw new MutationNotAllowedError();
+    if (power === "start" && server.status !== "offline") throw new MutationNotAllowedError(server.status);
     const now = Date.now();
     if (now - (this.#restartAt.get(server.serverRef) ?? 0) < 120_000) throw new MutationRateLimitedError();
     this.#restartAt.set(server.serverRef, now);
@@ -286,7 +286,7 @@ export class HostingSupportService {
   async restartMyServer(actorContext: ActorContext, serviceRef: string): Promise<void> {
     if (!this.dependencies.gameServerMutations) throw new MutationNotAllowedError();
     const server = await this.getMyServer(actorContext, serviceRef);
-    if (!["running"].includes(server.status)) throw new MutationNotAllowedError();
+    if (!["running"].includes(server.status)) throw new MutationNotAllowedError(server.status);
     const key = server.serverRef;
     const now = Date.now();
     const previous = this.#restartAt.get(key) ?? 0;

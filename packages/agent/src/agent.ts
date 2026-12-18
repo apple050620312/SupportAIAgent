@@ -53,7 +53,14 @@ const MAX_TOOL_TEXT = 6_000;
  * 只收帳務系統與面板狀態的結構化資料；server_info（活動紀錄、排程名稱、主控台）、啟動設定、檔案與日誌含客戶可以自己寫的文字，
  * 不能拿來當依據，否則客戶可以把「全額退款」之類的字寫進伺服器名稱或變數來繞過檢查。
  */
-const SYSTEM_DATA_TOOLS = new Set(["account_info", "list_my_services", "get_server_status", "get_server_resources"]);
+/**
+ * 這些工具的結果是系統即時查到的這位客戶的帳戶與伺服器事實，依據檢查要當成依據。
+ * 2026-12-18 加入伺服器內容類（客服單 8266：檔案清單、面板設定、備份上限被當成「需要確認公司規定」）。
+ */
+const SYSTEM_DATA_TOOLS = new Set(["account_info", "list_my_services", "get_server_status", "get_server_resources",
+  "server_info", "get_startup_config", "list_files", "read_file", "get_server_logs"]);
+/** 依據檢查最多收幾筆系統資料、每筆多長。 */
+const MAX_SYSTEM_DATA = 30;
 /** 依據檢查失敗、客戶又還沒說過話（例如開單問候）時改送的招呼：不含任何需要依據的說法，也不打擾真人。 */
 const SAFE_GREETING = "你好！我是超大咖託管的客服 AI 👋 有什麼問題直接在這裡打字告訴我，附上截圖或錯誤訊息會更快找到原因。";
 /** 每輪附給模型的原圖上限（文字說明不限）。 */
@@ -120,7 +127,12 @@ export class SupportAgent {
     const timeout = AbortSignal.timeout(this.options.timeoutMs ?? 300_000);
     const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
     const passages = new Map<string, KnowledgePassage>();
-    const systemData: string[] = [];
+    // 系統事件（例如剛執行完的操作結果、安裝輸出）也是系統紀錄的事實。
+    const systemData: string[] = input.systemNote ? [`系統事件：${input.systemNote.slice(0, 4_000)}`] : [];
+    // 客戶打斷前已經查到的資料也算。
+    for (const entry of input.priorToolLog ?? []) {
+      if (entry.ok && SYSTEM_DATA_TOOLS.has(entry.name) && systemData.length < MAX_SYSTEM_DATA) systemData.push(`${entry.name}：${entry.result.slice(0, 3_000)}`);
+    }
     const images = await this.#loadImages(input, signal);
     let first = await this.#attempt(input, signal, passages, undefined, images, systemData);
     let rewrites = 0;
@@ -191,7 +203,7 @@ export class SupportAgent {
         const result = await run();
         calls.push({ name, ok: true });
         const text = stringify(result);
-        if (SYSTEM_DATA_TOOLS.has(name) && systemData.length < 12) systemData.push(`${name}：${text.slice(0, 3_000)}`);
+        if (SYSTEM_DATA_TOOLS.has(name) && systemData.length < MAX_SYSTEM_DATA) systemData.push(`${name}：${text.slice(0, 3_000)}`);
         return text;
       } catch (error) {
         calls.push({ name, ok: false });

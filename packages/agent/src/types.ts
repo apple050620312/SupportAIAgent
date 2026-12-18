@@ -110,6 +110,8 @@ export interface AgentTurnInput {
   readonly pendingQuestions?: readonly string[];
   /** 系統事件，例如「客戶已確認重啟，結果：成功」。 */
   readonly systemNote?: string;
+  /** 這張單最近一次真人客服回覆或指示的時間（毫秒）；用來判斷非服務時間同事是否仍在線上。 */
+  readonly staffActiveAt?: number;
   /** 帳戶工具無法使用時的原因（例如 Discord 未綁定 WHMCS），讓代理據此回覆。 */
   readonly accountUnavailableReason?: string;
   /** 額外的場合規則（例如公開頻道）。 */

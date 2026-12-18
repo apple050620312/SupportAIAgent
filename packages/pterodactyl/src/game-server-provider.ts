@@ -21,6 +21,9 @@ const states: Readonly<Record<string, ServerStatus>> = {
   running: "running", offline: "offline", stopped: "offline", starting: "starting", stopping: "stopping"
 };
 const MAX_FILE_BYTES = 262_144;
+/** 讀日誌時保留的結尾大小與最多讀取量。 */
+const LOG_TAIL_BYTES = 131_072;
+const LOG_MAX_BYTES = 64 * 1024 * 1024;
 /** 面板狀態（Application API 的 status）中仍允許查詢的種類。suspended 不在內。 */
 const PANEL_STATES = new Set(["installing", "install_failed", "reinstall_failed", "restoring_backup"]);
 
@@ -149,13 +152,16 @@ export class PterodactylGameServerProvider {
 
   async read(server: GameServer, actor: ActorContext): Promise<RedactedServerLogs> {
     try {
-      const { content } = await this.readFile(server, "/logs/latest.log", actor);
+      // 模組伺服器的 latest.log 常超過讀檔上限（客服單 8266）：只保留檔案最後一段。
+      const content = await this.#readTail(server, "/logs/latest.log", actor);
       return { trust: "untrusted_data", lines: recentRedactedLogLines(content) };
     } catch (error) {
       // 不是每種遊戲都有 /logs/latest.log（例如基岩版、Discord 機器人）：檔案不存在時改讀主控台最近的輸出（同樣遮蔽個資）。
       // 這個面板的 Wings 讀不存在的檔案會回 500（DaemonConnectionException）而不是 404（2026-12-17 實測），兩者都改讀主控台；
       // 節點真的連不上時，主控台也會讀取失敗並照常回報錯誤。
-      if (!(error instanceof ProviderReadError) || error.reason !== "http" || (error.httpStatus !== 404 && error.httpStatus !== 500)) throw error;
+      // 檔案太大或格式不對也改讀主控台。
+      if (!(error instanceof ProviderReadError) || (error.reason === "http" && error.httpStatus !== 404 && error.httpStatus !== 500) ||
+          (error.reason !== "http" && error.reason !== "response")) throw error;
       return { trust: "untrusted_data", lines: (await consoleSession(this.#http(), this.uuid(server), {})).lines };
     }
   }
@@ -288,6 +294,33 @@ export class PterodactylGameServerProvider {
       throw new ProviderReadError("http", response.status, typeof detail === "string" ? detail : undefined);
     }
     await response.body?.cancel().catch(() => undefined);
+  }
+
+  /** 串流讀完整個檔案但只保留最後 LOG_TAIL_BYTES（最多讀 LOG_MAX_BYTES，避免無限大的檔案）。 */
+  async #readTail(server: GameServer, path: string, actor: ActorContext): Promise<string> {
+    this.validateServer(server, actor);
+    const file = safePath(path);
+    const response = await this.#fetch(new URL(`api/client/servers/${this.uuid(server)}/files/contents?file=${encodeURIComponent(file)}`, this.#base).href, {
+      method: "GET", headers: { ...this.headers(this.#clientKey), accept: "text/plain" }, redirect: "error", signal: AbortSignal.timeout(30_000)
+    });
+    if (!response.ok || response.redirected || response.body === null) {
+      await response.body?.cancel().catch(() => undefined); throw new ProviderReadError("http", response.status);
+    }
+    const reader = (response.body as ReadableStream<Uint8Array>).getReader();
+    let chunks: Uint8Array[] = []; let kept = 0; let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read(); if (done) break;
+        total += value.byteLength; if (total > LOG_MAX_BYTES) throw new ProviderReadError("response");
+        chunks.push(value); kept += value.byteLength;
+        while (chunks.length > 1 && kept - chunks[0]!.byteLength >= LOG_TAIL_BYTES) { kept -= chunks[0]!.byteLength; chunks.shift(); }
+      }
+    } finally { await reader.cancel().catch(() => undefined); reader.releaseLock(); }
+    const buffer = Buffer.concat(chunks); chunks = [];
+    const tail = buffer.subarray(Math.max(0, buffer.byteLength - LOG_TAIL_BYTES));
+    // 切在中間的第一行可能不完整（含被切斷的多位元組字元），丟掉。
+    const text = new TextDecoder("utf-8").decode(tail);
+    return tail.byteLength < buffer.byteLength ? text.slice(text.indexOf("\n") + 1) : text;
   }
 
   private async readText(response: Response): Promise<string> {
