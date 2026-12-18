@@ -33,6 +33,8 @@ export function cosine(a: number[], b: number[]): number {
 }
 /** Official endpoint only; never shares the chat provider or serializes provider errors. */
 export class OpenAIEmbeddings implements EmbeddingPort {
+  /** 用量統計：每次請求完成後回報 token 數（由代理設定，失敗不影響請求）。 */
+  static onUsage: ((model: string, tokens: number) => void) | null = null;
   readonly model: string;
   #key: string;
   constructor(env: NodeJS.ProcessEnv = process.env) {
@@ -48,7 +50,8 @@ export class OpenAIEmbeddings implements EmbeddingPort {
       requestSignal.throwIfAborted();
       const response = await fetch("https://api.openai.com/v1/embeddings", { method: "POST", headers: { authorization: `Bearer ${this.#key}`, "content-type": "application/json" }, body: JSON.stringify({ model: this.model, input: texts }), signal: requestSignal });
       if (!response.ok) throw new Error();
-      const data = await response.json() as { data?: { index: number; embedding: number[] }[] };
+      const data = await response.json() as { data?: { index: number; embedding: number[] }[]; usage?: { total_tokens?: number } };
+      try { if (typeof data.usage?.total_tokens === "number") OpenAIEmbeddings.onUsage?.(this.model, data.usage.total_tokens); } catch { /* 統計失敗不影響 */ }
       requestSignal.throwIfAborted();
       if (!Array.isArray(data.data) || data.data.length !== texts.length) throw new Error();
       const vectors = data.data.sort((a, b) => a.index - b.index).map((d, i) => { if (d.index !== i) throw new Error(); return d.embedding; });

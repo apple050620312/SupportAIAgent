@@ -3,6 +3,7 @@ import type { ImageLoader } from "./images.js";
 import { describeImages, withDataUrls, type ImageDescriber } from "./image-notes.js";
 import { buildTurnPrompt, renderTranscript, SYSTEM_PROMPT } from "./prompt.js";
 import { scopeOfTicket } from "./service-scope.js";
+import { withUsageScope } from "./usage.js";
 import { ACTION_KINDS, ACTIONS, isActionKind, type ServerActionKind } from "./actions.js";
 import type {
   AgentDecision, AgentToolCall, AgentTurnInput, AgentTurnResult, KnowledgePassage
@@ -154,14 +155,14 @@ export class SupportAgent {
     const staffStatements = [...images.transcript.filter(message => message.role === "staff").map(message => message.content),
       ...(input.staffAnswer ? [input.staffAnswer.answer] : [])].map(text => text.slice(0, 2_000)).slice(-20);
     if (first.decision.type === "reply" && this.options.grounding && POLICY_CLAIM.test(first.decision.text)) {
-      const check = await this.options.grounding({ reply: first.decision.text, passages: [...passages.values()], transcript: transcriptText, staffStatements, systemData, signal })
-        .catch(() => ({ supported: false, issue: "無法驗證這段說法的依據" }));
+      const check = await withUsageScope({ purpose: "grounding" }, () => this.options.grounding!({ reply: "text" in first.decision ? first.decision.text : "", passages: [...passages.values()], transcript: transcriptText, staffStatements, systemData, signal })
+        .catch(() => ({ supported: false, issue: "無法驗證這段說法的依據" })));
       if (check && !check.supported) {
         rewrites = 1;
         const retry = await this.#attempt(input, signal, passages,
           `你上一版回覆有沒有依據的內容：${check.issue}\n可以再查一次知識庫。仍找不到依據的說法就刪掉或改成不斷言的說法，其餘有用的內容保留，照樣回覆客戶。只有客戶的核心問題本身就取決於這項公司規定時，才改用 ask_staff。`, images, systemData);
         const again = retry.decision.type === "reply" && POLICY_CLAIM.test(retry.decision.text)
-          ? await this.options.grounding({ reply: retry.decision.text, passages: [...passages.values()], transcript: transcriptText, staffStatements, systemData, signal }).catch(() => ({ supported: false, issue: "無法驗證這段說法的依據" }))
+          ? await withUsageScope({ purpose: "grounding" }, () => this.options.grounding!({ reply: "text" in retry.decision ? retry.decision.text : "", passages: [...passages.values()], transcript: transcriptText, staffStatements, systemData, signal }).catch(() => ({ supported: false, issue: "無法驗證這段說法的依據" })))
           : null;
         // 客戶還沒說過話（例如開單問候）：沒有問題可以問真人，改送不含規定說法的招呼。
         const customerSpoke = images.transcript.some(message => message.role === "customer");

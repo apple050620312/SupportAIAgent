@@ -3,7 +3,7 @@ import {
   type ButtonInteraction, type ChatInputCommandInteraction, type Client, type Guild, type GuildMember, type Interaction, type Message, type ModalSubmitInteraction,
   type PartialMessage, type TextChannel, type ThreadChannel, type Typing
 } from "discord.js";
-import { actionLabel, isAllowedImageUrl, permissionLabel, type StaffChannel, type TicketCoordinator, type TicketDelivery } from "@support-ai-agent/agent";
+import { actionLabel, isAllowedImageUrl, modelPrices, permissionLabel, usageCost, type StaffChannel, type TicketCoordinator, type TicketDelivery } from "@support-ai-agent/agent";
 import { PERMISSION_MODES, type ActionRecord, type AgentStore, type DeliveryMode, type KnowledgeEntry, type OrderReviewRecord, type PermissionMode, type RelayRecord, type StaffNoticeKind, type TicketRecord } from "@support-ai-agent/store";
 import type { OrderButtonActions, OrderNotifier } from "./order-review.js";
 import { isProgressMessage, ProgressBoard } from "./tool-progress.js";
@@ -843,6 +843,34 @@ export class DiscordAgentAdapter {
 
   // ── /ai 斜線指令 ──────────────────────────────────────────
 
+  /** 模型花費（依 MODEL_PRICES／OpenAI 官方單價估算）：總額、每張客服單平均、依用途拆分、最貴的客服單。 */
+  #costLines(since: number): string[] {
+    const rows = this.store.usageRows(since);
+    if (!rows.length) return ["💰 模型花費：還沒有用量紀錄"];
+    const prices = modelPrices(process.env);
+    const labels: Record<string, string> = { agent: "AI 回覆", grounding: "依據檢查", reviewer: "審核模型", close_judge: "結單判斷", notice: "通知撰寫", learning: "學習",
+      image: "看圖", hygiene: "知識整理", order_review: "訂單審核", public: "公開頻道", embedding: "嵌入向量", other: "其他" };
+    let total = 0, input = 0, cached = 0, output = 0, unpriced = 0;
+    const byPurpose = new Map<string, number>(), byTicket = new Map<string, number>();
+    for (const row of rows) {
+      input += row.input; cached += row.cached; output += row.output;
+      const cost = usageCost(prices, row);
+      if (cost === null) { unpriced += row.input + row.output; continue; }
+      total += cost;
+      byPurpose.set(row.purpose, (byPurpose.get(row.purpose) ?? 0) + cost);
+      if (row.channelId && /^\d{17,20}$/u.test(row.channelId)) byTicket.set(row.channelId, (byTicket.get(row.channelId) ?? 0) + cost);
+    }
+    const usd = (value: number) => `US$${value < 0.01 ? value.toFixed(4) : value.toFixed(2)}`;
+    const ticketTotal = [...byTicket.values()].reduce((sum, value) => sum + value, 0);
+    const top = [...byTicket].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([id, value]) => `<#${id}> ${usd(value)}`).join("、");
+    return [
+      `💰 模型花費（依 OpenAI 官方單價估算，實際以帳單為準）：${usd(total)}；客服單 ${byTicket.size} 張，平均每張 ${byTicket.size ? usd(ticketTotal / byTicket.size) : "—"}`,
+      `└ token：輸入 ${input.toLocaleString("en-US")}（快取 ${input ? Math.round(cached / input * 100) : 0}%）、輸出 ${output.toLocaleString("en-US")}${unpriced ? `；沒有單價的 ${unpriced.toLocaleString("en-US")}` : ""}`,
+      `└ 依用途：${[...byPurpose].sort((a, b) => b[1] - a[1]).map(([purpose, value]) => `${labels[purpose] ?? purpose} ${usd(value)}`).join("、")}`,
+      ...(top ? [`└ 最貴的客服單：${top}`] : [])
+    ];
+  }
+
   async #slashCommand(interaction: ChatInputCommandInteraction): Promise<void> {
     if (interaction.guildId !== this.config.guildId && interaction.guildId !== this.#managementGuildId) return;
     const reply = (spec: Parameters<typeof cards>[0]) =>
@@ -861,6 +889,13 @@ export class DiscordAgentAdapter {
           `訂單審核：${orders.reviewed} 張，AI 建議接受 ${orders.suggestedAccept}、轉人工 ${orders.manual}、自動接受 ${orders.autoAccepted}、寄更新資料信 ${orders.emailsSent}`,
           `└ 建議模式一致率 ${rate(orders.agree.acceptAccepted + orders.agree.manualRejected, decided)}（已有結果 ${decided} 張）：AI 說接受、客服也接受 ${orders.agree.acceptAccepted}；**AI 說接受、客服卻取消 ${orders.agree.acceptRejected}**；AI 說人工、客服直接接受 ${orders.agree.manualAccepted}`
         ] : [];
+        const costLines = this.#costLines(Date.now() - days * 86_400_000);
+        const service = this.store.serviceStats(Date.now() - days * 86_400_000);
+        const duration = (ms: number | null) => ms === null ? "—" : ms < 90_000 ? `${Math.round(ms / 1000)} 秒` : ms < 5_400_000 ? `${Math.round(ms / 60_000)} 分鐘` : `${(ms / 3_600_000).toFixed(1)} 小時`;
+        const serviceLines = [
+          `速度：第一次回覆中位數 ${duration(service.firstReplyMedianMs)}（最慢 ${duration(service.firstReplyMaxMs)}）、開單到結單中位數 ${duration(service.resolutionMedianMs)}、AI 每輪中位數 ${duration(service.turnMedianMs)}；客戶打斷 AI ${service.interruptions} 次`,
+          `問真人：回答等待中位數 ${duration(service.staffWaitMedianMs)}（最久 ${duration(service.staffWaitMaxMs)}，共回答 ${service.staffAnswers} 則），目前還沒回答 ${service.openRelays} 則；審核模型核准 ${service.reviewApproved}/${service.reviewed}（${rate(service.reviewApproved, service.reviewed)}）`
+        ];
         const topTools = usage.tools.slice(0, 8).map(tool => `\`${tool.name}\` ${tool.calls}${tool.failures ? `（失敗 ${rate(tool.failures, tool.calls)}）` : ""}`).join("、");
         return reply({ accent: ACCENT.info, header: `📊 **最近 ${days} 天**`, body: [
           `客服單：開 ${metrics.ticketsOpened}、結 ${metrics.ticketsClosed}，其中沒有真人接手 ${metrics.closedWithoutHuman}（${rate(metrics.closedWithoutHuman, metrics.ticketsClosed)}，目標 80%）`,
@@ -869,6 +904,8 @@ export class DiscordAgentAdapter {
           `工具：${usage.turns} 輪，平均每輪 ${usage.turns ? (usage.calls / usage.turns).toFixed(1) : "—"} 次；完全沒查 ${rate(usage.noTool, usage.turns)}、有查帳戶或伺服器 ${rate(usage.accountTurns, usage.turns)}`,
           ...(topTools ? [`└ ${topTools}`] : []),
           ...orderLines,
+          ...serviceLines,
+          ...costLines,
           `測試模式評分：👍 ${metrics.feedbackGood}、👎 ${metrics.feedbackBad}（好評率 ${rate(metrics.feedbackGood, metrics.feedbackGood + metrics.feedbackBad)}）`,
           `學到 ${metrics.learned} 筆知識，撤銷 ${metrics.revoked} 筆；目前生效 ${this.store.activeKnowledge().length} 筆`
         ].join("\n") });

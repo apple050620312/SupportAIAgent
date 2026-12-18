@@ -6,6 +6,7 @@ import type { ActionReviewer } from "./reviewer.js";
 import type { NoticeWriter } from "./notice.js";
 import { isServiceHours, serviceHoursLine, STAFF_ACTIVE_MS } from "./service-hours.js";
 import type { StatusBoard } from "./service-status.js";
+import { withUsageScope } from "./usage.js";
 import type { AgentDecision, AgentTurnInput, CustomerTools, KnowledgeRetriever, PendingActionView, ToolLogEntry, ToolProgressEvent } from "./types.js";
 
 /** 把代理要說的話送到客戶面前（正式模式）或審閱討論串（測試模式）。 */
@@ -239,7 +240,9 @@ export class TicketCoordinator {
   /** 依頻道序列化；同一張客服單的事件依序處理。 */
   #enqueue(channelId: string, work: () => Promise<void>): Promise<void> {
     const previous = this.#queues.get(channelId) ?? Promise.resolve();
-    const next = previous.then(work, work).catch(error => {
+    // 這張單的工作都標記客服單，模型用量才算得出每張單的成本。
+    const scoped = () => withUsageScope({ channelId }, work);
+    const next = previous.then(scoped, scoped).catch(error => {
       this.#log({ event: "agent_error", channelId, error: error instanceof Error ? error.message : String(error) });
     });
     this.#queues.set(channelId, next);
@@ -682,10 +685,10 @@ export class TicketCoordinator {
     if (judged.some(event => event.data?.stage === stage)) return;
     const idleHours = idle / 3_600_000;
     const staffAnswers = store.answeredRelays(channelId).map(relay => ({ question: relay.question, answer: relay.answer ?? "", at: relay.answeredAt ?? relay.createdAt }));
-    const verdict = await this.deps.closeJudge(ticket, transcript, AbortSignal.timeout(120_000), { idleHours, humanHandled: human, staffAnswers }).catch(error => {
+    const verdict = await withUsageScope({ purpose: "close_judge", channelId: ticket.channelId }, () => this.deps.closeJudge!(ticket, transcript, AbortSignal.timeout(120_000), { idleHours, humanHandled: human, staffAnswers }).catch(error => {
       this.#log({ event: "close_judge_failed", channelId, error: error instanceof Error ? error.message : String(error) });
       return null;
-    });
+    }));
     if (!verdict) return;
     store.logEvent("close_judged", channelId, { v: CLOSE_JUDGE_VERSION, messageId: last.id, stage, close: verdict.close, followUp: verdict.followUp === true,
       reason: verdict.reason, idleHours: Math.round(idleHours), human });
@@ -997,7 +1000,7 @@ export class TicketCoordinator {
       const last = lastVisible(ticket, transcript);
       const idleHours = last ? (now - last.createdAt) / 3_600_000 : 0;
       const staffAnswers = store.answeredRelays(channelId).map(relay => ({ question: relay.question, answer: relay.answer ?? "", at: relay.answeredAt ?? relay.createdAt }));
-      const verdict = await this.deps.closeJudge(ticket, transcript, AbortSignal.timeout(120_000), { idleHours, humanHandled: ticket.state === "HUMAN", staffAnswers });
+      const verdict = await withUsageScope({ purpose: "close_judge", channelId: ticket.channelId }, () => this.deps.closeJudge!(ticket, transcript, AbortSignal.timeout(120_000), { idleHours, humanHandled: ticket.state === "HUMAN", staffAnswers }));
       store.logEvent("close_judged", channelId, { v: CLOSE_JUDGE_VERSION, messageId: last?.id ?? null, stage: "admin", close: verdict.close,
         followUp: verdict.followUp === true, reason: verdict.reason, idleHours: Math.round(idleHours), human: ticket.state === "HUMAN", staffId });
       const requested = verdict.close && ticket.closeRequestedAt === null;
@@ -1041,8 +1044,8 @@ export class TicketCoordinator {
   /** 請 AI 依這張單的情況寫通知；失敗時用固定文字。 */
   async #writeNotice(ticket: TicketRecord, instruction: string, fallback: string): Promise<string> {
     if (!this.deps.noticeWriter) return fallback;
-    const text = await this.deps.noticeWriter({ ticket, transcript: this.deps.store.transcript(ticket.channelId, 60), instruction, signal: AbortSignal.timeout(60_000) })
-      .catch(error => { this.#log({ event: "notice_writer_failed", channelId: ticket.channelId, error: error instanceof Error ? error.message : String(error) }); return null; });
+    const text = await withUsageScope({ purpose: "notice", channelId: ticket.channelId }, () => this.deps.noticeWriter!({ ticket, transcript: this.deps.store.transcript(ticket.channelId, 60), instruction, signal: AbortSignal.timeout(60_000) })
+      .catch(error => { this.#log({ event: "notice_writer_failed", channelId: ticket.channelId, error: error instanceof Error ? error.message : String(error) }); return null; }));
     return text ?? fallback;
   }
 
@@ -1053,7 +1056,8 @@ export class TicketCoordinator {
     if (lastVisible(ticket, this.deps.store.transcript(channelId, 20))?.role === "customer") this.#schedule(channelId);
   }
 
-  async #learn(work: () => Promise<KnowledgeEntry | null> | undefined): Promise<void> {
+  async #learn(raw: () => Promise<KnowledgeEntry | null> | undefined): Promise<void> {
+    const work = () => withUsageScope({ purpose: "learning" }, raw);
     try {
       const entry = await work();
       if (entry) this.#log({ event: "learned", knowledgeId: entry.id, kind: entry.kind, status: entry.status });
@@ -1133,6 +1137,7 @@ export class TicketCoordinator {
       if (!running?.interrupted) return false;
       this.#carry.set(channelId, { log: [...priorToolLog, ...toolLog], progress, restarts: running.restarts + 1 });
       this.#log({ event: "turn_interrupted", channelId, restarts: running.restarts + 1, tools: toolLog.length });
+      this.deps.store.logEvent("turn_interrupted", channelId, { restarts: running.restarts + 1 });
       return true;
     };
     const staffActiveAt = this.#staffRepliedAt(channelId, transcript, extra.staffAnswer ? Date.now() : undefined);
@@ -1142,7 +1147,7 @@ export class TicketCoordinator {
     const activeStatus = statusBoard ? await statusBoard.active(isCustomer).catch(() => undefined) : undefined;
     let result;
     try {
-      result = await this.deps.agent.run({
+      result = await withUsageScope({ purpose: "agent", channelId }, () => this.deps.agent.run({
         ...(progress ? { onToolProgress: (event: ToolProgressEvent) => progress.push(event) } : {}),
         toolLog,
         ...(priorToolLog.length ? { priorToolLog } : {}),
@@ -1161,7 +1166,7 @@ export class TicketCoordinator {
         ...(pendingActions.length ? { pendingActions } : {}),
         ...this.#previousTickets(ticket),
         ...(this.deps.validateAction ? { validateAction: this.deps.validateAction } : {})
-      });
+      }));
     } catch (error) {
       if (this.#running.get(channelId) === running) this.#running.delete(channelId);
       if (interrupted()) return null;
@@ -1347,9 +1352,9 @@ export class TicketCoordinator {
     store.logEvent("action_requested", ticket.channelId, { actionId: action.id, kind, via: "reviewer" });
     let verdict: { approve: boolean; reason: string };
     try {
-      verdict = await this.deps.reviewer.review({ ticket: fresh, action: { kind, params, reason: decision.reason, serviceRef },
+      verdict = await withUsageScope({ purpose: "reviewer", channelId: ticket.channelId }, () => this.deps.reviewer!.review({ ticket: fresh, action: { kind, params, reason: decision.reason, serviceRef },
         transcript: store.transcript(ticket.channelId, 40), staffInstructions: this.#staffInstructions(ticket.channelId),
-        executedActions: store.executedActions(ticket.channelId).map(done => ({ at: done.updatedAt, kind: done.kind, label: actionSpec(done.kind)?.label ?? done.kind })) });
+        executedActions: store.executedActions(ticket.channelId).map(done => ({ at: done.updatedAt, kind: done.kind, label: actionSpec(done.kind)?.label ?? done.kind })) }));
     } catch {
       verdict = { approve: false, reason: "審核暫時無法完成，請改問客戶是否同意" };
     }

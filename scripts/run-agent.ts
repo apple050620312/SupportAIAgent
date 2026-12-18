@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { Client, Events, GatewayIntentBits, Partials } from "discord.js";
 import {
   CombinedRetriever, KnowledgeLearner, LearnedKnowledgeRetriever, SupportAgent, TicketCoordinator, createActionReviewer, createAgentModel, createCloseJudge, createNoticeWriter, createOrderJudge, createKnowledgeJudge, createGroundingChecker, discordImageLoader,
-  type Embedder, type KnowledgeRetriever, createImageDescriber, describeImages, loadProcedures } from "@support-ai-agent/agent";
+  type Embedder, type KnowledgeRetriever, createImageDescriber, describeImages, loadProcedures, recordEmbeddingUsage, setUsageSink, withUsageScope } from "@support-ai-agent/agent";
 import { AgentStore, type TicketRecord, type TicketState } from "@support-ai-agent/store";
 import { OpenAIEmbeddings } from "../apps/support-core/dist/src/adapters/semantic-knowledge-provider.js";
 import { AgentSetupError, agentPaths, demoServiceConfig, loadAgentDiscordConfig, orderReviewMode, prepareAgentProviders } from "./lib/agent-setup.js";
@@ -50,6 +50,9 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   }
   const knowledge = new CombinedRetriever(docs, new LearnedKnowledgeRetriever(store, embedder));
   // 公開的方案價格：經 Support Core，不需客戶身分（客服單與公開頻道共用）。
+  // 模型用量統計（2026-12-18）：每次呼叫模型與嵌入向量都記到 model_usage，/ai 客服指標顯示花費。
+  setUsageSink(record => store.recordUsage(record));
+  OpenAIEmbeddings.onUsage = (model, tokens) => recordEmbeddingUsage(model, tokens);
   const productCatalog = (keyword: string | undefined) => support.listProducts(keyword);
   const docPages = docs ? await loadDocPages(resolve(env.KB_INDEX_PATH || ".kb-index/passages.json")).catch(() => []) : [];
   // 內部作業流程（例如模組包安裝），給 read_procedure 工具。
@@ -80,7 +83,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
     store, knowledge, learner, log,
     agent: new SupportAgent({ model, grounding: createGroundingChecker(groundingModel), images: imageLoader, describer, docPages, productCatalog, procedures }),
     statusBoard,
-    describeImages: (urls, context, signal) => describeImages(urls, context, imageLoader, describer, signal),
+    describeImages: (urls, context, signal) => withUsageScope({ purpose: "image" }, () => describeImages(urls, context, imageLoader, describer, signal)),
     delivery: adapter.delivery(),
     staff: staffChannel,
     ...(allowWrites ? { executor: coreActionExecutor(support) } : {}),
@@ -123,7 +126,7 @@ export async function startAgent(env: NodeJS.ProcessEnv) {
   // 主控台除錯指令（WHMCS 只有 panel 打得到；唯讀、不含個資，見 scripts/lib/console-commands.ts）。
   // 訂單全自動審核（ORDER_REVIEW_MODE；2026-12-15 擁有者決定，先用 suggest 統計一致率再切 auto）。
   const reviewModel = env.REVIEW_MODEL_ID || env.JUDGE_MODEL_ID ? createAgentModel(env, { modelId: (env.REVIEW_MODEL_ID || env.JUDGE_MODEL_ID)! }) : learningModel;
-  const orderService = new OrderReviewService(orderDesk, createOrderJudge(reviewModel), { moduleOf: name => orderDesk.moduleOf(name),
+  const orderService = new OrderReviewService(orderDesk, ((judge) => (input: Parameters<typeof judge>[0], signal?: AbortSignal) => withUsageScope({ purpose: "order_review" }, () => judge(input, signal)))(createOrderJudge(reviewModel)), { moduleOf: name => orderDesk.moduleOf(name),
     manualProductIds: new Set((env.ORDER_MANUAL_PRODUCT_IDS ?? "").split(",").map(id => id.trim()).filter(Boolean)) });
   const detachConsole = attachConsole(accounts, log, process.stdin, orderService, statusBoard);
   let orderTimer: NodeJS.Timeout | undefined;

@@ -126,7 +126,7 @@ export function statusReport(messages: readonly StatusMessage[], now: number, in
       ? states.map(state => `- ${state.target}：${state.up ? "正常" : "離線"}（${taipeiTime(state.at)}${state.up && state.downtime ? `恢復，先前離線 ${state.downtime}` : ""}）`).join("\n")
       : "（最近 14 天沒有狀態變化紀錄）"}`,
     `最近的公告：\n${notices.length
-      ? notices.map(notice => `- [${label[notice.kind]}｜${taipeiTime(notice.at)} 發布｜${isActive(notice, now) ? "進行中" : notice.finished ? "已完成" : "已過期"}] <#${notice.channelId}>\n  ${notice.text.replace(/\n+/gu, " ／ ").slice(0, 500)}`).join("\n")
+      ? notices.map(notice => `- [${label[notice.kind]}｜${taipeiTime(notice.at)} 發布${notice.kind === "service" ? "" : `｜${isActive(notice, now) ? "進行中" : notice.finished ? "已完成" : "已結束"}`}] <#${notice.channelId}>\n  ${notice.text.replace(/\n+/gu, " ／ ").slice(0, 500)}`).join("\n")
       : "（沒有符合的公告）"}`
   ];
   return parts.join("\n\n");

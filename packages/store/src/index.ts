@@ -172,7 +172,7 @@ export interface FeedbackRecord {
 }
 
 export type AgentEventType =
-  | "admin_retry" | "admin_permission_reset" | "admin_pending_cancelled" | "suggestion_used"
+  | "admin_retry" | "admin_permission_reset" | "admin_pending_cancelled" | "suggestion_used" | "turn_interrupted"
   | "ticket_opened" | "turn" | "reply" | "ask_staff" | "staff_answered" | "handoff" | "human_takeover" | "staff_replied" | "staff_relayed" | "reacted" | "reaction_removed" | "returned_to_ai" | "reply_corrected"
   | "action_requested" | "action_executed" | "action_rejected" | "action_reviewed" | "permission_set" | "ticket_closed" | "learned" | "knowledge_revoked" | "knowledge_approved" | "knowledge_rejected" | "error"
   | "close_requested" | "close_request_cancelled" | "close_forced" | "ticket_reopened" | "reply_skipped" | "reply_deleted"
@@ -192,6 +192,21 @@ export interface ToolUsage {
 }
 
 const KNOWLEDGE_TOOLS = new Set(["search_knowledge", "read_article", "list_doc_pages"]);
+
+/** 營運統計（serviceStats）；沒有資料的欄位是 null。 */
+export interface ServiceStats {
+  readonly firstReplyMedianMs: number | null;
+  readonly firstReplyMaxMs: number | null;
+  readonly resolutionMedianMs: number | null;
+  readonly staffWaitMedianMs: number | null;
+  readonly staffWaitMaxMs: number | null;
+  readonly staffAnswers: number;
+  readonly turnMedianMs: number | null;
+  readonly interruptions: number;
+  readonly reviewed: number;
+  readonly reviewApproved: number;
+  readonly openRelays: number;
+}
 
 export interface AgentMetrics {
   readonly ticketsOpened: number;
@@ -259,6 +274,11 @@ CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id TEXT, type TEXT NOT NULL, at INTEGER NOT NULL, data TEXT
 );
 CREATE INDEX IF NOT EXISTS events_at ON events(at);
+CREATE TABLE IF NOT EXISTS model_usage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, channel_id TEXT, purpose TEXT NOT NULL, model TEXT NOT NULL,
+  input INTEGER NOT NULL DEFAULT 0, cached INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0, reasoning INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS model_usage_at ON model_usage(at);
 CREATE TABLE IF NOT EXISTS reply_links (
   reply_id TEXT NOT NULL, source_id TEXT NOT NULL, channel_id TEXT NOT NULL, created_at INTEGER NOT NULL,
   source_deleted INTEGER NOT NULL DEFAULT 0, reply_deleted INTEGER NOT NULL DEFAULT 0,
@@ -880,6 +900,48 @@ export class AgentStore {
       ticketsOpened: count("ticket_opened"), ticketsClosed: count("ticket_closed"), closedWithoutHuman, closedAiOnly, closedStaffAssisted, closedHumanTakeover,
       replies: count("reply"), handoffs: count("handoff"), askStaff: count("ask_staff"),
       feedbackGood: rating("good"), feedbackBad: rating("bad"), learned: count("learned"), revoked: count("knowledge_revoked")
+    };
+  }
+
+  #usageWrites = 0;
+
+  /** 記一筆模型用量；每寫 500 筆清掉 180 天以前的資料。 */
+  recordUsage(record: { at: number; channelId: string | null; purpose: string; model: string; input: number; cached: number; output: number; reasoning: number }): void {
+    this.#db.prepare("INSERT INTO model_usage (at, channel_id, purpose, model, input, cached, output, reasoning) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(record.at, record.channelId, record.purpose.slice(0, 40), record.model.slice(0, 80), record.input, record.cached, record.output, record.reasoning);
+    if (++this.#usageWrites % 500 === 0) this.#db.prepare("DELETE FROM model_usage WHERE at < ?").run(Date.now() - 180 * 86_400_000);
+  }
+
+  /** since 之後的模型用量，依用途、模型與客服單彙總（金額由呼叫端依單價計算）。 */
+  usageRows(since: number): { purpose: string; model: string; channelId: string | null; calls: number; input: number; cached: number; output: number; reasoning: number }[] {
+    return (this.#db.prepare(`SELECT purpose, model, channel_id, COUNT(*) AS calls, SUM(input) AS input, SUM(cached) AS cached, SUM(output) AS output, SUM(reasoning) AS reasoning
+      FROM model_usage WHERE at >= ? GROUP BY purpose, model, channel_id`).all(since) as Row[])
+      .map(row => ({ purpose: str(row, "purpose"), model: str(row, "model"), channelId: row.channel_id === null ? null : str(row, "channel_id"),
+        calls: num(row, "calls"), input: num(row, "input"), cached: num(row, "cached"), output: num(row, "output"), reasoning: num(row, "reasoning") }));
+  }
+
+  /** since 之後的營運統計：回覆速度、解決時間、真人回答等待、打斷、審核核准率、每輪耗時。時間都是毫秒。 */
+  serviceStats(since: number): ServiceStats {
+    const median = (values: number[]) => { if (!values.length) return null; const sorted = [...values].sort((a, b) => a - b); return sorted[Math.floor(sorted.length / 2)]!; };
+    const max = (values: number[]) => values.length ? Math.max(...values) : null;
+    const pairs = (sql: string) => (this.#db.prepare(sql).all(since) as Row[]).map(row => num(row, "ms")).filter(ms => ms >= 0);
+    const firstReply = pairs(`SELECT MIN(r.at) - o.at AS ms FROM events o JOIN events r ON r.channel_id = o.channel_id AND r.type = 'reply' AND r.at >= o.at
+      WHERE o.type = 'ticket_opened' AND o.at >= ? GROUP BY o.channel_id`);
+    const resolution = pairs(`SELECT MIN(c.at) - o.at AS ms FROM events o JOIN events c ON c.channel_id = o.channel_id AND c.type = 'ticket_closed' AND c.at >= o.at
+      WHERE o.type = 'ticket_opened' AND o.at >= ? GROUP BY o.channel_id`);
+    const staffWait = pairs("SELECT answered_at - created_at AS ms FROM relays WHERE answered_at IS NOT NULL AND created_at >= ?");
+    const turns = (this.#db.prepare("SELECT data FROM events WHERE type = 'turn' AND at >= ?").all(since) as Row[]).flatMap(row => {
+      try { const ms = (JSON.parse(str(row, "data")) as { ms?: unknown }).ms; return typeof ms === "number" ? [ms] : []; } catch { return []; }
+    });
+    const reviewed = (this.#db.prepare("SELECT data FROM events WHERE type = 'action_reviewed' AND at >= ?").all(since) as Row[]).map(row => {
+      try { return (JSON.parse(str(row, "data")) as { approve?: unknown }).approve === true; } catch { return false; }
+    });
+    const count = (type: string) => num(this.#db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = ? AND at >= ?").get(type, since) as Row, "n");
+    return {
+      firstReplyMedianMs: median(firstReply), firstReplyMaxMs: max(firstReply), resolutionMedianMs: median(resolution),
+      staffWaitMedianMs: median(staffWait), staffWaitMaxMs: max(staffWait), staffAnswers: staffWait.length,
+      turnMedianMs: median(turns), interruptions: count("turn_interrupted"),
+      reviewed: reviewed.length, reviewApproved: reviewed.filter(Boolean).length, openRelays: num(this.#db.prepare("SELECT COUNT(*) AS n FROM relays WHERE status = 'open'").get() as Row, "n")
     };
   }
 

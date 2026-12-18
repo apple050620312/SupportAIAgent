@@ -1,6 +1,6 @@
 import { ChannelType, Events, MessageFlags, type Client, type Message, type TextChannel } from "discord.js";
 import type { LanguageModel } from "ai";
-import { SupportAgent, createGroundingChecker, discordImageLoader, type KnowledgeRetriever, type Learner, type ImageDescriber, type Procedure, type StatusBoard } from "@support-ai-agent/agent";
+import { SupportAgent, createGroundingChecker, discordImageLoader, type KnowledgeRetriever, type Learner, type ImageDescriber, type Procedure, type StatusBoard, withUsageScope } from "@support-ai-agent/agent";
 import { isCanonicalDiscordSnowflake } from "@support-ai-agent/contracts";
 import type { AgentStore, TicketRecord, TranscriptMessage } from "@support-ai-agent/store";
 import type { HostingSupportService } from "../../apps/support-core/dist/src/services/hosting-support-service.js";
@@ -117,7 +117,7 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
       const transcript = await transcriptFor(message);
       const statusBoard = deps.statusBoard;
       const activeStatus = statusBoard ? await statusBoard.active(false).catch(() => undefined) : undefined;
-      const result = await agent.run({ ticket, transcript, tools: null, knowledge: deps.knowledge,
+      const result = await withUsageScope({ purpose: "public" }, () => agent.run({ ticket, transcript, tools: null, knowledge: deps.knowledge,
         ...(serverChannels ? { serverChannels } : {}),
         ...(activeStatus ? { activeStatus } : {}),
         ...(statusBoard ? { readStatus: (keyword?: string) => statusBoard.report(false, keyword) } : {}),
@@ -127,7 +127,7 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
           if (op === "add") await message.react(emoji);
           else await message.reactions.resolve(emoji)?.users.remove(client.user.id);
         },
-        channelGuidance: PUBLIC_GUIDANCE }).catch(async (error: unknown) => { await board.finish(true).catch(() => undefined); throw error; });
+        channelGuidance: PUBLIC_GUIDANCE })).catch(async (error: unknown) => { await board.finish(true).catch(() => undefined); throw error; });
       const decision = result.decision;
       // 思考期間客服已經回覆：不搶話。
       const after = await message.channel.messages.fetch({ limit: 10, after: message.id }).catch(() => null);
@@ -173,7 +173,7 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
       createdAt: Date.now(), updatedAt: Date.now() };
     if (relay.scope !== "once") void deps.learner?.fromStaffAnswer(ticket, relay).catch(() => undefined);
     const transcript = source ? await transcriptFor(source) : [];
-    const result = await agent.run({ ticket, transcript, tools: null,
+    const result = await withUsageScope({ purpose: "public" }, () => agent.run({ ticket, transcript, tools: null,
       knowledge: deps.knowledge, channelGuidance: PUBLIC_GUIDANCE, staffAnswer: { question: relay.question, answer, scope: relay.scope ?? "general" },
       // 真人回答後轉述時也能對提問加上或移除表情（例如把 👀 換成 ✅）。
       ...(source && source.reactions.cache.some(reaction => reaction.me)
@@ -181,7 +181,7 @@ export async function attachPublicAgent(client: Client<true>, env: NodeJS.Proces
       ...(source ? { onReaction: async ({ op, emoji }: { op: "add" | "remove"; emoji: string }) => {
         if (op === "add") await source.react(emoji);
         else await source.reactions.resolve(emoji)?.users.remove(client.user.id);
-      } } : {}) });
+      } } : {}) }));
     const text = result.decision.type === "reply" ? result.decision.text : "customerNotice" in result.decision ? result.decision.customerNotice : null;
     if (!text || /^NO_REPLY\b/u.test(text)) return;
     const [first, ...rest] = contentChunks(text.slice(0, 3_900));

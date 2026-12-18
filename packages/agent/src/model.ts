@@ -1,5 +1,6 @@
 import { APICallError, wrapLanguageModel, type LanguageModel, type LanguageModelMiddleware } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
+import { usageMiddleware } from "./usage.js";
 
 const DEFAULT_MODEL = "gpt-6-luna";
 const EFFORTS = ["max", "xhigh", "high", "medium", "low", "minimal"] as const;
@@ -127,8 +128,11 @@ export function liveProvider(env: NodeJS.ProcessEnv = process.env) {
 /** 代理使用的線上模型。modelId 可覆寫（例如學習用較便宜的型號）。 */
 export function createAgentModel(env: NodeJS.ProcessEnv = process.env, overrides: { modelId?: string; effort?: Effort | null } = {}): LanguageModel {
   const config = resolveModelConfig(env);
-  const model = liveProvider(env).responses(overrides.modelId ?? config.modelId);
+  const modelId = overrides.modelId ?? config.modelId;
+  const model = liveProvider(env).responses(modelId);
   const effort = overrides.effort === undefined ? config.effort : overrides.effort;
-  // 推理強度在外層（被拒絕時往下一級重試），串流在內層（實際送出請求的方式）。
-  return wrapLanguageModel({ model, middleware: effort ? [reasoningMiddleware(effort, config.serviceTier), streamingMiddleware()] : [streamingMiddleware()] });
+  // 用量統計在最外層（每次呼叫完成記一筆），推理強度在中間（被拒絕時往下一級重試），串流在內層（實際送出請求的方式）。
+  return wrapLanguageModel({ model, middleware: effort
+    ? [usageMiddleware(modelId), reasoningMiddleware(effort, config.serviceTier), streamingMiddleware()]
+    : [usageMiddleware(modelId), streamingMiddleware()] });
 }
