@@ -4,7 +4,7 @@ import type { SupportAgent } from "./agent.js";
 import type { CloseJudge } from "./closing.js";
 import type { ActionReviewer } from "./reviewer.js";
 import type { NoticeWriter } from "./notice.js";
-import { serviceHoursLine } from "./service-hours.js";
+import { isServiceHours, serviceHoursLine, STAFF_ACTIVE_MS } from "./service-hours.js";
 import type { AgentDecision, AgentTurnInput, CustomerTools, KnowledgeRetriever, PendingActionView, ToolLogEntry, ToolProgressEvent } from "./types.js";
 
 /** 把代理要說的話送到客戶面前（正式模式）或審閱討論串（測試模式）。 */
@@ -1185,7 +1185,10 @@ export class TicketCoordinator {
     }
     this.deps.store.logEvent("turn", channelId, {
       decision: result.decision.type, tools: result.toolCalls.map(call => `${call.name}${call.ok ? "" : "!"}`),
-      knowledge: result.passages.map(passage => passage.ref), rewrites: result.rewrites, ms: Date.now() - startedAt
+      knowledge: result.passages.map(passage => passage.ref), rewrites: result.rewrites, ms: Date.now() - startedAt,
+      // 復盤用：非服務時間但同事在線上（提示詞叫 AI 不要說等服務時間）、有沒有在等真人回答。
+      ...(!isServiceHours(new Date()) && staffActiveAt !== undefined && Date.now() - staffActiveAt <= STAFF_ACTIVE_MS ? { staffOnline: true } : {}),
+      ...(pendingQuestions.length ? { waitingStaff: true } : {})
     });
     return this.#apply(current, withRequestedMention(result.decision, extra.staffAnswer?.answer, current.customerId), depth);
   }
@@ -1341,7 +1344,9 @@ export class TicketCoordinator {
     } catch {
       verdict = { approve: false, reason: "審核暫時無法完成，請改問客戶是否同意" };
     }
-    store.logEvent("action_reviewed", ticket.channelId, { actionId: action.id, kind, approve: verdict.approve });
+    // 理由與當時有沒有真人指示、已執行的操作也記下來，復盤時才看得出審核模型依據什麼判斷（2026-12-18 放寬審核後追蹤用）。
+    store.logEvent("action_reviewed", ticket.channelId, { actionId: action.id, kind, approve: verdict.approve, reason: verdict.reason.slice(0, 300),
+      staffInstructions: this.#staffInstructions(ticket.channelId).length, executedBefore: store.executedActions(ticket.channelId).length });
     await this.#decide(action.id, verdict.approve, { kind: "reviewer", id: "ai-reviewer" }, depth, verdict.reason);
   }
 
