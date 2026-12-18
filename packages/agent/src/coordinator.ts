@@ -1336,7 +1336,8 @@ export class TicketCoordinator {
     let verdict: { approve: boolean; reason: string };
     try {
       verdict = await this.deps.reviewer.review({ ticket: fresh, action: { kind, params, reason: decision.reason, serviceRef },
-        transcript: store.transcript(ticket.channelId, 40), staffInstructions: this.#staffInstructions(ticket.channelId) });
+        transcript: store.transcript(ticket.channelId, 40), staffInstructions: this.#staffInstructions(ticket.channelId),
+        executedActions: store.executedActions(ticket.channelId).map(done => ({ at: done.updatedAt, kind: done.kind, label: actionSpec(done.kind)?.label ?? done.kind })) });
     } catch {
       verdict = { approve: false, reason: "審核暫時無法完成，請改問客戶是否同意" };
     }
@@ -1359,7 +1360,8 @@ export class TicketCoordinator {
     const since = Date.now() - 24 * 60 * 60_000;
     const answers = this.deps.store.answeredRelays(channelId, 20)
       .filter(relay => relay.answer && (relay.answeredAt ?? 0) >= since)
-      .map(relay => ({ at: relay.answeredAt ?? relay.createdAt, text: `（回答 AI 的提問「${relay.question.slice(0, 200)}」）${relay.answer!.slice(0, 800)}` }));
+      // 只放真人寫的回答：AI 寫的提問可能夾帶客戶原話，不能放進受信任的真人指示。
+      .map(relay => ({ at: relay.answeredAt ?? relay.createdAt, text: `（回答 AI 的提問）${relay.answer!.slice(0, 800)}` }));
     const relays = this.deps.store.eventsFor(channelId)
       .filter(event => event.type === "staff_relayed" && event.at >= since && typeof event.data?.text === "string")
       .map(event => ({ at: event.at, text: `（請 AI 轉達給客戶）${String(event.data!.text).slice(0, 800)}` }));

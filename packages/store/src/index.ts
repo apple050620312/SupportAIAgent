@@ -728,6 +728,12 @@ export class AgentStore {
     return row ? actionFrom(row) : null;
   }
 
+  /** 這張單已經實際執行完成的操作（依時間排序）；給審核模型核對「已經先備份」之類的說法。 */
+  executedActions(channelId: string, limit = 30): ActionRecord[] {
+    return (this.#db.prepare("SELECT * FROM actions WHERE channel_id = ? AND status = 'executed' ORDER BY created_at DESC LIMIT ?")
+      .all(channelId, limit) as Row[]).map(actionFrom).reverse();
+  }
+
   pendingActions(channelId: string): ActionRecord[] {
     return (this.#db.prepare("SELECT * FROM actions WHERE channel_id = ? AND status IN ('pending_customer', 'pending_staff') ORDER BY created_at")
       .all(channelId) as Row[]).map(actionFrom);

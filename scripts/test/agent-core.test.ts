@@ -618,6 +618,8 @@ describe("TicketCoordinator", () => {
     h.say("那就麻煩了");
     await h.coordinator.idle();
     expect(JSON.stringify(seen[0])).toContain("幫他重新安裝，不用再問客戶");
+    // 只放真人寫的原文，AI 寫的提問（可能夾帶客戶的話）不放進真人指示。
+    expect(JSON.stringify(seen[0])).not.toContain("回答 AI 的提問「");
     h.coordinator.dispose();
   });
 
