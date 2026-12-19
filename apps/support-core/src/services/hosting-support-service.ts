@@ -42,7 +42,8 @@ import type {
   GameServerQueryProvider,
   AccountQueryProvider,
   ProductCatalogProvider,
-  OrderReviewProvider
+  OrderReviewProvider,
+  OwnedGameServer
 } from "../ports/index.js";
 
 export interface HostingSupportDependencies {
@@ -121,7 +122,7 @@ export class HostingSupportService {
   async getMyServer(
     actorContext: ActorContext,
     serviceRef: string
-  ): Promise<GameServer> {
+  ): Promise<OwnedGameServer> {
     const customer = await this.resolveCustomer(actorContext);
     // 未啟用的帳戶不能查看伺服器內容或操作伺服器（日誌、檔案、啟動設定、查詢與所有變更都經過這裡）。
     if (customer.access === "read_only") throw new AccountReadOnlyError();
@@ -152,7 +153,8 @@ export class HostingSupportService {
 
     if (!Value.Check(GameServerSchema, server)) throw new UpstreamUnavailableError("遊戲伺服器介接器");
 
-    return server;
+    // 唯一產生 OwnedGameServer 的地方：上面已核對客戶、服務歸屬與伺服器對應。
+    return server as OwnedGameServer;
   }
 
   async getMyService(actorContext: ActorContext, serviceRef: string): Promise<HostingService> {

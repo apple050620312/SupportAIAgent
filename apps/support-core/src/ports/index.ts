@@ -49,6 +49,14 @@ export interface HostingServiceProvider {
   ): Promise<HostingService | null>;
 }
 
+declare const ownershipVerified: unique symbol;
+/**
+ * 已在 Support Core 核對過歸屬（這台伺服器屬於目前這位客戶）的伺服器。
+ * 只有 HostingSupportService 在歸屬檢查通過後才會產生這個型別；所有會碰到伺服器的介接器方法都只接受它，
+ * 以後新增功能時若漏掉歸屬檢查、直接把伺服器交給介接器，TypeScript 就會編譯失敗。
+ */
+export type OwnedGameServer = GameServer & { readonly [ownershipVerified]: true };
+
 export interface GameServerProvider {
   findForOwnedService(
     service: HostingService,
@@ -58,16 +66,16 @@ export interface GameServerProvider {
 
 /** State-changing provider capability. The Core calls it only after ownership is re-resolved. */
 export interface GameServerMutationProvider {
-  restart(server: GameServer, actorContext: ActorContext): Promise<void>;
+  restart(server: OwnedGameServer, actorContext: ActorContext): Promise<void>;
   /** 回傳給代理看的結果摘要（可省略）。 */
-  execute(operation: MutationOperation, server: GameServer, actorContext: ActorContext): Promise<unknown>;
+  execute(operation: MutationOperation, server: OwnedGameServer, actorContext: ActorContext): Promise<unknown>;
   /** 送出開機／重啟並觀察到 running、停下或逾時，回傳期間的主控台輸出（已遮蔽）。 */
-  powerAndWatch?(server: GameServer, power: "start" | "restart", actorContext: ActorContext): Promise<{ state: string; lines: string[] }>;
+  powerAndWatch?(server: OwnedGameServer, power: "start" | "restart", actorContext: ActorContext): Promise<{ state: string; lines: string[] }>;
 }
 
 /** 伺服器的唯讀查詢（客戶在面板上看得到的資料）。 */
 export interface GameServerQueryProvider {
-  query(server: GameServer, query: ServerQuery, actorContext: ActorContext): Promise<unknown>;
+  query(server: OwnedGameServer, query: ServerQuery, actorContext: ActorContext): Promise<unknown>;
 }
 
 /** 客戶帳戶（帳單、訂單、交易、網域等）的唯讀查詢；客戶由 Core 解析後傳入。 */
@@ -119,9 +127,9 @@ export interface OrderReviewProvider {
 }
 
 export interface GameServerFileProvider {
-  listFiles(server: GameServer, path: string, actorContext: ActorContext): Promise<FileListResponse>;
-  readFile(server: GameServer, path: string, actorContext: ActorContext): Promise<FileContentsResponse>;
-  getStartupConfig(server: GameServer, actorContext: ActorContext): Promise<StartupConfigResponse>;
+  listFiles(server: OwnedGameServer, path: string, actorContext: ActorContext): Promise<FileListResponse>;
+  readFile(server: OwnedGameServer, path: string, actorContext: ActorContext): Promise<FileContentsResponse>;
+  getStartupConfig(server: OwnedGameServer, actorContext: ActorContext): Promise<StartupConfigResponse>;
 }
 
 /** No generic query capability; records remain internal until Core checks ownership. */
@@ -130,5 +138,5 @@ export interface InvoiceProvider {
 }
 export interface RedactedServerLogProvider {
   /** Adapter must redact secrets/PII before returning bounded untrusted lines. */
-  read(server: GameServer, actor: ActorContext): Promise<RedactedServerLogs>;
+  read(server: OwnedGameServer, actor: ActorContext): Promise<RedactedServerLogs>;
 }

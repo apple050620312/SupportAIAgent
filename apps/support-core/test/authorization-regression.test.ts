@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import type { HostingService } from "@support-ai-agent/contracts";
+import type { GameServer, HostingService } from "@support-ai-agent/contracts";
+import type { GameServerFileProvider, GameServerMutationProvider } from "../src/ports/index.js";
 import { HostingSupportService } from "../src/services/hosting-support-service.js";
 
 const actor = { actor: { discordUserId: "18446744073709551615" }, correlationId: "synthetic" };
@@ -31,5 +32,19 @@ describe("authorization port regressions", () => {
     await expect(core.getMyService(actor, service.serviceRef)).rejects.toMatchObject({ code: "SERVICE_NOT_FOUND" });
     await expect(core.getMyServer(actor, service.serviceRef)).rejects.toMatchObject({ code: "SERVICE_NOT_FOUND" });
     expect(panel).not.toHaveBeenCalled();
+  });
+});
+
+describe("歸屬檢查的型別保證", () => {
+  it("介接器只接受核對過歸屬的伺服器，未核對的伺服器編譯不過", () => {
+    const unchecked: GameServer = { serverRef: "pterodactyl:00000000", serviceRef: "whmcs-service:1", displayName: "Synthetic", status: "running" };
+    const mutations: GameServerMutationProvider = { restart: () => Promise.resolve(), execute: () => Promise.resolve(null) };
+    const files: Pick<GameServerFileProvider, "readFile"> = { readFile: () => Promise.resolve({ path: "/", content: "", truncated: false } as never) };
+    // 這兩行如果編譯得過，代表有人放寬了型別，漏掉歸屬檢查也能直接動伺服器。
+    // @ts-expect-error 未經 getMyServer 核對的伺服器不能交給介接器
+    void mutations.restart(unchecked, actor);
+    // @ts-expect-error 未經 getMyServer 核對的伺服器不能讀檔
+    void files.readFile(unchecked, "/", actor);
+    expect(true).toBe(true);
   });
 });
